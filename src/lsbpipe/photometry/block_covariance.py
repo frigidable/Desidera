@@ -198,6 +198,107 @@ def independent_ivar_covariance(ring_variances, correction_operator, training_me
     return _covariance((d+d.T)/2,len(v))
 
 
+def validate_far_background(frames, fits, split, *, length_arcsec, mix,
+                            minimum_tiles, max_tiles=4096):
+    """Conditional predictive check on matched far tiles excluded from calibration.
+
+    L = selection - X_eval B (frozen Huber plane influence). Propagate both
+    training/evaluation spatial correlations and independent formal variances.
+    The calibration residual scatter still includes plane uncertainty; this
+    is a diagnostic, not a calibrated target aperture or independent trial.
+    """
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    bands=tuple(f.band for f in frames)
+    size=fits[0]["block_size"]
+    maps=[]; inputs=[]; train_sets=[]; cal_sets=[]
+    for f,h in zip(frames,fits):
+        keys=[tuple(map(int,k)) for k in h["block_xy"]]
+        train=np.asarray(h["far"])|np.asarray(h["near"])
+        cal=np.asarray(h["far_control"])
+        held=np.asarray(h["far_validation"])
+        if (len(set(keys))!=len(keys) or any(m.shape!=(len(keys),) or m.dtype.kind!="b"
+                for m in (train,cal,held)) or np.any((train&cal)|(train&held)|(cal&held))):
+            raise ValueError("Training, calibration and validation tiles must be disjoint")
+        train_sets.append({keys[i] for i in np.flatnonzero(train)})
+        cal_sets.append({keys[i] for i in np.flatnonzero(cal)})
+        maps.append({keys[i]:(h["block_footprint_sha256"][i],i) for i in np.flatnonzero(held)})
+        inputs.append(keys)
+    train_union=set.union(*train_sets)
+    cal_union=set.union(*cal_sets)
+    if train_union&cal_union or (train_union|cal_union)&set.union(*(set(m) for m in maps)):
+        raise ValueError("Cross-band block role leakage")
+    matched=sorted(set.intersection(*(set(m) for m in maps)))
+    matched=[k for k in matched if len({m[k][0] for m in maps})==1]
+    if len(matched)<minimum_tiles:
+        raise ValueError("Insufficient matched external validation tiles")
+    tiles=sorted(train_union|set(matched))
+    if len(tiles)>max_tiles:
+        raise ValueError("Validation exceeds tile budget")
+    lookup={k:i for i,k in enumerate(tiles)}
+    ops=[]; white=[]; residuals=[]
+    for h,keys,m in zip(fits,inputs,maps):
+        ix=np.asarray([m[k][1] for k in matched])
+        design=np.asarray(h["block_sky_design"])
+        b=np.asarray(h["sky_influence"])
+        q=-design[ix]@b
+        # Every nonzero influence must point only to training, never
+        # calibration or validation. Selection and correction are disjoint.
+        tr=np.flatnonzero(h["far"])
+        if np.any(q[:,~np.asarray(h["far"])]!=0):
+            raise ValueError("Sky influence outside far training")
+        l=np.zeros((len(ix),len(tiles)))
+        l[np.arange(len(ix)),[lookup[k] for k in matched]]=1.
+        l[:,[lookup[keys[i]] for i in tr]]=q[:,tr]
+        v=np.asarray(h["block_formal_mean_variance"])
+        white.append(np.diag(v[ix])+(q*v)@q.T)
+        ops.append(l)
+        residuals.append(np.asarray(h["block_means"])[ix]-design[ix]@h["sky_coefficients"])
+    xy=np.asarray(tiles,dtype=float)+(size-1)/2
+    sky=frames[0].wcs.pixel_to_world(xy[:,0],xy[:,1]).icrs
+    anchor=SkyCoord(*fits[0]["star_icrs"],unit=u.deg,frame="icrs")
+    rad=anchor.separation(sky).arcsec
+    pa=anchor.position_angle(sky).rad
+    c=conditional_block_covariance(np.column_stack((rad*np.sin(pa),rad*np.cos(pa))),
+        ops,split["coherent_scales"],split["coherent_correlation"],white,
+        band_order=bands,length_arcsec=length_arcsec,mix=mix,max_tiles=max_tiles)["covariance"]
+    n=len(matched)
+    e=np.asarray(residuals)
+    sig=np.sqrt(np.diag(c)).reshape(len(bands),n)
+    z=e/sig
+    from scipy.stats import chi2
+    joint=[]
+    for i in range(n):
+        idx=np.arange(len(bands))*n+i
+        joint.append(float(e[:,i]@np.linalg.solve(c[np.ix_(idx,idx)],e[:,i])))
+    # Aggregate disjoint complete 2x2 tile groups in the same native grid.
+    group_ids={}
+    for i,(x,y) in enumerate(matched):
+        group_ids.setdefault((x//(2*size),y//(2*size)),[]).append(i)
+    groups=[v for v in group_ids.values() if len(v)==4]
+    def summarize(e,sig):
+        z=e/sig
+        return {b:{"rms_standardized":float(np.sqrt(np.mean(z[i]**2))),
+                   "mean_standardized":float(z[i].mean()),
+                   "fraction_within_1p96":float(np.mean(np.abs(z[i])<=1.96))}
+                for i,b in enumerate(bands)}
+    group_summary=None
+    if groups:
+        ge=np.asarray([e[:,g].mean(axis=1) for g in groups]).T
+        gs=np.asarray([[np.sqrt(c[np.ix_(np.asarray(g)+i*n,np.asarray(g)+i*n)].sum())/4
+                        for g in groups] for i in range(len(bands))])
+        group_summary={"n_groups":len(groups),"bands":summarize(ge,gs)}
+    return {"status":STATUS,"covariance_calibrated":False,
+            "n_matched_validation_tiles":n,"tile_xy_native":matched,
+            "band_order":bands,"residual_nMgy_per_pixel":e,
+            "predictive_sigma_nMgy_per_pixel":sig,"bands":summarize(e,sig),
+            "joint_fraction_within_nominal_95":float(np.mean(np.asarray(joint)<=chi2.ppf(.95,len(bands)))),
+            "complete_2x2_tile_groups":group_summary,
+            "includes_frozen_plane_influence":True,
+            "noise_parameter_uncertainty_propagated":False,
+            "independent_trials":False}
+
+
 def native_scene_block_covariance(frames, records, halo_fits, *,
                                   length_arcsec, mix, minimum_control_tiles,
                                   clip_sigma, max_tiles=4096):
@@ -231,6 +332,13 @@ def native_scene_block_covariance(frames, records, halo_fits, *,
         raise ValueError("Invalid block size")
     if not isinstance(max_tiles,int) or max_tiles<1:
         raise ValueError("Invalid tile budget")
+    policies={h.get("noise_role_policy","LEGACY_SECTOR_CONTROL") for h in halo_fits}
+    if len(policies)!=1 or not policies<= {"LEGACY_SECTOR_CONTROL","DISTRIBUTED_MACROBLOCK_CALIBRATION"}:
+        raise ValueError("Inconsistent covariance block role policy")
+    policy=next(iter(policies))
+    if policy=="DISTRIBUTED_MACROBLOCK_CALIBRATION" and len({
+            (h["calibration_macroblock_tiles"],h["calibration_parity"]) for h in halo_fits})!=1:
+        raise ValueError("Inconsistent distributed calibration split")
     nr=len(first["ring_edges_arcsec"])-1
     tile_sets=[]; band_inputs=[]; control_maps=[]
     for frame,rec,fit in zip(frames,records,halo_fits):
@@ -313,7 +421,11 @@ def native_scene_block_covariance(frames, records, halo_fits, *,
         obs_xy=np.column_stack((xx//size*size,yy//size*size))
         obs_keys,inv=np.unique(obs_xy,axis=0,return_inverse=True)
         obs_keys=[tuple(map(int,row)) for row in obs_keys]
-        if set(obs_keys)&{keys[i] for i in np.flatnonzero(train|held)}:
+        validation=np.asarray(fit.get("far_validation",np.zeros(nt,dtype=bool)))
+        if (validation.shape!=(nt,) or validation.dtype.kind!="b" or
+                np.any(validation&(train|held))):
+            raise ValueError("Invalid far validation block roles")
+        if set(obs_keys)&{keys[i] for i in np.flatnonzero(train|held|validation)}:
             raise ValueError("Observed ring intersects training or far-control tile")
         counts=np.bincount(rr*len(obs_keys)+inv,minlength=nr*len(obs_keys)).reshape(nr,-1)
         used=set(obs_keys)|{keys[i] for i in np.flatnonzero(train)}
@@ -361,5 +473,10 @@ def native_scene_block_covariance(frames, records, halo_fits, *,
                    "tile_xy_native":tiles,"block_size":size,"control_statistics":stats,
                    "noise_split":split,"independent_ivar_covariances":white,
                    "covariance_model":"ADDITIVE_COHERENT_TILE_AND_INDEPENDENT_IVAR",
-                   "control_sky_prediction_uncertainty_not_removed":True})
+                   "control_sky_prediction_uncertainty_not_removed":True,
+                   "noise_role_policy":policy,
+                   "external_validation":None})
+    if policy=="DISTRIBUTED_MACROBLOCK_CALIBRATION":
+        result["external_validation"]=validate_far_background(frames,halo_fits,split,
+            length_arcsec=length_arcsec,mix=mix,minimum_tiles=minimum_control_tiles,max_tiles=max_tiles)
     return result
