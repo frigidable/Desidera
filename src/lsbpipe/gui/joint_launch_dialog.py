@@ -44,6 +44,7 @@ class JointLaunchDialog(QDialog):
         self.resize(900,720)
         self._root=Path(project_root)
         self._snapshot=snapshot
+        self._project_binding=None
         self._sga=sga_prior
         self._current_snapshot=current_snapshot
         self._session=None
@@ -129,6 +130,12 @@ class JointLaunchDialog(QDialog):
             p=read_object_project(self._root)
         except (OSError,ValueError,KeyError,TypeError):
             return False
+        binding=(p.project_id,p.data_root,tuple(p.selected_dataset[:3]) if p.selected_dataset else None,
+                 p.field,p.target_radius_arcsec)
+        if self._project_binding is None:
+            self._project_binding=binding
+        if binding!=self._project_binding:
+            return False
         return bool(p.project_id==ds["project_id"] and p.selected_dataset
                     and tuple(p.selected_dataset[:3])==tuple(ds["source_quartet_key"][:3])
                     and p.field is not None
@@ -154,6 +161,9 @@ class JointLaunchDialog(QDialog):
             self.status.setText("Scene or project changed. Close and prepare a fresh session.")
             self._session=None
             self._result=None
+            self.summary.clear()
+            self.image.clear()
+            self.image.setText("Scene changed. No current proposed masks.")
             self._actions()
             return
         self._task=task
@@ -210,6 +220,9 @@ class JointLaunchDialog(QDialog):
             value=future.result()
             if not self._matches():
                 self._session=None;self._result=None
+                self.summary.clear()
+                self.image.clear()
+                self.image.setText("Scene changed. No current proposed masks.")
                 raise ValueError("Scene or project changed; result not attached to current workspace")
             if task=="Prepare":
                 self._session=value
