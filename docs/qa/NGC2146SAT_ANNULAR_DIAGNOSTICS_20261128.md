@@ -1427,3 +1427,68 @@ rather than assuming coverage. No adoption or error inflation
 based solely on the galaxy's chi2. This protocol is a proposed
 next experiment, not implemented or executed in this documentation
 increment.
+
+
+### Reviewed-window aperture transfer completed with a blocked full-scale gate
+
+User report pixel-aperture-transfer.json SHA256
+92843d8234a399bfefb7f1f017a7bfa961e59fb9d7787347148308c163713738.
+All original file identities match; stages A/B PASS, C/D/E
+MEASURED, F/G CONDITIONAL; distributed baseline verified.
+Stage I completed its enumeration, with full_scale_gate
+INSUFFICIENT_FULL_SCALE_CONTROLS and complete=false. This is
+a scientific eligibility blocker, not an exception.
+Exact ebdbd90 CI: Survey Explorer tests 46202019970 success,
+UI baseline 46202019973 success (screenshots not reviewed here).
+
+| radius arcsec | target pixels | grid candidates | successful folds |
+|---|---:|---:|---:|
+| 10 | 2556 | 60 | 3 |
+| 20 | 10104 | 1 | 1 |
+| 30 | 23560 | 0 | 0 |
+| 40 | 43989 | 0 | 0 |
+| 50 | 69928 | 0 | 0 |
+
+Independent report-level recomputation: signed cumulative sums
+and A C A^T agree to floating-point precision; all four ring
+covariances strictly positive definite (minimum eigenvalues
+.0162820--.0177380 nMgy^2). No claim of new FITS execution here.
+Full-radius cumulative standardized residual pairs:
+10 arcsec (-.148635,-.091265), (.186496,.492067),
+(-.905752,.463657); 20 arcsec (.448394,.176759).
+The 10 arcsec folds retain identical sky training and noise
+calibration counts (335/391), reducing only external validation.
+20 arcsec fold leaves 300/354; conditional C recalculated.
+Within-scale measured support 7321 and 9711 pixels respectively.
+All final cumulative residuals are inside one conditional sigma,
+but these four folds are not independent and cannot establish
+coverage, infer an error inflation/deflation factor, or validate
+the halo-region target transfer.
+
+Reopened historical full-brick-controls.zip nested in
+Desidera_Continuation_20261129.zip (archive SHA256
+2153ed9c0b5b3a2255e8e05d356d5080ee518f43d92a8e6472b765d6aa879e84).
+Its manifest original FITS/Tractor hashes match the current
+report. Recomputed candidate counts directly from candidates.csv:
+900 grid positions per policy, source_clean retains >=80/90/95/100%
+of every ring at 5/0/0/0 positions, bright_only 198/145/134/89.
+Best source_clean minimum ring retention .886308464 at native
+center (1630,1918), then .840103577 at (2398,3070).
+Historical source_clean 80% selection has two disjoint controls;
+bright_only controls exhibit extreme residual/model deviations.
+Different historical geometry/support, sky modes and sampling
+(step 96 vs 32 pixels), so not a replacement for current test.
+No proof that all finer-grid placements are infeasible.
+
+Next: retrieve original historical full_brick_controls_script.zip
+(SHA256 8df0e70408fd00412bab32f6812b8cfdf89d8499116a9a8e19810adea9beb7e8;
+distinct from output full-brick-controls.zip), inspect its full
+brick source mask and exact NEXP/IVAR policy. Reuse reviewed mask
+construction, verify original hashes/WCS and inventory candidate
+positions on denser fixed grid with current translated support,
+without selecting on residuals. Do not weaken source masks to
+force eligibility. If insufficient, record the limitation and
+consider separately justified additional coverage or explicitly
+different support diagnostics. Keep all results conditional;
+no science adoption. This documentation increment implements
+no new numerical experiment.
