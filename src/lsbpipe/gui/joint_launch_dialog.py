@@ -13,8 +13,9 @@ from PySide6.QtWidgets import (
     QFileDialog,QComboBox,QTabWidget,QScrollArea,QWidget,QSizePolicy,
 )
 
-from .joint_launch import prepare_joint_launch, run_joint_launch, export_joint_launch
-from .joint_settings_dialog import JointSettingsDialog
+from .joint_launch import (prepare_joint_launch, run_joint_launch, export_joint_launch,
+                           compare_launch_geometry, geometry_candidate_usable)
+from .joint_settings_dialog import JointSettingsDialog, GeometryComparisonSettingsDialog
 from lsbpipe.photometry.native_annular_diagnostic import common_native_validity
 
 
@@ -53,6 +54,7 @@ class JointLaunchDialog(QDialog):
         self._future=None
         self._task=None
         self._last_settings=None
+        self._comparison_settings=None
         self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="joint-native-run")
         self._timer=QTimer(self)
         self._timer.setInterval(100)
@@ -96,6 +98,29 @@ class JointLaunchDialog(QDialog):
         scroll.setWidget(self.image)
         lay.addWidget(scroll,1)
         tabs.addTab(page,"Proposed masks")
+        self.tabs=tabs
+        compare_page=QWidget()
+        compare_layout=QVBoxLayout(compare_page)
+        compare_note=QLabel("Compare candidates on identical native blocks. "
+            "Held-out scores are conditional, not calibrated chi-square. "
+            "The final ring holdout is not independent of geometry selection.")
+        compare_note.setWordWrap(True)
+        compare_layout.addWidget(compare_note)
+        self.compare_btn=QPushButton("Configure and compare geometry…")
+        self.compare_btn.setObjectName("joint_compare_geometry")
+        self.compare_btn.clicked.connect(self._compare)
+        compare_layout.addWidget(self.compare_btn,0,Qt.AlignLeft)
+        self.comparison=QPlainTextEdit()
+        self.comparison.setReadOnly(True)
+        self.comparison.setAccessibleName("Geometry comparison scores and candidate parameters")
+        self.comparison.setPlainText("No geometry comparison performed.")
+        compare_layout.addWidget(self.comparison,1)
+        self.geometry_choice=QComboBox()
+        self.geometry_choice.setAccessibleName("Explicit geometry hypothesis for subsequent GLS")
+        self.geometry_choice.addItem("Supplied geometry (not optimized)",None)
+        self.geometry_choice.currentIndexChanged.connect(self._geometry_changed)
+        compare_layout.addWidget(self.geometry_choice)
+        tabs.addTab(compare_page,"Geometry comparison")
         root.addWidget(tabs,1)
         self.masks=QCheckBox("Confirm proposed masks for all selected bands")
         self.geometry=QCheckBox("Confirm explicit nested geometry and fit settings")
@@ -147,6 +172,8 @@ class JointLaunchDialog(QDialog):
         busy=self._future is not None
         self.open_btn.setEnabled(not busy)
         ready=not busy and self._session is not None
+        self.compare_btn.setEnabled(ready and self.masks.isChecked())
+        self.geometry_choice.setEnabled(ready)
         self.masks.setEnabled(ready)
         self.geometry.setEnabled(ready)
         self.band.setEnabled(ready)
@@ -163,6 +190,7 @@ class JointLaunchDialog(QDialog):
             self._session=None
             self._result=None
             self.summary.clear()
+            self._reset_comparison()
             self.image.clear()
             self.image.setText("Scene changed. No current proposed masks.")
             self._actions()
@@ -191,6 +219,7 @@ class JointLaunchDialog(QDialog):
             dialog.deleteLater()
         self._last_settings=config
         self._session=None;self._result=None
+        self._reset_comparison()
         self.masks.setChecked(False);self.geometry.setChecked(False)
         self.band.clear();self.image.clear()
         self.image.setText("No proposed masks.")
@@ -209,11 +238,69 @@ class JointLaunchDialog(QDialog):
         self.image.setPixmap(QPixmap.fromImage(image))
         self.image.resize(w,h)
 
+    def _reset_comparison(self):
+        self.geometry_choice.blockSignals(True)
+        self.geometry_choice.clear()
+        self.geometry_choice.addItem("Supplied geometry (not optimized)",None)
+        self.geometry_choice.blockSignals(False)
+        self.comparison.setPlainText("No geometry comparison performed.")
+        self.geometry.setChecked(False)
+
+    def _geometry_changed(self,*_):
+        self._result=None
+        self.geometry.setChecked(False)
+        self.status.setText("Geometry changed. Review and confirm again before GLS.")
+        self._actions()
+
+    def _compare(self):
+        if self._session is None or not self.masks.isChecked() or self._future is not None:
+            return
+        dialog=GeometryComparisonSettingsDialog(self._session,
+            initial=self._comparison_settings,parent=self)
+        try:
+            if dialog.exec()!=QDialog.Accepted or dialog.accepted_config is None:
+                return
+            cfg=dialog.accepted_config
+        finally:
+            dialog.deleteLater()
+        self._comparison_settings=cfg
+        self._session.pop("geometry_comparison",None)
+        self._result=None
+        self._reset_comparison()
+        self.comparison.setPlainText("Evaluating fixed, constant and variable candidates…")
+        self._submit("Geometry",compare_launch_geometry,self._session,cfg,masks_confirmed=True)
+
+    def _show_comparison(self,value):
+        self._session["geometry_comparison"]=value
+        lines=["DIAGNOSTIC_NOT_ADOPTED",
+            "Fixed reference: supplied inner ellipse.",
+            f"Eligible training blocks: {int(value['train'].sum())}",
+            f"Eligible held-out blocks: {int(value['holdout'].sum())}",
+            "Scores: weighted squared residuals, not calibrated chi-square.",
+            "No automatic winner; rank includes regularization.",
+            ""]
+        for mode,row in value["candidates"].items():
+            usable=geometry_candidate_usable(row,mode,len(value["band_order"]))
+            lines.extend([f"{mode.upper()} — {'reviewable' if usable else 'blocked'}",
+                f"Training score: {row['training_weighted_score']:.7g}",
+                f"Held-out score: {row['holdout_weighted_score']:.7g}",
+                f"Regularization: {row['regularization_penalty']:.7g}",
+                f"Converged: {row['success']} | Boundary: {row['boundary']} | "
+                f"Penalized Jacobian rank: {row['jacobian_rank_with_penalty']}",
+                f"Held-out MAE by band [nMgy/pixel]: {row['holdout_mae_by_band']}",
+                json.dumps(row["geometry"],indent=2), ""])
+            if usable:
+                self.geometry_choice.addItem(mode.capitalize()+" candidate",mode)
+        self.comparison.setPlainText("\n".join(lines))
+        self.geometry.setChecked(False)
+        self.status.setText("Comparison complete. Select a geometry explicitly, then confirm before GLS.")
+
     def _run(self):
         if self._session is None or not(self.masks.isChecked() and self.geometry.isChecked()):
             return
         self._result=None
-        self._submit("GLS",run_joint_launch,self._session,masks_confirmed=True,geometry_confirmed=True)
+        self._submit("GLS",run_joint_launch,self._session,masks_confirmed=True,
+                     geometry_confirmed=True,geometry_mode=self.geometry_choice.currentData())
 
     def _export(self):
         if self._result is None or not(self.masks.isChecked() and self.geometry.isChecked()):
@@ -235,6 +322,7 @@ class JointLaunchDialog(QDialog):
             if not self._matches():
                 self._session=None;self._result=None
                 self.summary.clear()
+                self._reset_comparison()
                 self.image.clear()
                 self.image.setText("Scene changed. No current proposed masks.")
                 raise ValueError("Scene or project changed; result not attached to current workspace")
@@ -255,6 +343,8 @@ class JointLaunchDialog(QDialog):
                 for f in p.frames:
                     self.band.addItem(f.band.upper())
                 self.status.setText("Prepared candidates. Inspect every band and confirm the hypotheses before GLS.")
+            elif task=="Geometry":
+                self._show_comparison(value)
             elif task=="GLS":
                 self._result=value
                 f=value["fit"]
@@ -270,6 +360,9 @@ class JointLaunchDialog(QDialog):
                 self._session=None
             if task=="GLS":
                 self._result=None
+            if task=="Geometry":
+                self._reset_comparison()
+                self.comparison.setPlainText("Comparison failed. Reconfigure or explicitly review the supplied geometry.")
             self.status.setText(f"{task} failed: {type(exc).__name__}: {exc}")
         self._actions()
 
