@@ -285,6 +285,23 @@ def run(args,report):
     common=common_native_validity(frames,scenes)
     scenes=[s.with_layer(MaskLayer("common_hard_intersection",LayerKind.MANUAL_EXCLUDE,
             ~common,f.native_grid_fingerprint,f.band)) for f,s in zip(frames,scenes)]
+    # No default edge width. Only the explicitly requested, verified
+    # right-brick boundary of this historical window is excluded.
+    if args.background_right_edge_arcsec is not None:
+        from lsbpipe.photometry.stellar_contamination import native_background_edge_layer
+        width=args.background_right_edge_arcsec
+        if not np.isfinite(width) or width<=0:
+            raise ValueError("Explicit positive right-edge width required")
+        margins=dict(left=0.,right=width/m["pixel_scale_arcsec"],bottom=0.,top=0.)
+        before=common_native_validity(frames,scenes)
+        scenes=[s.with_layer(native_background_edge_layer(f,full_shape=(3600,3600),
+            window_xyxy=m["window_xyxy"],margins_pixels=margins,
+            reason="NGC2146sat archived edge attribution; explicit diagnostic hypothesis"))
+            for f,s in zip(frames,scenes)]
+        np.testing.assert_array_equal(before,common_native_validity(frames,scenes))
+        stages["D_new_sky_halo"]["background_right_edge_arcsec"]=width
+        stages["D_new_sky_halo"]["background_margin_pixels"]=margins
+        stages["D_new_sky_halo"]["photometric_support_unchanged_by_background_mask"]=True
     prepared=prepare_scene_candidates(frames,scenes,halo_settings=settings,
         compact_sources=[c[0] for c in frozen],psfs=psfs,
         psf_identities=[(f.native_input_sha256,f.native_grid_fingerprint) for f in frames])
@@ -292,10 +309,18 @@ def run(args,report):
         f.band:{"sky_coefficients":h["sky_coefficients"],"halo_amplitude":h["amplitude"],
                 "holdout_rmse":h["holdout_rmse"],"n_far":int(h["far"].sum()),
                 "n_near":int(h["near"].sum()),"n_holdout":int(h["holdout"].sum()),
-                "n_far_control":int(h["far_control"].sum())}
+                "n_far_control":int(h["far_control"].sum()),
+                "background_exclusions":h["background_exclusions"],
+                "background_exclusion_policy":h["background_exclusion_policy"],
+                "n_background_intersecting_complete_blocks":h["n_background_intersecting_complete_blocks"]}
         for f,h in zip(frames,prepared.halo_fits)})
     stages["E_new_annuli"]={"status":"RUNNING"}
     rec2=measure(prepared.proposed_scenes,prepared.corrections)
+    if args.background_right_edge_arcsec is not None:
+        for prior,current in zip(rec,rec2):
+            np.testing.assert_array_equal(prior["ring_index"],current["ring_index"])
+            np.testing.assert_array_equal(prior["formal_diagonal_variance_nMgy2"],current["formal_diagonal_variance_nMgy2"])
+        stages["E_new_annuli"]["same_support_and_formal_variance_as_frozen_current_wcs"]=True
     stages["E_new_annuli"].update(status="MEASURED",bands=summarize_records(rec2,ref))
     stages["F_new_covariance"]={"status":"RUNNING","length_arcsec":15.,"mix":.5,
                                   "minimum_control_tiles":12,"clip_sigma":3.}
@@ -323,6 +348,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--reference",type=Path,required=True)
     p.add_argument("--data-root",type=Path,required=True)
+    p.add_argument("--background-right-edge-arcsec",type=float,default=None,
+        help="Explicit background-only right native brick exclusion; no default")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
     if args.output.exists():
