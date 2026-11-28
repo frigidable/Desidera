@@ -813,6 +813,39 @@ def main():
             launch.reject()
             launch.deleteLater()
             app.processEvents()
+    # Explicit science settings editor, no native pixels or project I/O.
+    from lsbpipe.gui.joint_settings_dialog import JointSettingsDialog
+    with tempfile.TemporaryDirectory(prefix="desidera-joint-settings-ci-") as tmp:
+        editor=JointSettingsDialog(project_root=tmp,current_band="r",region="north")
+        try:
+            editor.bands.setText("g r")
+            for tab,name,width,height in (
+                (0,"star_sky",900,690),(1,"geometry",900,690),
+                (2,"covariance_narrow",640,600),(3,"fit_narrow",640,600)):
+                editor.tabs.setCurrentIndex(tab)
+                editor.resize(width,height)
+                editor.show()
+                for _ in range(5):
+                    app.processEvents()
+                shot=editor.grab()
+                path=outdir/f"joint_settings_{name}_{width}x{height}.png"
+                if ((shot.width(),shot.height())!=(width,height) or not shot.save(str(path),"PNG")
+                        or path.stat().st_size<1024):
+                    raise AssertionError("Joint settings screenshot failed")
+                actions={k:_bounds(w,editor) for k,w in (
+                    ("import",editor.import_btn),("save",editor.save_btn),
+                    ("validate",editor.validate_btn),("use",editor.prepare_btn))}
+                if any(not v["visible"] or v["x"]<0 or v["y"]<0
+                       or v["x"]+v["width"]>width or v["y"]+v["height"]>height for v in actions.values()):
+                    raise AssertionError("Joint settings actions clipped")
+                reports.append(dict(state="joint_settings_"+name,screenshot=path.name,
+                    screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                    viewer_content="EMPTY_RESEARCH_FIELDS_NO_NATIVE_INPUT",network_used=False,
+                    scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        finally:
+            editor.reject()
+            editor.deleteLater()
+            app.processEvents()
     index = {
         "evidence_level": "E1_CAPTURED_NOT_VISUALLY_REVIEWED",
         "screens": reports,
