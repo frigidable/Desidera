@@ -363,3 +363,90 @@ class JointSettingsDialog(QDialog):
         if cfg is not None:
             self.accepted_config=cfg
             self.accept()
+
+
+class GeometryComparisonSettingsDialog(QDialog):
+    """Explicit geometry-only region, split and optimizer settings."""
+    FIELDS=(
+        ("region_inner_arcsec","Region inner radius [arcsec]","float"),
+        ("region_outer_arcsec","Region outer radius [arcsec]","float"),
+        ("holdout_pa_deg","Held-out sector PA [deg]","float"),
+        ("holdout_width_deg","Held-out full width [deg]","float"),
+        ("block_size","Native block side [pixels]","int"),
+        ("buffer_tiles","Excluded buffer [tiles]","int"),
+        ("min_block_fraction","Minimum usable block fraction","float"),
+        ("block_scales","Block intensity scales [nMgy/pixel], in band order","grid"),
+        ("midpoint_lower","Midpoint lower: east, north, q, PA","grid"),
+        ("midpoint_upper","Midpoint upper: east, north, q, PA","grid"),
+        ("delta_limits","Maximum endpoint differences: east, north, q, PA","grid"),
+        ("delta_scales","Regularization scales: east, north, q, PA","grid"),
+        ("max_nfev","Maximum function evaluations per candidate","int"),
+    )
+
+    def __init__(self,session,*,initial=None,parent=None):
+        super().__init__(parent)
+        self.setObjectName("joint_geometry_comparison_settings")
+        self.setWindowTitle("Compare PSF-forward geometry")
+        self.resize(680,640)
+        self.session=session
+        self.accepted_config=None
+        self.fields={}
+        root=QVBoxLayout(self)
+        geo=session["config"]["geometry"]
+        note=QLabel("Fixed reference = supplied inner ellipse. "
+            "The same transition radii and profile bounds are used for all candidates. "
+            "All bounds are explicit; offsets in arcsec, PA in degrees. "
+            "Scores are conditional block scores, not calibrated chi-square.")
+        note.setWordWrap(True)
+        root.addWidget(note)
+        identity=QLabel(f"Band order: {', '.join(f.band for f in session['inputs'].frames)} · "
+            f"Transition: {geo.transition_start:g}–{geo.transition_end:g} arcsec")
+        identity.setWordWrap(True)
+        root.addWidget(identity)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        page=QWidget()
+        form=QFormLayout(page)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        for key,label,kind in self.FIELDS:
+            field=QLineEdit()
+            field.setObjectName("joint_geometry_"+key)
+            field.setAccessibleName(label)
+            if initial is not None:
+                field.setText(_format(initial[key],kind))
+            self.fields[key]=(field,kind)
+            form.addRow(label,field)
+        scroll.setWidget(page)
+        root.addWidget(scroll,1)
+        self.status=QLabel("Specify a predeclared split and regularization before evaluating any candidate.")
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        root.addWidget(self.status)
+        actions=QHBoxLayout()
+        actions.addStretch(1)
+        self.run_btn=QPushButton("Evaluate candidates")
+        self.run_btn.clicked.connect(self._use)
+        actions.addWidget(self.run_btn)
+        cancel=QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(cancel)
+        root.addLayout(actions)
+
+    def _use(self):
+        from .joint_launch import validate_geometry_comparison
+        try:
+            cfg={}
+            for key,(field,kind) in self.fields.items():
+                try:
+                    # Vector fields accept explicit numbers only, not radial-grid shorthand.
+                    if kind=="grid" and ":" in field.text():
+                        raise ValueError("Enter explicit vector values")
+                    cfg[key]=_parse(field.text(),kind)
+                except (ValueError,TypeError,OverflowError) as exc:
+                    raise ValueError(key+": "+str(exc)) from exc
+            self.accepted_config=validate_geometry_comparison(cfg,self.session)
+        except (ValueError,TypeError,KeyError,OverflowError) as exc:
+            self.status.setText("Invalid comparison settings: "+str(exc))
+            return
+        self.accept()
