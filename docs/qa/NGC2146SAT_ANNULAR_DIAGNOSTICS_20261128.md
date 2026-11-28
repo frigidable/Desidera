@@ -1073,3 +1073,75 @@ Next gate: assess spatial noise model with matched held-out controls
 and differential pixel recovery on a fixed guarded support; do not
 repeat historical closure as a standalone task or infer empirical
 coverage from the existing conditional matrix.
+
+
+## Guarded archived-pixel noise stress and differential recovery
+
+Executed two separate object-specific scripts on the verified frozen
+pixel reference (same hash as above), with historical tangent-plane
+coordinates, fixed historical masks and 25 arcsec right-edge block
+exclusion. These are approximate archive-domain experiments, not a
+second local native FITS run. No numerical package code changed.
+
+Far-sky three-way validation: 1028 eligible matched far tiles, six
+evaluation sectors at PA=0,60,...300 with full width 60 degrees and
+opposite calibration sectors; both excluded from robust sky training
+with 10 degree buffers. Within each fold train/calibration/evaluation
+are disjoint. Across folds training sets overlap; 996 evaluated tile
+locations are unique, spatially correlated, not independent exposures.
+Noise amplitudes and clipped cross-band correlation estimated only from
+calibration residuals; median formal mean variance subtracted as in
+the current additive noise hypothesis. The fixed kernel length=15
+arcsec and mix=.5 are never optimized on evaluation residuals. The
+conditional evaluation covariance includes linearized Huber plane
+influence and training/evaluation correlations. It does not propagate
+uncertainty of estimated noise parameters. Evaluate equal-weight
+means of complete nonoverlapping 1x1,2x2,4x4 tile groups within folds,
+not galaxy aperture transfers.
+
+At 16x16 pixels (996 groups), standardized RMS g=1.00338,r=1.38198;
+empirical fraction within +/-1.96 sigma g=.951807,r=.869478; joint
+two-dimensional nominal 95% ellipse coverage .879518. At 32x32
+(135 groups), RMS .889258,1.568017, marginal coverage .977778,.837037,
+joint .888889. Only six 64x64 groups, inadequate to infer large-scale
+coverage. r RMS by sector ranges .77575--1.90038, worst PA60; clipped
+at +/-3 standardized RMS r=1.28308, robust MAD scale=1.21650.
+Spatial differences: ratios observed/predicted summed squared
+differences for lag bins (0,5],(5,10],(10,20],(20,40],(40,80] arcsec
+g=(1.01937,1.04658,.95788,1.00464,1.07962);
+r=(1.35174,1.37355,1.41924,1.47693,1.51141). The pairs share pixels;
+these ratios are descriptive, not independent likelihood samples.
+The current stationary covariance hypothesis underpredicts r
+fluctuations on these controls. Do not multiply target C by an
+ad hoc factor from held-out results or claim calibrated intervals.
+
+Separate deterministic differential pixel injections on the guarded
+archived data: 3 profile shapes, 2 bands, 2 amplitudes (15/30% of
+baseline observed support flux), 12 band-level trials. PSF-convolved
+positive profiles were added to the raw-minus-frozen-compact image,
+then both robust sky and halo were refitted. Same radius map and
+observed ring support, same sky/halo roles and source model, no new
+noise. Recovered flux is difference from the uninjected fit.
+Approximate baseline matches 726 far and 26/205 near counts, amplitudes
+.00448132626/.00332871102. Main-body scales 26.193915/25.243280 and
+indices .565336/.507844: fractional observed-support loss to 50
+arcsec g=.000105,r=.000035. Extended scale35,n=.8: losses
+.009537--.009588 g,.015369--.016094 r. Extended scale50,n=1:
+.052219--.053341 g,.084453--.084507 r. Maximum outer 45--50
+arcsec ring losses for broadest profile .087526 g,.126299 r.
+These are conditional contamination-response biases, not full GLS
+parameter recovery, calibrated coverage or proof of an outer
+component. Noise realization, mask, compact sources, PSF and
+geometry held fixed; no injection covariance refit or total
+extrapolation. All twelve trials completed.
+
+Evidence archive NGC2146sat_guarded_noise_recovery.zip SHA-256
+bd1b02b7bcc2aaf4ae963f8b022e66cacbc16f15ca7aa413e5774dc402af9071:
+two executable scripts, five CSV tables, README and hash manifest.
+No new user-side computation necessary for these conclusions.
+Next assess spatially varying r covariance using calibration-only
+training with separate evaluation, not tuning the existing held-out
+sectors. The present controls are not enough for calibrated target
+aperture coverage. A subsequent native injection/GLS recovery should
+refit covariance and preserve evidence of blocked cases. Retain
+guarded reference only as diagnostic; no science adopted.
