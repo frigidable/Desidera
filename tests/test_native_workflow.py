@@ -88,10 +88,22 @@ def test_full_native_workflow(tmp_path):
     with pytest.raises(WorkflowBlocked,match="GEOMETRY_REVIEW"):
         run_reviewed_annular_workflow(prepared,**dict(args,geometry_confirmed=False),output=path)
     assert not path.exists()
+    from lsbpipe.gui.joint_native_inputs import JointNativeInputs
+    from lsbpipe.gui.joint_launch import run_joint_launch, export_joint_launch
+    inputs=JointNativeInputs("synthetic-native-workflow",("dr9","south","0965p780"),
+        anchor,"synthetic-draft",tuple(frames),tuple(scenes),tuple(psfs),
+        tuple(identities),tuple({"band":f.band,"fixture":"synthetic"} for f in frames))
+    session={"inputs":inputs,"prepared":prepared,"config":{
+        "geometry":geo,"annular":ann,"covariance":cov,"fit":fs,
+        "asymptotic":{"aperture_count":6},"authored":{"fixture":"synthetic"}}}
+    with pytest.raises(WorkflowBlocked,match="MASK_REVIEW"):
+        run_joint_launch(session,masks_confirmed=False,geometry_confirmed=True)
     from importlib.util import find_spec
     has_matplotlib=find_spec("matplotlib") is not None
-    out=run_reviewed_annular_workflow(prepared,**args,output=path,
-        asymptotic_settings={"aperture_count":6},publication=has_matplotlib)
+    out=run_joint_launch(session,masks_confirmed=True,geometry_confirmed=True)
+    assert not path.exists()
+    assert out["fit"]["native_launch_evidence"]["project_id"]=="synthetic-native-workflow"
+    export_joint_launch(path,session,out,publication=has_matplotlib)
     assert "asymptotic_diagnostic" in out["fit"]
     assert out["stage"]=="DIAGNOSTIC_COMPLETE"
     assert out["fit"]["holdout"] is not None
