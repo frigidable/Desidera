@@ -956,3 +956,54 @@ control/recovery evidence. The previous native C cannot be used
 as the corrected fit covariance. No geometry retuning, original
 FITS modification, science adoption or new numerical implementation
 in this attribution increment.
+
+
+## Native background exclusion implementation
+
+SceneState now supports BACKGROUND_EXCLUDE, separate from hard and
+photometric contamination masks. Explicit SKY_FIT and SKY_HOLDOUT
+operations exclude these pixels; PHOTOMETRY and GEOMETRY do not.
+The independent native sky/halo block estimator rejects an entire
+complete tile when any pixel intersects a BACKGROUND_EXCLUDE layer,
+regardless of usable-pixel fraction. This applies to both training
+roles and both holdout/control roles. Existing TARGET_PROTECT semantics
+are unchanged. The resulting fit retains mask digests, source/reason,
+pixel counts, whole-block policy and number of intersecting complete
+tiles (including tiles that might already fail other gates).
+Correction provenance and the native workflow report retain these
+facts; the covariance uses the refitted corrections and exact accepted
+block list. No old covariance may be transplanted to new records.
+
+native_background_edge_layer takes a validated NativeBandFrame, explicit
+full raster shape, verified integer window and four pixel margins.
+It constructs the mask in full native pixel coordinates, not distance
+to a cutout border. Right/top convention is the historical nx/ny
+coordinate boundary. Caller is responsible for verifying full-shape
+and window WCS identity; no default margin or implicit edge inference.
+A generic background exclusion may also be constructed explicitly
+as a same-grid MaskLayer. No new interactive editor for these layers
+has been implemented in this increment.
+
+For NGC2146sat run the existing pixel replay with the explicit
+--background-right-edge-arcsec 25 and a new output filename. It
+verifies the original FITS and reference once again, uses the actual
+right brick edge at full x=3600, converts width using the verified
+historical .262 arcsec pixel scale, and keeps every other hypothesis
+unchanged. It asserts exact common validity before/after adding
+the layer, and exact ring indices and formal variance against the
+frozen-correction current-WCS measurements. A new conditional C and
+GLS are calculated, never reused from the unguarded report.
+Historical closure stages are retained as regression gates in the
+same script; no separate replay is needed. The unguarded report is
+the comparison baseline, not an input to the covariance.
+
+The synthetic native workflow test now checks actual edge versus
+arbitrary cutout border, layer serialization, SKY_FIT/HOLDOUT and
+photometry semantics, rejection of whole crossing blocks, same ring
+support/IVAR and new covariance; the old C is rejected on new records.
+Exact-head CI and the guarded actual-FITS report are not yet confirmed.
+The chosen 25 arcsec exclusion is object-specific and is not a
+universal policy or statistically calibrated optimum. Empirical
+covariance calibration, matched guarded/unguarded cross-validation
+on original FITS, pixel recovery and final uncertainties remain
+separate gates.
