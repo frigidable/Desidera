@@ -24,6 +24,7 @@ REFERENCE_HASH = "b677b20fa4d53beea80bf315fbeceeea1db0e00c36c2c7cc7cb125f684e38c
 HOLDOUT_HASH = "2c695197c2f679fb569383cc4211b6dcf31f81538e44a23c34eb2331798b775f"
 KEY = "core26_compact_refit_50_L15_A50"
 HOLDOUT_KEY = "core26_compact_refit_45_L15_A50"
+SOURCE_CHECK_HASH = "f27db2ad782425a9344b28c67bb4e76dfe9d6ab3346f2eaf23cfb8bcaee3e0f0"
 
 
 def digest(data):
@@ -41,7 +42,7 @@ def csv_rows(z,name):
     return list(csv.DictReader(io.StringIO(z.read(name).decode("utf-8"))))
 
 
-def replay(template_archive, reference_archive, holdout_archive):
+def replay(template_archive, reference_archive, holdout_archive, source_check_archive=None):
     with zipfile.ZipFile(template_archive) as z:
         data=z.read(TEMPLATE_MEMBER)
     if digest(data)!=TEMPLATE_HASH:
@@ -65,6 +66,20 @@ def replay(template_archive, reference_archive, holdout_archive):
     d,c=t["d"],t["C"]
     np.testing.assert_allclose(d,[float(r["observed"]) for r in ordered],rtol=0,atol=1e-10)
     np.testing.assert_allclose(c,reference_cov,rtol=0,atol=1e-10)
+    source_check=None
+    if source_check_archive is not None:
+        with checked_archive(source_check_archive,SOURCE_CHECK_HASH) as z:
+            cross=[r for r in csv_rows(z,"rings.csv") if r["key"]=="baseline_compact_refit_50_L15_A50"]
+            cross=[r for b in "gr" for r in sorted((r for r in cross if r["band"]==b),key=lambda row:float(row["a"]))]
+            if len(cross)!=20:
+                raise ValueError("Incomplete cross-archive rings")
+            np.testing.assert_array_equal(d,[float(r["observed"]) for r in cross])
+            np.testing.assert_allclose(np.sqrt(np.diag(c)),[float(r["sigma"]) for r in cross],rtol=0,atol=1e-12)
+            with np.load(io.BytesIO(z.read("covariances.npz")),allow_pickle=False) as cov:
+                np.testing.assert_array_equal(c,cov["baseline_compact_refit_50_L15_A50"])
+                ix=np.r_[0:9,10:19]
+                np.testing.assert_array_equal(c[np.ix_(ix,ix)],cov["baseline_compact_refit_45_L15_A50"])
+            source_check={"archive_sha256":SOURCE_CHECK_HASH,"exact_ring_and_covariance_match":True}
     # Original archived vector uses log I0, log scale, linear index.
     # The new fitting convention uses log for all three parameters.
     initial,lo,hi=(t[k].copy() for k in ("init","lo","hi"))
@@ -103,6 +118,9 @@ def replay(template_archive, reference_archive, holdout_archive):
             "reference_key":KEY,"band_order":["g","r"],
             "source_sha256":{"template_member":TEMPLATE_HASH,"reference":REFERENCE_HASH,
                              "holdout":HOLDOUT_HASH},
+            "cross_archive_check":source_check,
+            "training_fit":{"chi2":fitted["chi2"],"dof":fitted["dof"],
+                            "physical_parameter_vector":np.exp(fitted["parameters"]).tolist()},
             "full_fit":{"chi2":full["chi2"],"dof":full["dof"],
                         "physical_parameter_vector":np.exp(full["parameters"]).tolist(),
                         "parameter_order_per_band":["I0_nMgy_per_pixel","scale_arcsec","index"],
@@ -117,9 +135,10 @@ def main():
     p.add_argument("--template-archive",required=True,type=Path)
     p.add_argument("--reference-archive",required=True,type=Path)
     p.add_argument("--holdout-archive",required=True,type=Path)
+    p.add_argument("--source-check-archive",type=Path)
     p.add_argument("--output",required=True,type=Path)
     a=p.parse_args()
-    result=replay(a.template_archive,a.reference_archive,a.holdout_archive)
+    result=replay(a.template_archive,a.reference_archive,a.holdout_archive,a.source_check_archive)
     with a.output.open("x",encoding="utf-8") as f:
         json.dump(result,f,indent=2,allow_nan=False)
         f.write("\n")
