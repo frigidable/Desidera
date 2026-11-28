@@ -57,3 +57,22 @@ def test_native_injection_preserves_parent_and_excludes_synthetic_export(tmp_pat
     with pytest.raises(ValueError,match="Synthetic injection"):
         export_annular_diagnostic(tmp_path/"observational.zip",[record],np.eye(3),{})
     assert not (tmp_path/"observational.zip").exists()
+
+
+def test_replay_differential_ring_response_keeps_signed_bias(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"scripts"))
+    from replay_ngc2146sat_pixels import differential_ring_response
+    prior=dict(ring_index=np.array([[0,0],[1,-1]]),ring_index_sha256="ring",
+        valid_sha256="valid",geometry={},formal_diagonal_variance_nMgy2=np.ones(2),
+        observed_flux_nMgy=np.array([10.,-2.]))
+    current=dict(prior,observed_flux_nMgy=np.array([12.,-2.5]))
+    signal=np.array([[1.,2.],[1.,100.]])
+    row=differential_ring_response(prior,current,signal)
+    np.testing.assert_array_equal(row["truth_ring_nMgy"],[3.,1.])
+    np.testing.assert_array_equal(row["bias_ring_nMgy"],[-1.,-1.5])
+    assert row["fractional_support_bias"]==pytest.approx(-.625)
+    null=differential_ring_response(prior,current,np.zeros((2,2)))
+    assert null["fractional_support_bias"] is None
+    with pytest.raises(ValueError,match="support/geometry"):
+        differential_ring_response(prior,dict(current,valid_sha256="changed"),signal)

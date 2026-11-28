@@ -135,6 +135,167 @@ def serialize(value):
     return value
 
 
+
+DISTRIBUTED_REPORT_SHA="a27c94ab76f98d0409adb7c17f3c41a77ae22570e5db574f31bf611c0f21e68f"
+
+
+def differential_ring_response(prior, current, signal):
+    """Exact signed differential on identical measured native support."""
+    for key in ("ring_index_sha256","valid_sha256","geometry"):
+        if prior[key]!=current[key]:
+            raise ValueError("Differential support/geometry changed: "+key)
+    for key in ("ring_index","formal_diagonal_variance_nMgy2"):
+        np.testing.assert_array_equal(prior[key],current[key])
+    ring=prior["ring_index"]
+    use=ring>=0
+    if signal.shape!=ring.shape or not np.isfinite(signal).all():
+        raise ValueError("Invalid injection truth raster")
+    truth=np.bincount(ring[use],weights=signal[use],
+                      minlength=len(prior["observed_flux_nMgy"]))
+    recovered=current["observed_flux_nMgy"]-prior["observed_flux_nMgy"]
+    bias=recovered-truth
+    total=float(truth.sum())
+    return dict(truth_ring_nMgy=truth,recovered_ring_change_nMgy=recovered,
+        bias_ring_nMgy=bias,truth_support_nMgy=total,
+        recovered_support_change_nMgy=float(recovered.sum()),
+        bias_support_nMgy=float(bias.sum()),
+        fractional_support_bias=float(bias.sum()/total) if total>0 else None)
+
+
+def verify_distributed_baseline(path, report):
+    raw=path.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=DISTRIBUTED_REPORT_SHA:
+        raise ValueError("Distributed baseline JSON SHA-256 mismatch")
+    old=json.loads(raw)
+    if old["complete"] is not True or old["science_adopted"] is not False:
+        raise ValueError("Invalid diagnostic baseline status")
+    before,now=old["stages"],report["stages"]
+    for b in "gr":
+        p,q=(s["E_new_annuli"]["bands"][b] for s in (before,now))
+        for key in ("ring_index_sha256","valid_pixel_count","formal_variance_nMgy2"):
+            np.testing.assert_array_equal(p[key],q[key])
+        np.testing.assert_allclose(p["record_flux_nMgy"],q["record_flux_nMgy"],rtol=1e-7,atol=1e-9)
+        p,q=(s["D_new_sky_halo"]["bands"][b] for s in (before,now))
+        for key in ("n_far","n_near","n_holdout","n_far_control","n_far_validation"):
+            if p[key]!=q[key]:
+                raise ValueError("Baseline role count mismatch: "+b+" "+key)
+        np.testing.assert_allclose(p["halo_amplitude"],q["halo_amplitude"],rtol=1e-7,atol=1e-10)
+    np.testing.assert_allclose(before["F_new_covariance"]["covariance_nMgy2"],
+        now["F_new_covariance"]["covariance_nMgy2"],rtol=1e-6,atol=1e-8)
+    for limit in ("45","50"):
+        p,q=(s["G_new_gls"][limit] for s in (before,now))
+        np.testing.assert_allclose(p["parameters"],q["parameters"],rtol=1e-6,atol=1e-7)
+    return DISTRIBUTED_REPORT_SHA
+
+
+def run_injection_suite(stage,frames,scenes,psfs,frozen,settings,geometry,
+                        anchor,ann,records,baseline_prepared,baseline_cov,
+                        baseline_fits,initial,bounds):
+    """12 single-band injections; no extra noise and no independent trials."""
+    from lsbpipe.photometry.pixel_injection import inject_native_sersic
+    ids=[(f.native_input_sha256,f.native_grid_fingerprint) for f in frames]
+    main=np.exp(baseline_fits["50"]["parameters"]).reshape(2,3)
+    stage.update(protocol="SINGLE_BAND_DIFFERENTIAL_ON_REAL_COADD",
+        noise_realizations=0,independent_trials=False,geometry_refitted=False,
+        compact_sources_refitted=False,upstream_sky_loss_tested=False,
+        covariance_calibrated=False,science_adopted=False,
+        normalization="target fraction of baseline observed support via adjoint operator; actual pixel truth used",
+        profiles={"main_body":main[:,1:],"extended":[35.,.8],"very_extended":[50.,1.]},
+        fractions=[.15,.30],trials=[])
+    for i,b in enumerate("gr"):
+        for name,scale,n in (("main_body",*main[i,1:]),("extended",35.,.8),
+                             ("very_extended",50.,1.)):
+            for fraction in (.15,.30):
+                trial=dict(band=b,shape=name,fraction=fraction,status="RUNNING")
+                stage["trials"].append(trial)
+                print("Injection",b,name,fraction,flush=True)
+                try:
+                    prior=records[i]
+                    target=float(prior["observed_flux_nMgy"].sum())*fraction
+                    unit=prior["operator"]@sersic_intensity(prior["radial_nodes_arcsec"],1.,scale,n)
+                    amp=target/float(unit.sum())
+                    if not np.isfinite(amp) or amp<=0:
+                        raise ValueError("Nonpositive injection normalization")
+                    inj=inject_native_sersic(frames[i],psfs[i],psf_identity=ids[i],
+                        geometry=geometry,anchor_icrs=anchor,profile=(amp,scale,n),
+                        max_work_pixels=2_000_000)
+                    children=list(frames)
+                    children[i]=inj.frame
+                    child_ids=[(f.native_input_sha256,f.native_grid_fingerprint) for f in children]
+                    compact=[c[0] for c in frozen]
+                    c=compact[i]
+                    compact[i]=NativeCorrection(c.kind,children[i].native_grid_fingerprint,
+                        children[i].native_input_sha256,"Frozen parent correction "+c.sha256,c.values)
+                    trial.update(injection=inj.metadata,target_support_nMgy=target)
+                    prep=prepare_scene_candidates(children,scenes,halo_settings=settings,
+                        compact_sources=compact,psfs=psfs,psf_identities=child_ids)
+                    trial["sky_halo"]={}
+                    for j,f in enumerate(children):
+                        h,h0=prep.halo_fits[j],baseline_prepared.halo_fits[j]
+                        for role in ("far","near","holdout","far_control","far_validation"):
+                            np.testing.assert_array_equal(h[role],h0[role])
+                        trial["sky_halo"][f.band]=dict(
+                            sky_coefficients=h["sky_coefficients"],halo_amplitude=h["amplitude"],
+                            sky_change=h["sky_coefficients"]-h0["sky_coefficients"],
+                            halo_change=h["amplitude"]-h0["amplitude"],holdout_rmse=h["holdout_rmse"])
+                    common=common_native_validity(children,prep.proposed_scenes)
+                    rec=tuple(prepare_native_annuli(f,s,geometry,corrections=c,psf=p,
+                        psf_input_sha256=f.native_input_sha256,psf_grid_id=f.native_grid_fingerprint,
+                        common_valid=common,**ann) for f,s,c,p in
+                        zip(children,prep.proposed_scenes,prep.corrections,psfs))
+                    trial["bands"]={}
+                    for j,f in enumerate(children):
+                        signal=inj.signal_nMgy_per_pixel if j==i else np.zeros(f.shape)
+                        trial["bands"][f.band]=differential_ring_response(records[j],rec[j],signal)
+                    trial["actual_support_fraction"]=trial["bands"][b]["truth_support_nMgy"]/float(prior["observed_flux_nMgy"].sum())
+                    cov=native_scene_block_covariance(children,rec,prep.halo_fits,
+                        length_arcsec=15.,mix=.5,minimum_control_tiles=12,clip_sigma=3.)
+                    if cov["noise_role_policy"]!=baseline_cov["noise_role_policy"]:
+                        raise ValueError("Noise allocation policy changed")
+                    np.testing.assert_array_equal(cov["matched_far_control_tiles"],
+                                                  baseline_cov["matched_far_control_tiles"])
+                    C=cov["covariance"]
+                    trial["covariance"]=dict(matrix_nMgy2=C,
+                        min_eigenvalue=float(np.linalg.eigvalsh(C)[0]),
+                        condition=float(np.linalg.cond(C)),
+                        control_statistics=cov["control_statistics"],noise_split=cov["noise_split"],
+                        n_matched_far_controls=cov["n_matched_far_controls"],
+                        external_validation=cov["external_validation"])
+                    if trial["covariance"]["min_eigenvalue"]<=0:
+                        raise ValueError("Conditional covariance not positive definite")
+                    trial["fits"]={}
+                    for limit in (45,50):
+                        row={}
+                        trial["fits"][str(limit)]=row
+                        try:
+                            tr=(np.arange(1,11)*5<=limit)&(np.arange(10)>0)
+                            te=np.arange(1,11)*5>limit
+                            fit=fit_native_covariance_sersic(rec,cov,train_rings=tr,test_rings=te,
+                                initial=initial,bounds=bounds)
+                            row.update({k:fit[k] for k in ("success","boundary","chi2","dof",
+                                "parameters","conditional_parameter_covariance","model_extrapolations","holdout")})
+                            if (not fit["success"] or fit["boundary"] or
+                                    fit["conditional_parameter_covariance"] is None or
+                                    (te.any() and fit["holdout"] is None)):
+                                raise ValueError("GLS or predictive gate failed")
+                            row["model_total_change_nMgy"]={
+                                f.band:fit["model_extrapolations"][f.band]["model_total"]-
+                                baseline_fits[str(limit)]["model_extrapolations"][f.band]["model_total"]
+                                for f in children}
+                            row["injected_band_model_total_differential_fractional_bias"]=(
+                                row["model_total_change_nMgy"][b]/inj.metadata["intrinsic_model_total_nMgy"]-1.)
+                            row["status"]="CONDITIONAL"
+                        except Exception as exc:
+                            row.update(status="BLOCKED",reason=str(exc),traceback=traceback.format_exc())
+                    trial["status"]="CONDITIONAL" if all(
+                        r["status"]=="CONDITIONAL" for r in trial["fits"].values()) else "BLOCKED"
+                except Exception as exc:
+                    trial.update(status="BLOCKED",reason=str(exc),traceback=traceback.format_exc())
+    stage["n_trials"]=len(stage["trials"])
+    stage["n_completed"]=sum(t["status"]=="CONDITIONAL" for t in stage["trials"])
+    stage["status"]="CONDITIONAL" if stage["n_completed"]==12 else "BLOCKED"
+
+
 def run(args,report):
     stages=report["stages"]
     print("Checking original files and exact archived reference...",flush=True)
@@ -353,7 +514,15 @@ def run(args,report):
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
-    report["complete"]=True
+    if args.differential_injection:
+        report["baseline_complete"]=True
+        stage=stages["H_native_differential_injection"]={"status":"RUNNING"}
+        stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
+        run_injection_suite(stage,frames,scenes,psfs,frozen,settings,geometry,anchor,ann,
+            rec2,prepared,cov,stages["G_new_gls"],initial,bounds)
+        report["complete"]=stage["status"]=="CONDITIONAL"
+    else:
+        report["complete"]=True
 
 
 def main():
@@ -365,11 +534,22 @@ def main():
     p.add_argument("--calibration-macroblock-tiles",type=int,default=None,
         help="Opt-in distributed far calibration outside the validation sector; no default")
     p.add_argument("--calibration-parity",type=int,choices=(0,1),default=0)
+    p.add_argument("--differential-injection",action="store_true",
+        help="Run the fixed 12-trial native differential suite, retaining blocked trials")
+    p.add_argument("--baseline-report",type=Path,
+        help="Verified distributed JSON; required for differential injection")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
+    if args.differential_injection:
+        if (args.baseline_report is None or args.background_right_edge_arcsec!=25.
+                or args.calibration_macroblock_tiles!=8 or args.calibration_parity!=0):
+            p.error("Injection requires the verified baseline, edge25, macroblock8, parity0")
+    elif args.baseline_report is not None:
+        p.error("Baseline report is only used by the differential injection suite")
     if args.output.exists():
         raise FileExistsError(args.output)
-    report={"status":STATUS,"scope":"REAL_NATIVE_FITS_STAGED_COMPARISON",
+    report={"status":STATUS,"scope":("REAL_NATIVE_DIFFERENTIAL_INJECTION"
+            if args.differential_injection else "REAL_NATIVE_FITS_STAGED_COMPARISON"),
             "complete":False,"covariance_calibrated":False,"science_adopted":False,"stages":{}}
     try:
         run(args,report)
