@@ -56,16 +56,31 @@ def load_reference(path):
     return m,a
 
 
-def read_window(path,window):
+def read_window(path,window,*,kind):
+    """Use the same science-HDU contract as the native quartet reader.
+
+    MASKBITS is optical HDU1; equally sized WISE masks are not candidates.
+    The fixed historical window still requires the exact native dimensions.
+    """
+    from lsbpipe.surveys.dataset_integrity import _science_hdu_index
+    if kind not in ("image","invvar","nexp","maskbits"):
+        raise ValueError("Unknown native FITS product")
     x0,y0,x1,y1=window
+    if not 0<=x0<x1<=3600 or not 0<=y0<y1<=3600:
+        raise ValueError("Historical window lies outside the native brick")
     with fits.open(path,memmap=False) as hdus:
-        candidates=[h for h in hdus if h.header.get("NAXIS")==2
-                    and (h.header.get("NAXIS2"),h.header.get("NAXIS1"))==(3600,3600)]
-        if len(candidates)!=1:
-            raise ValueError("Expected one full native 3600 x 3600 image: "+str(path))
-        h=candidates[0]
+        index=_science_hdu_index(hdus,kind)
+        h=hdus[index]
+        h.verify("exception")
+        if h.data is None or h.data.shape!=(3600,3600):
+            raise ValueError(f"{kind}: selected science HDU {index} is not 3600 x 3600: {path}")
+        if kind=="maskbits" and (h.data.dtype.kind not in "iu" or h.data.dtype.itemsize not in (2,4)):
+            raise ValueError("Optical MASKBITS must be a 16/32-bit integer raster")
         data=np.array(h.data[y0:y1,x0:x1],copy=True)
-        wcs=WCS(h.header).celestial.slice((slice(y0,y1),slice(x0,x1)))
+        native=WCS(h.header).celestial
+        if not native.has_celestial or native.pixel_n_dim!=2:
+            raise ValueError(f"{kind}: science HDU lacks a two-dimensional celestial WCS")
+        wcs=native.slice((slice(y0,y1),slice(x0,x1)))
         unit=h.header.get("BUNIT")
     return data,wcs,unit
 
@@ -134,12 +149,12 @@ def run(args,report):
     wref=WCS(fits.Header(m["wcs_header"])).celestial
     frames=[];psfs=[];frozen=[];band_checks={}
     stages["A_native_pixels"]={"status":"RUNNING","bands":band_checks}
-    bits,bw,_=read_window(pre["files"]["maskbits"]["path"],m["window_xyxy"])
+    bits,bw,_=read_window(pre["files"]["maskbits"]["path"],m["window_xyxy"],kind="maskbits")
     for b in "gr":
         inputs={}
         checks={}
         for kind in ("image","invvar","nexp"):
-            image,w,unit=read_window(pre["files"][b+"_"+kind]["path"],m["window_xyxy"])
+            image,w,unit=read_window(pre["files"][b+"_"+kind]["path"],m["window_xyxy"],kind=kind)
             diff=max_wcs_difference(w,wref,shape)
             if image.shape!=shape or not np.isfinite(diff) or diff>1e-5:
                 raise ValueError("Native WCS or shape mismatch: "+b+" "+kind)
