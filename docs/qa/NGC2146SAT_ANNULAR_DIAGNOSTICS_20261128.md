@@ -1007,3 +1007,69 @@ universal policy or statistically calibrated optimum. Empirical
 covariance calibration, matched guarded/unguarded cross-validation
 on original FITS, pixel recovery and final uncertainties remain
 separate gates.
+
+
+### Completed guarded native replay at 03cb606
+
+Actual user report pixel-replay-edge25.json SHA-256
+b13e4e9e3f4f3710abe8aa23a083a9025546d53f7d96917f675001c86df2136b
+has complete=true. Original byte identities and frozen pixel closure
+are unchanged. Explicit right-edge width 25 arcsec corresponds to
+95.419847 native pixels; the layer contains 131575 pixels and
+intersects 516 complete tiles (not all otherwise eligible).
+Far training 915 -> 726; near training 26/205, near holdout 63/145,
+and matched far controls 196 unchanged. Common ring support and
+formal variances are exactly unchanged (69928 current pixels).
+Halo amplitudes g=.004481279848153232 and r=.003328684811270945,
+near holdout RMSE .000421721110471758 and .000790321389751353
+nMgy/pixel. Guarded r RMSE drops 6.59% relative to unguarded.
+The edge attribution is confirmed at fixed settings on the original
+FITS, but no universal width or physical origin of edge structure
+is established.
+
+Observed-support sums at 50 arcsec g=197.92530947586005,
+r=321.13389465817306 nMgy; differences relative to unguarded
++0.65916% and -7.06017%, relative to frozen current-WCS corrections
+-3.09196% and -.12212%. Extinction-corrected observed-support
+magnitudes (using historical Ag/Ar) 16.45340578,16.02760230,
+color .42580348. By linear delta method with the new conditional
+20x20 covariance and summing all ten rings per band, aperture
+flux covariance [[184.22152973,67.79485089],[67.79485089,489.44691440]]
+nMgy^2. Conditional magnitude sigmas .07445488/.07479817 and
+color sigma .09286326 mag (unguarded .08243968).
+These are observed-support conditional errors only, not calibrated
+total magnitudes or complete uncertainty budgets. No extinction or
+zero-point uncertainty is included in these sigmas.
+
+New C symmetric, positive definite; min eigenvalue .0208553156,
+condition number 3203.42334. Robust control scales .000455142,
+.000633581, correlation .252643247; coherent scales .000404979,
+.000515385, correlation .349053711. Conditional holdout 45->50:
+residuals (3.660777384,1.900163266) nMgy, sigmas
+(.94332391,1.36800440), chi2=15.479461045, marginal standardized
+residuals 3.88072/1.38900. Full fits 45/50: chi2=38.747432715/10
+and 54.043098886/12; both interior. Lower chi2 across changed
+covariances is not a likelihood comparison. The g excess persists
+under the guarded model; no calibrated significance or second
+component is established.
+
+50 arcsec model extrapolations: total (223.341007586,344.402611669)
+nMgy, half-light semimajor radii (27.62421277,26.50418338) arcsec,
+indices (.565335570,.507844452), extinction-corrected magnitudes
+(16.32223793,15.95165157), color .37058636. Fits limited to 45
+arcsec give model color .40980586. Uncertainty in extrapolated
+totals not available from the replay JSON alone; do not use the
+observed-aperture errors as their uncertainties. Guarded model is
+a preferred diagnostic working hypothesis only, not adopted science.
+
+Exact 03cb606 CI: Survey Explorer tests run 46165890974 succeeded
+in all six jobs (science core on Windows/Linux Python 3.10/3.12,
+wheel and GUI import). UI run 46165891000 failed in Offline GUI
+smoke tests with Windows heap-corruption exception 0xc0000374
+while the worker was in ellipse_seed._outer_boundary/add_edge.
+This does not identify the cause of memory corruption. The native
+CLI replay succeeded separately. No numerical change in this record.
+Next gate: assess spatial noise model with matched held-out controls
+and differential pixel recovery on a fixed guarded support; do not
+repeat historical closure as a standalone task or infer empirical
+coverage from the existing conditional matrix.
