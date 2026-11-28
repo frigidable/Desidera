@@ -1259,3 +1259,77 @@ CI and original-FITS distributed replay have not yet been confirmed.
 The original-FITS comparison is a required next gate, not an already
 measured improvement. No new GUI editor or galaxy-scale recovery
 calibration in this increment, no automatic science adoption.
+
+
+### Completed native distributed replay at 053169a
+
+User report pixel-replay-distributed.json SHA-256
+a27c94ab76f98d0409adb7c17f3c41a77ae22570e5db574f31bf611c0f21e68f
+complete=true. All eight original byte identities match, same 69928
+current ring pixels, exact common ring indices and formal variance.
+Macroblock parity0, size8 tiles, PA180 width60 buffer10, fixed
+edge25. Far sky training 335, calibration391, validation196 matched
+tiles; near train 26/205 and near holdout63/145 g/r. Halo amplitudes
+.004227596339833753/.003653858710900693; holdout RMSE
+.0004193905439953714/.000800383350901415 nMgy/pixel.
+Control robust scales .0004177064974873191/.00067864903811444,
+correlation .17221656062893054; coherent scales
+.00036035810181453/.00056828328236626, correlation .2383922922.
+Native ring covariance is positive definite (min eig .01906000873
+nMgy^2, condition number 5219.4872).
+
+Single external sector standardized RMS g/r 1.0184399/1.0086185,
+mean .1638913/.4191530, marginal 95% nominal coverage .9336735
+in both bands, joint .9285714. Centered standardized scatter
+1.0051664/.9173996. Positive mean residuals .00008113854/
+.00033067572 nMgy/pixel; r residual mean is non-negligible.
+25 complete 2x2 groups: RMS .9178459/.8370468; marginal coverage
+.92/.96. One previously explored sector, not independent exposures
+or aperture-scale calibration; no claim of uniform improvement
+across sectors. No noise-parameter uncertainty propagated.
+
+Observed-support fluxes 197.58851424/316.82392594 nMgy, conditional
+summed C [[152.95396125,49.60842373],[49.60842373,747.50944258]]
+nMgy^2. Using historical Ag=.30534089167416095 and
+Ar=.20568233679980039, observed magnitudes 16.45525487/16.04227274,
+color .41298213; conditional sigmas .06795838/.09369463/.10737174.
+Full GLS chi2=40.6446008336/10 (45 arcsec), 57.0665503755/12
+(50 arcsec), both interior. Conditional holdout chi2=16.6799159983,
+residuals 3.5718427202/1.7635863919 nMgy, marginal standardized
+residuals 4.02219658/1.21655703. Persistent g excess does not
+establish a calibrated detection of a second component.
+
+Independently propagated the saved 6x6 log-parameter covariance by
+central finite differences (step 1e-5), fixed nested-ellipse geometry
+and pixel area .262^2, integrating d(pi*q*a^2)/da with analytic outer
+tail and root solving the true model half-light radius. Independently
+integrated totals and half-light radii agree with the report to
+floating-point precision. For 50 arcsec fit, total fluxes
+224.9666943741/328.1523659931 nMgy; magnitude/color values
+16.31436354/16.00412881/.31023473; conditional sigmas
+.10136236/.12154524/.14772545 mag; mag covariance
+[[.01027433,.00161238],[.00161238,.01477325]] mag^2.
+Half-light semimajor radii 27.80159416/25.91282149 arcsec,
+sigmas 1.46257498/1.34785259; indices .56683642/.49646353,
+sigmas .03513845/.03272178. Fit to 45 arcsec gives
+g/r/color 16.38033931/16.02017396/.36016536 and conditional
+sigmas .09752303/.12135073/.14432753; radii
+26.52732848/25.66147809 with sigmas 1.32014078/1.31529495.
+Assuming the historical provisional independent ZP .02 mag per band
+and shared sigma_EBV=.009500338882207872 with coefficients
+3.214/2.165, the 50 arcsec model conditional-plus-assumed-calibration
+sigmas are .10773421/.12488514/.15073861 mag. These are not a
+complete error budget: no calibrated covariance, mask/geometry/PSF
+uncertainty, alternative profiles or sky/halo-family uncertainty
+included. Do not average the two sky allocations as independent
+measurements or select by galaxy chi2.
+
+Exact 053169a CI: Survey Explorer tests 46166967138 all six jobs
+success; Windows offline Qt baseline 46166967159 success.
+Earlier intermittent Windows heap corruption is not proven fixed
+by one successful run; screenshots not independently inspected.
+Next use the fixed distributed and guarded diagnostic configuration
+for native differential injection with full sky/halo, covariance and
+GLS refits, and separately assess aperture-scale control transfer.
+Do not repeat historical closure alone. No numerical code changes
+or adopted science in this record.
