@@ -90,7 +90,8 @@ def test_noise_split_and_exact_independent_ivar_propagation():
                                np.diag(v)+q@np.diag(t)@q.T)
 
 
-def test_native_scene_block_covariance_pipeline():
+@pytest.mark.parametrize("distributed",[False,True])
+def test_native_scene_block_covariance_pipeline(distributed):
     WCS=pytest.importorskip("astropy.wcs").WCS
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -132,7 +133,8 @@ def test_native_scene_block_covariance_pipeline():
         fit=fit_native_independent_sky_halo(f,scene,star_icrs=(96.,78.),galaxy_icrs=gi,
             core_arcsec=4,cutoff_arcsec=20,power=0,pivot_arcsec=8,
             galaxy_guard_arcsec=11,far_star_guard_arcsec=25,rays=(),block_size=3,
-            minimum_block_fraction=.8,holdout_pa_deg=0,holdout_width_deg=90,buffer_deg=10)
+            minimum_block_fraction=.8,holdout_pa_deg=0,holdout_width_deg=90,buffer_deg=10,
+            calibration_macroblock_tiles=3 if distributed else None)
         for layer in fit["proposed_layers"]:
             scene=scene.with_layer(layer)
         frames.append(f);scenes.append(scene);fits.append(fit)
@@ -157,6 +159,29 @@ def test_native_scene_block_covariance_pipeline():
     assert np.linalg.eigvalsh(result["covariance"]).min()>0
     assert not result["covariance_calibrated"]
     assert result["covariance_model"]=="ADDITIVE_COHERENT_TILE_AND_INDEPENDENT_IVAR"
+    if distributed:
+        for h in fits:
+            roles=np.stack([h[k] for k in ("far","near","holdout","far_control","far_validation")])
+            assert np.all(roles.sum(axis=0)==1)
+            assert np.all(h["sky_influence"][:,~h["far"]]==0)
+            assert h["far_control"].sum()>8 and h["far_validation"].sum()>8
+        val=result["external_validation"]
+        assert result["noise_role_policy"]=="DISTRIBUTED_MACROBLOCK_CALIBRATION"
+        assert val["n_matched_validation_tiles"]>=8
+        assert val["includes_frozen_plane_influence"] and not val["covariance_calibrated"]
+        assert not set(result["matched_far_control_tiles"])&set(val["tile_xy_native"])
+        assert np.all(np.isfinite(val["residual_nMgy_per_pixel"]))
+        assert np.all(val["predictive_sigma_nMgy_per_pixel"]>0)
+        assert 0<=val["joint_fraction_within_nominal_95"]<=1
+        # Deliberate same-band leakage must block instead of reporting a
+        # predictive interval with calibration data in its test sample.
+        badfit=dict(fits[0],far_validation=fits[0]["far_validation"]|fits[0]["far_control"])
+        with pytest.raises(ValueError,match="validation block roles"):
+            native_scene_block_covariance(frames,records,[badfit,fits[1]],
+                length_arcsec=5,mix=.5,minimum_control_tiles=8,clip_sigma=3.)
+    else:
+        assert result["noise_role_policy"]=="LEGACY_SECTOR_CONTROL"
+        assert result["external_validation"] is None
     bad=dict(records[0],ring_index_sha256="not-the-original")
     with pytest.raises(ValueError):
         native_scene_block_covariance(frames,[bad,records[1]],fits,
