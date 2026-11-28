@@ -627,3 +627,26 @@ fixed/constant/variable PSF-forward optimizer exists but its candidate
 evaluation and selection are not yet wired to this dialog. No full
 checkpoint of partially computed sessions, scientific acceptance,
 real NGC2146sat replay, or calibrated empirical recovery is claimed.
+
+
+## Geometry comparison UI: acceptance plan
+
+Use the existing PSF-forward geometry solver without modifying its
+objective, bounds, numerical tolerances or masks. After mask review,
+the researcher may explicitly specify a circular native sky region
+and held-out angular sector, complete native block size, exclusion
+buffer, scales, bounds and regularization. Freeze the geometric split
+before seeing intensities. Retain exact native identities and support
+hashes. The fixed reference is the supplied inner ellipse (not the
+entire supplied variable hypothesis); use the existing supplied
+transition and profile triples. No automatic selection by score.
+Display all candidates, their training/holdout scores, regularization,
+convergence and rank. Only an interior full-rank candidate may be
+selected for further diagnostics. A selection change clears the GLS
+result and confirmation; stale sessions cannot accept a worker result.
+Archive the explicit selected geometry and comparison evidence, not
+just the original seed. The final annular holdout is not independently
+validated after geometry selection from the same images. Report this
+limitation. A failed comparison leaves the explicit supplied geometry
+available only through a fresh confirmation. No adoption, FITS writes,
+network, or change to the existing photometry.
