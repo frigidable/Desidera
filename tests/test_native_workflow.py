@@ -141,6 +141,9 @@ def test_full_native_workflow(tmp_path):
     from lsbpipe.photometry.joint_archive_review import read_joint_archive
     review=read_joint_archive(path,project_id="synthetic-native-workflow",
         source_triplet=("dr9","south","0965p780"),target_icrs=anchor,target_radius_arcsec=60.)
+    with pytest.raises(ValueError,match="different project or source"):
+        read_joint_archive(path,project_id="wrong-project",
+            source_triplet=("dr9","south","0965p780"),target_icrs=anchor,target_radius_arcsec=60.)
     assert len(review["rows"])==12
     assert review["archive_sha256"]
     assert bool(review["figures"])==has_matplotlib
