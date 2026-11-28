@@ -278,6 +278,14 @@ def run(args,report):
         far_star_guard_arcsec=130.,rays=(),block_size=16,minimum_block_fraction=.7,
         holdout_pa_deg=180.,holdout_width_deg=60.,buffer_deg=10.,sky_degree=1)
         for cut in (70.,100.)]
+    if args.calibration_macroblock_tiles is not None:
+        if args.background_right_edge_arcsec != 25.:
+            raise ValueError("This NGC2146sat distributed experiment requires the fixed 25 arcsec edge guard")
+        for k in settings:
+            k.update(calibration_macroblock_tiles=args.calibration_macroblock_tiles,
+                     calibration_parity=args.calibration_parity)
+    elif args.calibration_parity!=0:
+        raise ValueError("Calibration parity requires macroblock allocation")
     stages["D_new_sky_halo"]={"status":"RUNNING","settings":settings,
         "nominal_galaxy_subtraction":False,"compact_source_model":"FROZEN_HISTORICAL"}
     # Enforce exact common support also in training: use shared hard
@@ -310,6 +318,8 @@ def run(args,report):
                 "holdout_rmse":h["holdout_rmse"],"n_far":int(h["far"].sum()),
                 "n_near":int(h["near"].sum()),"n_holdout":int(h["holdout"].sum()),
                 "n_far_control":int(h["far_control"].sum()),
+                "n_far_validation":int(h["far_validation"].sum()),
+                "noise_role_policy":h["noise_role_policy"],
                 "background_exclusions":h["background_exclusions"],
                 "background_exclusion_policy":h["background_exclusion_policy"],
                 "n_background_intersecting_complete_blocks":h["n_background_intersecting_complete_blocks"]}
@@ -329,6 +339,7 @@ def run(args,report):
     stages["F_new_covariance"].update(status="CONDITIONAL",covariance_nMgy2=cov["covariance"],
         n_matched_far_controls=cov["n_matched_far_controls"],
         control_statistics=cov["control_statistics"],noise_split=cov["noise_split"],
+        noise_role_policy=cov["noise_role_policy"],external_validation=cov["external_validation"],
         historical_covariance_reused=False)
     stages["G_new_gls"]={"status":"RUNNING"}
     for limit in (45,50):
@@ -337,7 +348,8 @@ def run(args,report):
         fit=fit_native_covariance_sersic(rec2,cov,train_rings=tr,test_rings=te,
             initial=initial,bounds=bounds)
         stages["G_new_gls"][str(limit)]={k:fit[k] for k in
-            ("success","boundary","chi2","dof","parameters","model_extrapolations","holdout")}
+            ("success","boundary","chi2","dof","parameters","conditional_parameter_covariance",
+             "model_extrapolations","holdout")}
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
@@ -350,6 +362,9 @@ def main():
     p.add_argument("--data-root",type=Path,required=True)
     p.add_argument("--background-right-edge-arcsec",type=float,default=None,
         help="Explicit background-only right native brick exclusion; no default")
+    p.add_argument("--calibration-macroblock-tiles",type=int,default=None,
+        help="Opt-in distributed far calibration outside the validation sector; no default")
+    p.add_argument("--calibration-parity",type=int,choices=(0,1),default=0)
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
     if args.output.exists():
