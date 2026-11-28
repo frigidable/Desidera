@@ -206,6 +206,20 @@ class JointArchiveDialog(QDialog):
             lines.extend(["",entry["dataset_id"],
                           "Native array SHA-256: "+entry["native_input_sha256"],
                           "Grid: "+entry["grid_id"]])
+        launch=fit.get("native_launch_evidence")
+        if isinstance(launch,dict) and "selected_geometry" in launch:
+            lines.extend(["","Selected geometry: "+str(launch.get("geometry_kind")),
+                          str(launch["selected_geometry"])])
+            comparison=launch.get("geometry_comparison")
+            if isinstance(comparison,dict):
+                lines.extend(["Geometry comparison candidate: "+str(comparison.get("selected_mode")),
+                    "Geometry scores are conditional, not calibrated chi-square.",
+                    "Final ring holdout is not independent of geometry selection.",
+                    "Geometry uncertainty propagated: no"])
+                for mode,row in comparison.get("candidates",{}).items():
+                    lines.append(f"{mode}: training {row.get('training_weighted_score')}; "
+                                 f"held-out {row.get('holdout_weighted_score')}; "
+                                 f"penalty {row.get('regularization_penalty')}")
         held=fit.get("holdout")
         if isinstance(held,dict):
             lines.extend(["",f"Held-out conditional chi-square: {held.get('chi2','not recorded')}"])
