@@ -581,3 +581,49 @@ launch visual review, interactive stale-state/worker tests, high-DPI
 review and full real-FITS replay remain outstanding. At this increment
 new exact-head CI has not yet been observed. Do not mark the GUI or
 scientific methods accepted based on source or test presence.
+
+
+## Structured research settings editor (follow-up)
+
+Photometry → Apertures → Run joint photometry → Configure and prepare
+now opens JointSettingsDialog. The editor has four pages:
+Star / sky (separate per-band parameters and optional ray knots),
+Geometry (inner/outer nodes and transition), Annuli / covariance
+(ring and model grids, coverage and conditional noise hypotheses),
+and Fit / asymptote (explicit ring roles, per-band physical Sérsic
+triples and optional plateau settings). Enter the ordered native bands
+including the current Scene band. North excludes i. Numerical fields
+are initially empty, not NGC2146sat-derived defaults.
+
+Grids accept space-separated radii or max:count (uniform from zero,
+count including both endpoints). Ray lines are PA ; distance width ;
+distance width ; ... with full widths in arcsec. Ring roles are T
+(training), H (held out), X (unused), one per ring. Import preserves
+band order, physical profile ordering and exact stored radial nodes;
+multiline fields avoid QLineEdit truncation. A validated settings
+configuration can be saved explicitly as a new JSON file (no overwrite)
+or passed directly in memory to preparation. Cancel does not discard
+the prior completed launch. Editing invalidates the validation status.
+No FITS or project science is opened or written by the editor itself.
+
+The shared preflight additionally checks numerical halo guards, ICRS
+range, block size consistency, coverage fractions, covariance ranges,
+and optional asymptotic/plateau bounds before native preparation. This
+is syntax/domain validation, not a determination that the requested
+radii, control blocks, geometry, PSF or uncertainty model are adequate.
+Existing native science gates remain unchanged.
+
+Tests cover save/read roundtrip, no overwrite, rejected configuration,
+6001-node import and uniform grid entry, per-band order, ray knots,
+empty/invalid editor and no writes on Use. Four offline editor-page
+captures include narrow annular and profile pages; actual screenshots
+and visual inspection are pending. Prior launch commit 55807f0 had
+package-wheel success; other science jobs and UI capture were canceled
+by subsequent pushes (46156454707 and 46156454399). This increment
+has not yet passed exact-head CI.
+
+The GUI still takes an explicit nested geometry hypothesis; the
+fixed/constant/variable PSF-forward optimizer exists but its candidate
+evaluation and selection are not yet wired to this dialog. No full
+checkpoint of partially computed sessions, scientific acceptance,
+real NGC2146sat replay, or calibrated empirical recovery is claimed.
