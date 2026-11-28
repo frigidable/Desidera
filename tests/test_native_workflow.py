@@ -193,6 +193,65 @@ def test_full_native_workflow(tmp_path):
     with pytest.raises(WorkflowBlocked,match="COVERAGE"):
         run_reviewed_annular_workflow(prepared,**dict(args,fit_settings=bad))
 
+    # Background-only edge guard: same annular support, different block
+    # training and fresh covariance. Artificial fixture, not observed data.
+    from lsbpipe.scene import evaluate_mask, MaskLayer, LayerKind
+    from lsbpipe.photometry.stellar_contamination import native_background_edge_layer
+    from lsbpipe.photometry.native_annular_diagnostic import (
+        common_native_validity, prepare_native_annuli, fit_native_covariance_sersic,
+    )
+    from lsbpipe.photometry.block_covariance import native_scene_block_covariance
+    margins=dict(left=0.,right=4.5,bottom=0.,top=0.)
+    layers=[native_background_edge_layer(f,full_shape=(81,100),
+        window_xyxy=(19,0,100,81),margins_pixels=margins,reason="synthetic edge")
+        for f in frames]
+    assert all(l.kind==LayerKind.BACKGROUND_EXCLUDE for l in layers)
+    assert np.all(layers[0].data[:,77:]) and not layers[0].data[:,:77].any()
+    interior=native_background_edge_layer(frames[0],full_shape=(100,100),
+        window_xyxy=(0,0,81,81),margins_pixels=margins,reason="synthetic interior")
+    assert not interior.data.any()  # arbitrary cutout border is not a brick edge
+    with pytest.raises(ValueError,match="shape mismatch"):
+        native_background_edge_layer(frames[0],full_shape=(100,100),
+            window_xyxy=(0,0,80,81),margins_pixels=margins,reason="wrong window")
+    restored_layer=MaskLayer.from_dict(layers[0].to_dict())
+    np.testing.assert_array_equal(restored_layer.data,layers[0].data)
+    guarded=[s.with_layer(l) for s,l in zip(scenes,layers)]
+    np.testing.assert_array_equal(common_native_validity(frames,scenes),
+                                  common_native_validity(frames,guarded))
+    from lsbpipe.scene import Operation
+    f=frames[0]
+    full=np.ones(f.shape,dtype=bool)
+    for op,kind in ((Operation.SKY_FIT,LayerKind.SKY_TRAIN),
+                    (Operation.SKY_HOLDOUT,LayerKind.SKY_HOLDOUT)):
+        ss=guarded[0].with_layer(MaskLayer("selection",kind,full,f.native_grid_fingerprint,f.band))
+        decision=evaluate_mask(ss,f.image_nMgy,f.invvar_nMgy2,grid_id=f.native_grid_fingerprint,
+                               operation=op,observation_valid=f.valid)
+        assert not decision.valid[layers[0].data].any()
+    guarded_p=prepare_scene_candidates(frames,guarded,halo_settings=settings,
+        compact_sources=[None,None],psfs=psfs,psf_identities=identities)
+    common=common_native_validity(frames,guarded_p.proposed_scenes)
+    np.testing.assert_array_equal(common,common_native_validity(frames,prepared.proposed_scenes))
+    for h,old in zip(guarded_p.halo_fits,prepared.halo_fits):
+        assert h["background_exclusion_policy"]=="REJECT_ENTIRE_INTERSECTING_BLOCK"
+        assert h["background_exclusions"][0]["name"]=="native_background_edge"
+        assert h["n_background_intersecting_complete_blocks"]==54
+        assert h["far"].sum()<old["far"].sum()
+        # A tile beginning at x=75 intersects the guard at x=77.
+        assert np.all(h["block_xy"][:,0]<75)
+    records=tuple(prepare_native_annuli(f,s,geo,anchor_icrs=anchor,
+        corrections=c,psf=p,psf_input_sha256=f.native_input_sha256,
+        psf_grid_id=f.native_grid_fingerprint,common_valid=common,
+        retain_pixel_support=True,retain_full_aperture_operator=True,**ann)
+        for f,s,c,p in zip(frames,guarded_p.proposed_scenes,guarded_p.corrections,psfs))
+    for new,old in zip(records,out["records"]):
+        np.testing.assert_array_equal(new["ring_index"],old["ring_index"])
+        np.testing.assert_array_equal(new["formal_diagonal_variance_nMgy2"],old["formal_diagonal_variance_nMgy2"])
+    new_cov=native_scene_block_covariance(frames,records,guarded_p.halo_fits,**cov)
+    assert not np.array_equal(new_cov["covariance"],out["covariance"]["covariance"])
+    assert new_cov["record_sha256"]!=out["covariance"]["record_sha256"]
+    with pytest.raises(ValueError,match="exact annular inputs"):
+        fit_native_covariance_sersic(records,out["covariance"],**fs)
+
     from lsbpipe.photometry.pixel_injection import run_differential_sersic_injection
     profiles=truth.copy()
     profiles[:,0]*=.25
