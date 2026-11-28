@@ -172,6 +172,7 @@ class JointSettingsDialog(QDialog):
         for b in self._allowed:
             p=self._page(self.profile_tabs,b.upper())
             self._section(p,("fit",b),PROFILE_FIELDS)
+        self.profile_tabs.setMinimumHeight(245)
         form.addRow(self.profile_tabs)
         self.asym_count=QLineEdit()
         self.asym_count.setPlaceholderText("Blank = no asymptotic calculation")
@@ -203,6 +204,10 @@ class JointSettingsDialog(QDialog):
         close.clicked.connect(self.reject)
         row.addWidget(close)
         root.addLayout(row)
+        for widget,kind in self._fields.values():
+            widget.textChanged.connect(self._dirty)
+        self.roles.textChanged.connect(self._dirty)
+        self.asym_count.textChanged.connect(self._dirty)
         self._update_band_tabs()
         if initial is not None:
             self.set_config(initial)
@@ -224,13 +229,19 @@ class JointSettingsDialog(QDialog):
             label.setStyleSheet("font-weight: 600;")
             form.addRow(label)
         for key,label,kind in fields:
-            widget=QPlainTextEdit() if kind=="rays" else QLineEdit()
-            if kind=="rays":
+            widget=QPlainTextEdit() if kind in ("rays","grid") else QLineEdit()
+            if kind in ("rays","grid"):
                 widget.setMaximumHeight(100)
+                if kind=="grid":
+                    widget.setPlaceholderText("Explicit radii or max:count")
             widget.setAccessibleName(label)
             widget.setObjectName("joint_setting_"+"_".join(path+(key,)))
             self._fields[path+(key,)]=(widget,kind)
             form.addRow(label,widget)
+
+    def _dirty(self,*_):
+        self.accepted_config=None
+        self.status.setText("Settings changed. Validate before preparation.")
 
     def _update_band_tabs(self,*_):
         if not hasattr(self,"profile_tabs"):
@@ -239,11 +250,11 @@ class JointSettingsDialog(QDialog):
         for tabs in (self.halo_tabs,self.profile_tabs):
             for i,b in enumerate(self._allowed):
                 tabs.setTabEnabled(i,b in selected)
-        self.status.setText("Settings changed. Validate before preparation.")
+        self._dirty()
 
     def _get(self,path):
         widget,kind=self._fields[path]
-        raw=widget.toPlainText() if kind=="rays" else widget.text()
+        raw=widget.toPlainText() if kind in ("rays","grid") else widget.text()
         try:
             return _parse(raw,kind)
         except (ValueError,TypeError,OverflowError) as exc:
@@ -305,7 +316,7 @@ class JointSettingsDialog(QDialog):
                 if val is None:
                     continue
             formatted=_format(val,kind)
-            if kind=="rays":
+            if kind in ("rays","grid"):
                 widget.setPlainText(formatted)
             else:
                 widget.setText(formatted)
