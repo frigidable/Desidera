@@ -650,3 +650,62 @@ validated after geometry selection from the same images. Report this
 limitation. A failed comparison leaves the explicit supplied geometry
 available only through a fresh confirmation. No adoption, FITS writes,
 network, or change to the existing photometry.
+
+
+### Implemented geometry comparison increment
+
+The launch dialog now has a Geometry comparison page. Once masks are
+explicitly reviewed, Configure and compare geometry opens a separate
+settings dialog. All numeric fields are initially empty. It requires
+inner/outer circular sky-region radii about the project anchor, held-out
+sector PA/full width, native block side, buffer in tiles, minimum usable
+fraction, per-band block intensity scales, lower/upper midpoint vectors,
+maximum endpoint differences, regularization scales and a function
+evaluation budget. Geometry vectors are east, north (arcsec), q, PA
+(degrees). The fixed seed is the supplied inner ellipse. The transition
+and profile initial/bound triples come from the previously reviewed
+launch settings. The entire parameter box must pass the existing
+conservative nesting certificate.
+
+The adapter constructs a native region and complete tile split from WCS
+and the predeclared sector, not from image intensities. Held-out tiles
+lie entirely in the angular sector, training tiles entirely outside it;
+the requested chessboard buffer is excluded. The existing solver then
+applies common valid support and minimum block fraction. Its PSF,
+finite-footprint, rank and convergence behavior is unchanged. The
+500000-pixel comparison limit is retained and the adapter never crops
+automatically. Evaluation runs in the existing worker.
+
+The comparison page shows the three conditional training and held-out
+scores, regularization penalty, per-band holdout MAE, convergence,
+boundary status, penalized Jacobian rank and fitted ellipse endpoints.
+Only successful interior candidates of full penalized Jacobian rank
+can be selected; this rank does not establish unregularized
+identifiability. No winner is automatically selected. The supplied
+geometry remains an alternative requiring explicit confirmation.
+Switching candidates invalidates the prior GLS result and clears the
+confirmation. Repreparation clears the comparison. The actual selected
+geometry appears in the fit summary and archive review.
+
+For an optimized candidate, fit.json stores its selected geometry, all
+three candidate summaries, explicit comparison settings, solver
+configuration, input identities, common mask, region/split and
+observed-block-mean digests, and eligible block counts. It does not
+serialize the full comparison prediction arrays or resume an optimizer.
+If the supplied hypothesis is chosen instead, only that geometry and
+the original launch settings are archived. The annular holdout is not
+independent of geometry selection on the same image. Geometry uncertainty
+is not propagated through the conditional covariance. Do not interpret
+the weighted block scores as calibrated chi-square or select a physical
+model merely by their ordering.
+
+Tests extend the actual synthetic native workflow to evaluate three
+hypotheses, select the fixed candidate and export the joint GLS result,
+and check stale settings rejection. Separate Qt presentation fixtures
+exercise blocked/boundary/rank-deficient candidates, explicit confirmation,
+selection changes and narrow windows. Two offline screenshot scenarios
+are added for comparison results using synthetic presentation values,
+not observations. Current-head tests and visual evidence are not yet
+confirmed. No actual NGC2146sat run, science acceptance, FITS writes,
+compact-source refit, checkpoint/resume, or calibration of geometry
+and noise has been performed in this increment.
