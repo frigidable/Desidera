@@ -1333,3 +1333,97 @@ for native differential injection with full sky/halo, covariance and
 GLS refits, and separately assess aperture-scale control transfer.
 Do not repeat historical closure alone. No numerical code changes
 or adopted science in this record.
+
+
+### Native differential injection suite completed at f4b3f8a
+
+User report pixel-injection-distributed.json SHA256
+c442967211a56ca76637bc42190389b290ee0cc5e03a660f1a1cf934cc906a14
+complete=true; baseline_complete=true; baseline report SHA256
+a27c94ab76f98d0409adb7c17f3c41a77ae22570e5db574f31bf611c0f21e68f.
+Eight original file identities match, all 12 trials and 24 GLS fits
+completed. Independently checked signed ring response arithmetic,
+model total differences, positive definiteness of all flux and
+parameter covariance matrices, and exactly zero measured ring
+response in the non-injected band. The smallest eigenvalue of C
+ranges .01899943--.01947401 nMgy^2. Relative Frobenius norm changes
+in C are at most 3.203%. These are conditional matrices, not
+a demonstrated statistical calibration.
+
+Signed bias percentages (support flux, 45 arcsec model total,
+50 arcsec model total); amplitude relative to baseline measured
+support, denominator for model total is intrinsic injected total:
+
+| band | profile | amplitude | support bias % | model45 bias % | model50 bias % |
+|---|---|---:|---:|---:|---:|
+| g | main | .15 | -.014850 | -.622345 | -.026389 |
+| g | main | .30 | -.014850 | -.557175 | -.025049 |
+| g | extended | .15 | -.993043 | -16.3248 | -1.59758 |
+| g | extended | .30 | -1.00830 | -15.4682 | -2.42898 |
+| g | very extended | .15 | -5.48551 | -42.4064 | -26.3847 |
+| g | very extended | .30 | -5.43154 | -41.1580 | -26.3522 |
+| r | main | .15 | -.001402 | .970993 | -.015402 |
+| r | main | .30 | -.001402 | .798656 | -.018422 |
+| r | extended | .15 | -1.65253 | -5.01029 | 1.46025 |
+| r | extended | .30 | -1.49029 | -5.53803 | .402263 |
+| r | very extended | .15 | -8.25653 | -34.0984 | -27.5787 |
+| r | very extended | .30 | -8.53488 | -34.1939 | -27.7033 |
+
+At 30% very-extended injection the 45--50 arcsec ring loses
+8.864%/12.633% g/r of the injected ring flux and the fitted
+stellar halo amplitude increases 4.469%/7.978%. The 50 arcsec
+fit misses 34.287/57.814 nMgy of the injected intrinsic total.
+Relative to baseline model total plus injected truth, these
+correspond to +.1103/+.1237 mag in the hypothetical combined
+galaxy, not a measured correction to the original galaxy.
+The non-injected band total can change through joint GLS despite
+identical measured ring flux; maximum absolute 50 arcsec change
+5.896 nMgy (r after g injection). Conditional g outer-ring
+standardized residuals remain approximately 3.99--4.32 across
+the 12 trials. Main-body recovery therefore does not establish
+adequacy of the single-Sersic family for the real galaxy.
+The very-extended finite convolved raster contains about 98.58%
+of intrinsic model total; in-support truth is exact on raster.
+Do not infer a real extended component or convert the injection
+bias range to a calibrated error bar. Fixed geometry, compact
+sources, PSF, masks, no new photon noise, same underlying coadd;
+upstream loss of light is untested.
+
+Exact f4b3f8a CI: Survey Explorer tests 46200178397 success;
+UI baseline offline Qt 46200178393 success. Screenshots not
+independently inspected.
+
+### Next gate: aperture-scale background transfer
+
+From the 196 saved matched far-validation tile positions at
+16 px, the bounding box spans 656 x 224 pixels (171.872 x
+58.688 arcsec). The total geometric area 50,176 px is smaller
+than the 69,928 pixel target support. Only 11 overlapping complete
+4x4 tile squares exist (16.768 arcsec side); no complete 5x5
+square. These are geometric upper bounds, not independent samples.
+The present validation sector cannot support a translated full
+target footprint. Further aggregation of the same saved residuals
+alone cannot establish 100 arcsec aperture-scale coverage. The
+report also lacks the full predictive validation covariance, so
+summing its marginal variances as independent is invalid.
+
+Next predeclare a spatially distributed set of translated
+target-shaped control apertures, initially on the same original
+brick, widening the window only with a verified WCS, per-band
+native validity and reviewed source masks for the new area.
+Select placements using coverage and geometry, not measured
+residuals. For each fold exclude evaluation footprints (plus
+a declared buffer) from both sky/halo training and noise
+calibration, maintain the edge guard, and fit the same conditional
+noise hypothesis. Compute signed control fluxes on matched
+native support and the projected full cross-band covariance
+including the fitted-plane influence. Compare nested scales
+(e.g. 10,20,30,40,50 arcsec) and report eligible placements,
+unique spatial support, overlap, standardized mean/RMS and
+predictive covariance. Keep geometry/coverage mismatches explicit.
+Overlapping placements and folds are dependent. If full-scale
+placements are insufficient, return a blocked large-scale gate
+rather than assuming coverage. No adoption or error inflation
+based solely on the galaxy's chi2. This protocol is a proposed
+next experiment, not implemented or executed in this documentation
+increment.
