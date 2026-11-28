@@ -709,3 +709,49 @@ not observations. Current-head tests and visual evidence are not yet
 confirmed. No actual NGC2146sat run, science acceptance, FITS writes,
 compact-source refit, checkpoint/resume, or calibration of geometry
 and noise has been performed in this increment.
+
+
+## Archived real-ring replay and original-file preflight
+
+The historical NGC2146sat core26 compact-refit L15_A50 case was
+independently recalculated from the archived 20 signed g/r ring fluxes,
+20x20 conditional covariance and two 10x3001 PSF operators in
+NGC2146sat_outer_control_template.npz. The actual template member
+SHA-256 is 8ce18207e5c9adc9ffc4e31070c07e946708767d88c556feae4eb502d4caa355.
+The 50 arcsec covariance exactly matches both core-mask-gls.zip and
+outer-source-gls.zip; the 45 arcsec covariance in the latter is exactly
+the appropriate submatrix. CSV conversion differences are at most
+3.56e-15 nMgy, not physically meaningful. No raw FITS was accessible
+for this independent calculation. The independent SciPy calculation
+used the current equations and all-log parameter convention, but
+did not import the full installed repository.
+
+Results (historical versus independent):
+- fit 45 arcsec: chi2 46.73788875264811 vs 46.737888752415685, dof 10;
+- fit 50 arcsec: chi2 65.35565472990302 vs 65.35565472979012, dof 12;
+- conditional 45->50 holdout: chi2 18.76479051, residual
+  g=3.63703817, r=1.46130443 nMgy, sigma=0.84137343,1.37147973 nMgy;
+- max model ring discrepancy 5.887e-6 nMgy (45 arcsec), 2.264e-6
+  nMgy (50 arcsec). The fit remains inadequate under this assumed C.
+
+scripts/replay_ngc2146sat_annular.py now additionally verifies the
+independent outer-source archive, reports the training fit, and can
+verify original byte SHA-256 for IMAGE/INVVAR/NEXP in g/r, common
+MASKBITS and Tractor from the historical single brick. Missing or
+changed originals are reported separately with nonzero exit status.
+Example: run the script with --template-archive full_brick_controls_script.zip
+--reference-archive core-mask-gls.zip --holdout-archive core-publication-qa.zip
+--source-check-archive outer-source-gls.zip --data-root <project-data-root>
+--output <new JSON path>. All files must be explicitly local. No downloads,
+original edits or automatic adoption. The repository script calls the
+installed fit_conditional_gls and conditional_holdout functions and has
+not yet been run in the user's local checkout.
+
+This is a necessary numerical parity gate, NOT full real-FITS
+validation. The newly implemented additive coherent-block/IVAR
+covariance, independent sky/halo model, source mask policy, geometry
+candidate and common support must each be compared at the input
+level in a subsequent native replay. Do not force new results to
+match the historical conditional fit by silently adjusting thresholds,
+fixing covariance or replacing actual observations. No science value
+was adopted and no new directories or branches were created.
