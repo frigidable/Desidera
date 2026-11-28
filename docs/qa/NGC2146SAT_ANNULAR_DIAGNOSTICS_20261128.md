@@ -1207,3 +1207,55 @@ explicitly distributed calibration from sky/halo training and held
 out evaluation, propagate the fitted-plane dependence, and assess
 transfer to galaxy-sized control apertures. No new native C or GLS
 was computed here; no numerical package change or scientific adoption.
+
+
+## Opt-in native distributed covariance calibration
+
+The stationary additive coherent-tile + independent-IVAR model is
+retained. fit_native_independent_sky_halo now accepts an explicit
+calibration_macroblock_tiles (integer >=2) and calibration_parity
+(0 or 1). With no macroblock setting the legacy sector-control
+allocation remains the default. With an explicit setting, complete
+far tiles outside the validation sector and its angular buffer are
+split by checkerboard parity of native tile macroblocks anchored
+to the verified cutout grid. Near halo training and holdout roles
+remain unchanged. Calibration uses the selected parity, sky training
+the other. Far tiles in the held-out sector are reserved for external
+validation, not used to estimate the noise parameters. Roles do not
+depend on pixel intensity. Adjacent training and calibration macroblocks
+are allowed and may be spatially correlated.
+
+native_scene_block_covariance estimates the same robust stationary
+scales/correlation from matched calibration tile footprints. It checks
+role consistency and rejects cross-band training/calibration/validation
+leakage in distributed mode. validate_far_background projects the
+same fitted-plane influence onto matched far validation block means
+(selection - X_eval B), propagating both coherent kernel correlations
+and independent formal training/validation IVAR. It reports per-band
+standardized RMS, mean, fraction within +/-1.96 sigma, per-tile
+joint nominal 95% ellipse coverage, and marginal checks of disjoint
+complete 2x2 tile means. Calibration residual scatter includes fitted
+plane uncertainty, and uncertainty of estimated kernel parameters is
+not propagated. No independence, calibrated coverage or target-sized
+aperture transfer is claimed. Fit workflow evidence retains the role
+policy, matched calibration tile IDs and external validation.
+
+The existing original-FITS replay supports
+--background-right-edge-arcsec 25 --calibration-macroblock-tiles 8
+--calibration-parity 0. This predeclared diagnostic split uses the
+previous PA180/width60/buffer10 validation sector, 16-pixel tiles,
+90 arcsec circular galaxy guard, far guard130, core26, cutoffs70/100,
+length15 and mix.5; no changes to source corrections, geometry, PSF
+or annular support. Macroblock size8 corresponds to 128 pixels,
+33.536 arcsec. The report includes calibration/validation counts,
+conditional predictive diagnostics and GLS log-parameter covariance
+for later propagation. Legacy reports can still be reproduced without
+the new flag. No alternative parity is silently substituted if
+a gate fails, and no fit is selected by target chi2.
+
+The synthetic native covariance pipeline test now covers both legacy
+and distributed modes and deliberately overlapping roles. New exact-head
+CI and original-FITS distributed replay have not yet been confirmed.
+The original-FITS comparison is a required next gate, not an already
+measured improvement. No new GUI editor or galaxy-scale recovery
+calibration in this increment, no automatic science adoption.
