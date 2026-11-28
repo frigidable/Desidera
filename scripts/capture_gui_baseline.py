@@ -783,6 +783,36 @@ def main():
             dialog.reject()
             dialog.deleteLater()
             app.processEvents()
+    # New launch empty state: no settings selected and no native I/O.
+    from lsbpipe.gui.joint_launch_dialog import JointLaunchDialog
+    with tempfile.TemporaryDirectory(prefix="desidera-joint-launch-ci-") as tmp:
+        launch=JointLaunchDialog(project_root=tmp,snapshot=("offline-empty",),
+            sga_prior=None,current_snapshot=lambda:None)
+        try:
+            launch.resize(900,720)
+            launch.show()
+            for _ in range(5):
+                app.processEvents()
+            shot=launch.grab()
+            path=outdir/"joint_launch_empty_900x720.png"
+            if ((shot.width(),shot.height())!=(900,720) or not shot.save(str(path),"PNG")
+                    or path.stat().st_size<1024):
+                raise AssertionError("Joint launch empty screenshot failed")
+            actions={k:_bounds(w,launch) for k,w in (
+                ("prepare",launch.open_btn),("run",launch.run_btn),("export",launch.export_btn))}
+            if any(not v["visible"] or v["x"]<0 or v["y"]<0
+                   or v["x"]+v["width"]>900 or v["y"]+v["height"]>720 for v in actions.values()):
+                raise AssertionError("Joint launch actions clipped")
+            if launch.run_btn.isEnabled() or launch.export_btn.isEnabled():
+                raise AssertionError("Empty launch must not allow science actions")
+            reports.append(dict(state="joint_launch_empty",screenshot=path.name,
+                screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                viewer_content="NO_NATIVE_INPUT",network_used=False,
+                scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        finally:
+            launch.reject()
+            launch.deleteLater()
+            app.processEvents()
     index = {
         "evidence_level": "E1_CAPTURED_NOT_VISUALLY_REVIEWED",
         "screens": reports,
