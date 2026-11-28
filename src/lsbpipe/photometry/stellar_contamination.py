@@ -230,7 +230,8 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
                                      minimum_block_fraction, holdout_pa_deg,
                                      holdout_width_deg, buffer_deg,
                                      sky_degree=1, compact_sources=None,
-                                     max_condition=100., max_work_pixels=2_000_000):
+                                     max_condition=100., max_work_pixels=2_000_000,
+                                     calibration_macroblock_tiles=None, calibration_parity=0):
     """Strict independent block fit from one native observation.
 
     Entire block footprints obey both geometric guards; only usable pixels
@@ -262,6 +263,17 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
     if (not 0<core<=pivot<cutoff<=fg or p<0 or gg<=0 or not 0<fraction<=1
             or not 0<hw<180 or buf<0 or hw/2+buf>=180 or sky_degree not in (0,1)):
         raise ValueError("Invalid guards, template, holdout or sky degree")
+    # Opt-in checkerboard of complete native macroblocks outside the
+    # validation sector and buffer. No residual-dependent role selection.
+    if (calibration_macroblock_tiles is not None and
+            (type(calibration_macroblock_tiles) is not int or calibration_macroblock_tiles<2)):
+        raise ValueError("Calibration macroblock size must be an integer >=2 tiles")
+    if type(calibration_parity) is not int or calibration_parity not in (0,1):
+        raise ValueError("Calibration parity must be 0 or 1")
+    if calibration_macroblock_tiles is None and calibration_parity!=0:
+        raise ValueError("Calibration parity requires explicit distributed calibration")
+    role_policy=("LEGACY_SECTOR_CONTROL" if calibration_macroblock_tiles is None else
+                 "DISTRIBUTED_MACROBLOCK_CALIBRATION")
     ra,dec=map(_number,star_icrs)
     gra,gdec=map(_number,galaxy_icrs)
     if not 0<=ra<360 or not -90<=dec<=90 or not 0<=gra<360 or not -90<=gdec<=90:
@@ -327,7 +339,15 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
             near=bool(r[sl].max()<=cutoff)
             training=bool(delta[sl].min()>=hw/2+buf)
             held=bool(delta[sl].max()<=hw/2)
-            mask=(far and training,near and training,near and held,far and held)
+            if calibration_macroblock_tiles is None:
+                mask=(far and training,near and training,near and held,far and held,False)
+            else:
+                macro=block_size*calibration_macroblock_tiles
+                cal=((i//macro+j//macro)%2==calibration_parity)
+                # Near halo training remains unchanged. Far controls now
+                # estimate noise separately from the external validation.
+                mask=(far and training and not cal,near and training,near and held,
+                      far and training and cal,far and held)
             if not any(mask):
                 continue
             means.append(float(values[sl][ok].mean()))
@@ -338,7 +358,9 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
             mean_variances.append(float(np.sum(1/frame.invvar_nMgy2[sl][ok])/ok.sum()**2))
     if not masks:
         raise ValueError("No eligible independent blocks")
-    far,near,holdout,far_control=np.asarray(masks,dtype=bool).T
+    far,near,holdout,far_control,far_validation=np.asarray(masks,dtype=bool).T
+    if calibration_macroblock_tiles is not None and (not far_control.any() or not far_validation.any()):
+        raise ValueError("Distributed calibration and external validation require nonempty far blocks")
     result=fit_independent_sky_halo(means,designs,halos,far=far,near=near,
                                    holdout=holdout,max_condition=max_condition)
     beta=result["sky_coefficients"]
@@ -347,7 +369,9 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
     provenance=(f"strict independent block fit; core={core}; cutoff={cutoff}; "
                 f"power={p}; pivot={pivot}; galaxy_guard={gg}; far_guard={fg}; "
                 f"holdout_PA={hpa}; width={hw}; buffer={buf}; block={block_size}; "
-                f"valid_fraction={fraction}; background_exclusions={background_evidence}; {STATUS}")
+                f"valid_fraction={fraction}; background_exclusions={background_evidence}; "
+                f"role_policy={role_policy}; macroblock_tiles={calibration_macroblock_tiles}; "
+                f"calibration_parity={calibration_parity}; {STATUS}")
     # NaN inside the candidate halo core is intentional. Applying these
     # corrections requires adding the same core/ray layers to the scene.
     result.update({"dataset_id":frame.dataset_id,"grid_id":grid,"native_input_sha256":digest,
@@ -355,7 +379,9 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
         "halo":NativeCorrection("stellar_halo",grid,digest,provenance,halo),
         "proposed_layers":(core_layer,ray_layer),"block_xy":np.asarray(tiles),
         "block_counts":np.asarray(counts),"far":far,"near":near,"holdout":holdout,
-        "far_control":far_control,"block_footprint_sha256":tuple(footprints),
+        "far_control":far_control,"far_validation":far_validation,
+        "noise_role_policy":role_policy,"calibration_macroblock_tiles":calibration_macroblock_tiles,
+        "calibration_parity":calibration_parity,"block_footprint_sha256":tuple(footprints),
         "block_formal_mean_variance":np.asarray(mean_variances),
         "block_size":block_size,"star_icrs":(ra,dec),"far_star_guard_arcsec":fg,
         "core_arcsec":core,"cutoff_arcsec":cutoff,"pivot_arcsec":pivot,"power":p,
