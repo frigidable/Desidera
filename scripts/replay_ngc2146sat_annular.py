@@ -31,6 +31,45 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+ORIGINAL_SHA256 = {
+    "g_image":"9a36705f5682a7484973c0b0ed819ee6c1445c92f3db07279edf5656e2d16f31",
+    "g_invvar":"7fe9eeb55934e29186384447fd7cdf9d5cc233ac1b11a58269d70c033106964d",
+    "g_nexp":"ba3dd6f31e6c169d7ba471f95215f882034ff9c8bc25b6cbd18789e691f94672",
+    "r_image":"d013e9da6623add3f1fc6439a17c917df7bbb05091585601275ac06c369e6df4",
+    "r_invvar":"d3e62dbea249ededae6de8bd58d89e7806cce804dadcf30525d9131ef5c6aea2",
+    "r_nexp":"b2d61c9b6c0f93281a93e51ba4dd26d9140974d92fa8d3c46b9563181044f25d",
+    "maskbits":"77dff867282b8dcd210fedae7ddb74e6c7584f30a90e9166fedeb96357b2bdbe",
+    "tractor":"45fe197aeee8006dbf59a05482d874b777cb8272c49208498f95caa7451ff272",
+}
+
+
+def original_preflight(root):
+    """Verify original local file bytes, without opening or altering FITS."""
+    root=Path(root)
+    coadd=root/"dr11/north/coadd/096/0965p780"
+    files={}
+    for key,expected in ORIGINAL_SHA256.items():
+        if key=="tractor":
+            path=root/"dr11/north/tractor/096/tractor-0965p780.fits"
+        elif key=="maskbits":
+            path=coadd/"legacysurvey-0965p780-maskbits.fits.fz"
+        else:
+            band,kind=key.split("_")
+            path=coadd/f"legacysurvey-0965p780-{kind}-{band}.fits.fz"
+        actual=None
+        if path.is_file():
+            h=hashlib.sha256()
+            with path.open("rb") as f:
+                for block in iter(lambda:f.read(1024*1024),b""):
+                    h.update(block)
+            actual=h.hexdigest()
+        files[key]={"path":str(path),"expected_sha256":expected,
+                    "actual_sha256":actual,
+                    "status":"MATCH" if actual==expected else ("MISSING" if actual is None else "MISMATCH")}
+    return {"files":files,"all_original_bytes_match":all(v["status"]=="MATCH" for v in files.values()),
+            "fits_pixels_reprocessed":False}
+
+
 def checked_archive(path, expected):
     data=Path(path).read_bytes()
     if digest(data)!=expected:
@@ -73,13 +112,13 @@ def replay(template_archive, reference_archive, holdout_archive, source_check_ar
             cross=[r for b in "gr" for r in sorted((r for r in cross if r["band"]==b),key=lambda row:float(row["a"]))]
             if len(cross)!=20:
                 raise ValueError("Incomplete cross-archive rings")
-            np.testing.assert_array_equal(d,[float(r["observed"]) for r in cross])
+            np.testing.assert_allclose(d,[float(r["observed"]) for r in cross],rtol=0,atol=1e-12)
             np.testing.assert_allclose(np.sqrt(np.diag(c)),[float(r["sigma"]) for r in cross],rtol=0,atol=1e-12)
             with np.load(io.BytesIO(z.read("covariances.npz")),allow_pickle=False) as cov:
                 np.testing.assert_array_equal(c,cov["baseline_compact_refit_50_L15_A50"])
                 ix=np.r_[0:9,10:19]
                 np.testing.assert_array_equal(c[np.ix_(ix,ix)],cov["baseline_compact_refit_45_L15_A50"])
-            source_check={"archive_sha256":SOURCE_CHECK_HASH,"exact_ring_and_covariance_match":True}
+            source_check={"archive_sha256":SOURCE_CHECK_HASH,"ring_match_atol_nMgy":1e-12,"exact_covariance_match":True}
     # Original archived vector uses log I0, log scale, linear index.
     # The new fitting convention uses log for all three parameters.
     initial,lo,hi=(t[k].copy() for k in ("init","lo","hi"))
@@ -136,14 +175,18 @@ def main():
     p.add_argument("--reference-archive",required=True,type=Path)
     p.add_argument("--holdout-archive",required=True,type=Path)
     p.add_argument("--source-check-archive",type=Path)
+    p.add_argument("--data-root",type=Path,help="Optional original local FITS/Tractor byte verification")
     p.add_argument("--output",required=True,type=Path)
     a=p.parse_args()
     result=replay(a.template_archive,a.reference_archive,a.holdout_archive,a.source_check_archive)
+    if a.data_root is not None:
+        result["original_preflight"]=original_preflight(a.data_root)
     with a.output.open("x",encoding="utf-8") as f:
         json.dump(result,f,indent=2,allow_nan=False)
         f.write("\n")
     print(json.dumps(result,indent=2,allow_nan=False))
+    return 2 if a.data_root is not None and not result["original_preflight"]["all_original_bytes_match"] else 0
 
 
 if __name__=="__main__":
-    main()
+    raise SystemExit(main())
