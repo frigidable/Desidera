@@ -55,6 +55,7 @@ class JointLaunchDialog(QDialog):
         self._task=None
         self._last_settings=None
         self._comparison_settings=None
+        self._prepared_summary=""
         self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="joint-native-run")
         self._timer=QTimer(self)
         self._timer.setInterval(100)
@@ -189,6 +190,7 @@ class JointLaunchDialog(QDialog):
             self.status.setText("Scene or project changed. Close and prepare a fresh session.")
             self._session=None
             self._result=None
+            self._prepared_summary=""
             self.summary.clear()
             self._reset_comparison()
             self.image.clear()
@@ -206,6 +208,11 @@ class JointLaunchDialog(QDialog):
             self.status.setText("Current prepared Scene is required. Close and reopen after refreshing Scene.")
             self._session=None
             self._result=None
+            self._prepared_summary=""
+            self.summary.clear()
+            self._reset_comparison()
+            self.image.clear()
+            self.image.setText("Scene changed. No current proposed masks.")
             self._actions()
             return
         _,ds,draft,cm=self._snapshot
@@ -218,6 +225,8 @@ class JointLaunchDialog(QDialog):
         finally:
             dialog.deleteLater()
         self._last_settings=config
+        self._comparison_settings=None
+        self._prepared_summary=""
         self._session=None;self._result=None
         self._reset_comparison()
         self.masks.setChecked(False);self.geometry.setChecked(False)
@@ -248,6 +257,7 @@ class JointLaunchDialog(QDialog):
 
     def _geometry_changed(self,*_):
         self._result=None
+        self.summary.setPlainText(self._prepared_summary)
         self.geometry.setChecked(False)
         self.status.setText("Geometry changed. Review and confirm again before GLS.")
         self._actions()
@@ -266,6 +276,7 @@ class JointLaunchDialog(QDialog):
         self._comparison_settings=cfg
         self._session.pop("geometry_comparison",None)
         self._result=None
+        self.summary.setPlainText(self._prepared_summary)
         self._reset_comparison()
         self.comparison.setPlainText("Evaluating fixed, constant and variable candidates…")
         self._submit("Geometry",compare_launch_geometry,self._session,cfg,masks_confirmed=True)
@@ -299,6 +310,7 @@ class JointLaunchDialog(QDialog):
         if self._session is None or not(self.masks.isChecked() and self.geometry.isChecked()):
             return
         self._result=None
+        self.summary.setPlainText(self._prepared_summary)
         self._submit("GLS",run_joint_launch,self._session,masks_confirmed=True,
                      geometry_confirmed=True,geometry_mode=self.geometry_choice.currentData())
 
@@ -321,6 +333,7 @@ class JointLaunchDialog(QDialog):
             value=future.result()
             if not self._matches():
                 self._session=None;self._result=None
+                self._prepared_summary=""
                 self.summary.clear()
                 self._reset_comparison()
                 self.image.clear()
@@ -338,7 +351,8 @@ class JointLaunchDialog(QDialog):
                                    "sky_coefficients":h["sky_coefficients"].tolist(),
                                    "holdout_rmse":h["holdout_rmse"]}
                                    for f,h in zip(p.frames,p.halo_fits)]}
-                self.summary.setPlainText(json.dumps(report,indent=2,allow_nan=False))
+                self._prepared_summary=json.dumps(report,indent=2,allow_nan=False)
+                self.summary.setPlainText(self._prepared_summary)
                 self.band.clear()
                 for f in p.frames:
                     self.band.addItem(f.band.upper())
@@ -349,7 +363,8 @@ class JointLaunchDialog(QDialog):
                 self._result=value
                 f=value["fit"]
                 self.summary.appendPlainText(
-                    f"\nConditional fit χ²: {f['chi2']:.7g} / {f['dof']} dof\n"
+                    f"\nSelected geometry: {f['native_launch_evidence']['selected_geometry']}\n"
+                    f"Conditional fit χ²: {f['chi2']:.7g} / {f['dof']} dof\n"
                     f"Model extrapolations: {f['model_extrapolations']}\n"
                     "Not science-adopted. Export is a separate action.")
                 self.status.setText("Diagnostic complete · conditional covariance, not calibrated.")
