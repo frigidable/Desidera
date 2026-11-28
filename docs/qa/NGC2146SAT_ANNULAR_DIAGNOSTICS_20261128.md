@@ -809,3 +809,81 @@ GUI abort remains unresolved; the pixel script does not launch Qt.
 Run with --reference <pixel reference ZIP> --data-root <local project>
 --output <new JSON path>. Preserve the external reference unchanged.
 Do not rerun the archival ring script. No new branch or directory.
+
+
+### Completed local native pixel replay, 67edf94
+
+User's actual local report pixel-replay-v2.json (SHA-256
+3893236d66ddc16822b4863dd7235efb27563cba19ae6399c66382445b89cc2a)
+reports complete=true. The previous MASKBITS loading failure was fixed
+by using the existing optical science-HDU selection (HDU1, not WISE).
+All eight original file hashes match. IMAGE/IVAR arrays exactly match
+the archived cutout; WCS maximum sampled separation 1.536e-10 arcsec.
+Hard validity differs at zero pixels per band, with 69927 historical
+ring pixels (NEXP=1 in both bands).
+
+Frozen historical pixel closure: max absolute ring differences
+1.066e-13 g and 1.492e-13 r nMgy; operator entry differences
+9.877e-12 and 8.967e-12; GLS chi2=65.35565472977484 (12 dof).
+Current WCS geometry with the same frozen corrections removes 2,
+adds 3 and reassigns 14 pixels; maximum absolute ring changes
+0.012833 g and 0.018371 r nMgy. Current and newly corrected records
+have identical ring support digests and formal variances. Coverage
+at 50 arcsec: cumulative .947547, last ring .890601, minimum last
+ring sector .516700 (in-frame only).
+
+Independent sky/halo fit succeeds, with far training blocks 915 in
+both bands, near training 26 g and 205 r, near holdout 63 g and 145 r,
+and 196 matched far controls. New halo amplitudes at 30 arcsec:
+.004325118209137865 and .0016816199950027656 nMgy/pixel.
+Historical frozen halo amplitudes independently recovered by
+projection of archived correction rasters on the historical p=0
+compact template: .0041523373358510135 and .003165055612309307,
+respectively. Changes +4.161% and -46.869%; these are not statistical
+significances. Sky and halo fitting settings differ, and the
+experiment does not isolate individual causes of the amplitude change.
+
+Signed observed-support sums (g,r) to 50 arcsec:
+historical (204.248564,321.529310) nMgy;
+current WCS, frozen corrections (204.240335,321.526551);
+current WCS, new corrections (196.629208,345.528817).
+At identical current support, corrections change cumulative flux
+by -3.727% and +7.465%; last ring -9.265% and +17.700%.
+No change to compact sources. No missing-pixel reconstruction.
+
+New C is exactly symmetric in the saved report, positive definite
+(min eigenvalue .0189405 nMgy^2, condition number 2852.3);
+196 matched control blocks, robust intensity scales
+(.000418235,.000602926) nMgy/pixel, interband correlation .219376.
+Coherent scales (.000363008,.000477196), correlation .319346.
+These are conditional model statistics, not empirical calibration.
+The 45--50 arcsec marginal ring sigmas increase from (1.7204,2.8794)
+to (2.2750,3.4093) nMgy; conditional holdout sigmas are different
+quantities.
+
+New GLS at 45 and 50 arcsec: chi2/dof 43.32428155/10 and
+59.27065323/12, successful interior solutions. Conditional holdout
+chi2=16.15346953, residuals (3.47355062,1.78848222), predictive
+sigmas (.87724503,1.32950668) nMgy. The excess persists in g;
+the changed C and corrections prevent a likelihood comparison
+against the historical chi2 alone. No confirmed second component.
+
+New 50 arcsec untruncated model totals (224.340841,392.586312)
+nMgy, half-light semimajor radii (27.741888,28.118783) arcsec,
+indices (.566595,.532902). Using the same historical extinction
+corrections (Ag=.30534089167416095, Ar=.20568233679980039) gives
+g0=16.317388, r0=15.809480, color=.507908, compared with historical
+core26 compact refit (16.232309,15.918316,.313993).
+These model magnitudes are diagnostic only, not an uncertainty
+budget, direct complete-aperture photometry or adopted science.
+
+Priority is now isolation of sky/halo sensitivity at fixed support
+and covariance assessment, not further geometry tuning. The
+historical elliptical guard/nominal galaxy handling and new circular
+guard/sector holdout are confounded; compare predeclared changes
+one at a time and use held-out controls. No need to repeat the
+successful pixel closure. Native mask/PSF reconstruction from
+scratch, independent injection recovery, empirical covariance and
+geometry uncertainty calibration, and the unresolved Windows GUI
+failure remain separate gates. No numerical algorithm modified in
+this record.
