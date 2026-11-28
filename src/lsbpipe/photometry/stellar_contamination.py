@@ -86,6 +86,44 @@ def stellar_exclusion_layers(frame, *, source_id, ra_deg, dec_deg,
     )
 
 
+def native_background_edge_layer(frame, *, full_shape, window_xyxy,
+                                 margins_pixels, reason):
+    """Explicit background-only exclusion relative to the original raster.
+
+    The caller must have verified the native full shape and integer window
+    against original FITS/WCS. Distances use zero-based native pixel center
+    indices, with the right/top boundary at nx/ny (historical convention).
+    No implicit margin, no inference from cutout borders, no reprojection.
+    """
+    from .contracts import NativeBandFrame
+    if not isinstance(frame,NativeBandFrame):
+        raise ValueError("Validated native frame required")
+    full_shape=tuple(full_shape); window=tuple(window_xyxy)
+    if (len(full_shape)!=2 or len(window)!=4 or
+            any(not isinstance(v,(int,np.integer)) or isinstance(v,(bool,np.bool_))
+                for v in full_shape+window)):
+        raise ValueError("Explicit integer full raster shape and window required")
+    ny,nx=full_shape
+    x0,y0,x1,y1=window
+    if not (0<=x0<x1<=nx and 0<=y0<y1<=ny and frame.shape==(y1-y0,x1-x0)):
+        raise ValueError("Native window/full raster shape mismatch")
+    if not isinstance(margins_pixels,dict) or set(margins_pixels)!={"left","right","bottom","top"}:
+        raise ValueError("Declare all four native margin widths in pixels")
+    left,right,bottom,top=(_number(margins_pixels[k]) for k in ("left","right","bottom","top"))
+    if min(left,right,bottom,top)<0 or left+right>=nx or bottom+top>=ny:
+        raise ValueError("Invalid native edge margins")
+    if not isinstance(reason,str) or not reason.strip():
+        raise ValueError("Explicit background-exclusion evidence required")
+    x=np.arange(x0,x1)[None,:]
+    y=np.arange(y0,y1)[:,None]
+    excluded=(x<left)|(x>=nx-right)|(y<bottom)|(y>=ny-top)
+    source=(f"Explicit native brick background exclusion; full_shape={full_shape}; "
+            f"window_xyxy={window}; margins_pixels={(left,right,bottom,top)}; "
+            f"native_input_sha256={frame.native_input_sha256}; reason={reason}")
+    return MaskLayer("native_background_edge",LayerKind.BACKGROUND_EXCLUDE,
+                     excluded,frame.native_grid_fingerprint,frame.band,source)
+
+
 def compact_halo_template(radius_arcsec, *, cutoff_arcsec, power,
                           pivot_arcsec, core_arcsec):
     """Unit-pivot template outside the excluded core, C1 at outer cutoff.
@@ -240,7 +278,16 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
     for layer in scene.layers:
         if layer.kind==LayerKind.TARGET_PROTECT:
             valid=valid & ~layer.data
-    valid=valid & ~core_layer.data & ~ray_layer.data
+    # Reject the entire block if even one native pixel crosses an explicit
+    # background exclusion. This is not a photometric mask.
+    background_layers=tuple(l for l in scene.layers if l.kind==LayerKind.BACKGROUND_EXCLUDE)
+    background_excluded=np.zeros(frame.shape,dtype=bool)
+    for layer in background_layers:
+        background_excluded |= layer.data
+    background_evidence=[{"name":l.name,"source":l.source,
+        "mask_sha256":native_boolean_mask_sha256(l.data),"excluded_pixels":int(l.data.sum())}
+        for l in background_layers]
+    valid=valid & ~core_layer.data & ~ray_layer.data & ~background_excluded
     values=np.array(frame.image_nMgy,copy=True)
     if compact_sources is not None:
         c=compact_sources
@@ -266,9 +313,13 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
                                    pivot_arcsec=pivot,core_arcsec=core)
     means=[]; designs=[]; halos=[]; masks=[]; tiles=[]; counts=[]; footprints=[]; mean_variances=[]
     ny,nx=frame.shape
+    rejected_background_blocks=0
     for j in range(0,ny-block_size+1,block_size):
         for i in range(0,nx-block_size+1,block_size):
             sl=np.s_[j:j+block_size,i:i+block_size]
+            if background_excluded[sl].any():
+                rejected_background_blocks+=1
+                continue
             ok=valid[sl]
             if ok.sum()<fraction*block_size**2 or gr[sl].min()<gg or r[sl].min()<core:
                 continue
@@ -296,7 +347,7 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
     provenance=(f"strict independent block fit; core={core}; cutoff={cutoff}; "
                 f"power={p}; pivot={pivot}; galaxy_guard={gg}; far_guard={fg}; "
                 f"holdout_PA={hpa}; width={hw}; buffer={buf}; block={block_size}; "
-                f"valid_fraction={fraction}; {STATUS}")
+                f"valid_fraction={fraction}; background_exclusions={background_evidence}; {STATUS}")
     # NaN inside the candidate halo core is intentional. Applying these
     # corrections requires adding the same core/ray layers to the scene.
     result.update({"dataset_id":frame.dataset_id,"grid_id":grid,"native_input_sha256":digest,
@@ -312,5 +363,8 @@ def fit_native_independent_sky_halo(frame, scene, *, star_icrs, galaxy_icrs,
         "block_means":np.asarray(means),"block_sky_design":np.asarray(designs),
         "block_halo_template":np.asarray(halos),"compact_sources_sha256":
             None if compact_sources is None else compact_sources.sha256,
-        "conditional_on_strict_galaxy_guard":True})
+        "conditional_on_strict_galaxy_guard":True,
+        "background_exclusions":background_evidence,
+        "background_exclusion_policy":"REJECT_ENTIRE_INTERSECTING_BLOCK",
+        "n_background_intersecting_complete_blocks":rejected_background_blocks})
     return result
