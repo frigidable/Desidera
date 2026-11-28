@@ -177,7 +177,10 @@ def run_reviewed_annular_workflow(prepared, *, masks_confirmed, geometry_confirm
                         "background_exclusion_policy":h["background_exclusion_policy"],
                         "n_background_intersecting_complete_blocks":h["n_background_intersecting_complete_blocks"]}
                         for f,h in zip(frames,prepared.halo_fits)],
-                     "science_adopted":False}
+                     "science_adopted":False,
+                     "noise_role_policy":covariance["noise_role_policy"],
+                     "matched_calibration_tiles":covariance["matched_far_control_tiles"],
+                     "external_validation":covariance["external_validation"]}
     if asymptotic_settings is not None:
         fit["asymptotic_diagnostic"]=_stage("ASYMPTOTIC",asymptotic_flux_diagnostic,
             records,covariance["covariance"],fit,**dict(asymptotic_settings))
