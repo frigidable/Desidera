@@ -1,0 +1,334 @@
+"""NGC2146sat real-FITS staged pixel replay; no downloads or science adoption.
+
+Stage A: read original FITS and frozen historical pixel support/corrections;
+recompute exact ring fluxes and PSF operators. Stage B: use the current
+native WCS/geometry implementation with the same archived corrections.
+Stage C: refit independent sky/halo and new conditional covariance, using
+explicit diagnostic hypotheses. Never transplant the historical C onto
+a different native support. A blocked stage preserves prior evidence.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import traceback
+import zipfile
+
+import numpy as np
+from astropy.io import fits
+from astropy.wcs import WCS
+
+from replay_ngc2146sat_annular import original_preflight
+from lsbpipe.scene import SceneState, MaskLayer, LayerKind
+from lsbpipe.photometry.contracts import NativeBandFrame, PSFDescription
+from lsbpipe.photometry.annular_inference import adjoint_annular_operator, fit_conditional_gls
+from lsbpipe.photometry.radial_models import EllipseNode, NestedEllipse, sersic_intensity
+from lsbpipe.photometry.native_annular_diagnostic import (
+    NativeCorrection, common_native_validity, prepare_native_annuli,
+    fit_native_covariance_sersic,
+)
+from lsbpipe.photometry.native_workflow import prepare_scene_candidates
+from lsbpipe.photometry.block_covariance import native_scene_block_covariance
+
+STATUS="DIAGNOSTIC_NOT_ADOPTED"
+REFERENCE_SHA="e144206185160f66955836ba8995df9dcb24014a521258f6fa3e56d1e9f33226"
+
+
+def load_reference(path):
+    raw=Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=REFERENCE_SHA:
+        raise ValueError("Pixel reference archive SHA-256 mismatch")
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        m=json.loads(z.read("manifest.json"))
+        data=z.read("arrays.npz")
+    if (m["schema"]!="desidera.ngc2146sat-pixel-reference/1"
+            or m["status"]!=STATUS or hashlib.sha256(data).hexdigest()!=m["arrays_sha256"]):
+        raise ValueError("Reference manifest mismatch")
+    with np.load(io.BytesIO(data),allow_pickle=False) as z:
+        a={k:z[k] for k in z.files}
+    if a["labels"].shape!=(1385,1192) or not np.array_equal(
+            np.bincount(a["labels"].ravel(),minlength=11)[1:],
+            [643,1913,3099,4448,5925,7533,9287,11143,12358,13578]):
+        raise ValueError("Reference ring support mismatch")
+    return m,a
+
+
+def read_window(path,window):
+    x0,y0,x1,y1=window
+    with fits.open(path,memmap=False) as hdus:
+        candidates=[h for h in hdus if h.header.get("NAXIS")==2
+                    and (h.header.get("NAXIS2"),h.header.get("NAXIS1"))==(3600,3600)]
+        if len(candidates)!=1:
+            raise ValueError("Expected one full native 3600 x 3600 image: "+str(path))
+        h=candidates[0]
+        data=np.array(h.data[y0:y1,x0:x1],copy=True)
+        wcs=WCS(h.header).celestial.slice((slice(y0,y1),slice(x0,x1)))
+        unit=h.header.get("BUNIT")
+    return data,wcs,unit
+
+
+def max_wcs_difference(a,b,shape):
+    ny,nx=shape
+    x=np.array([0,nx-1,0,nx-1,(nx-1)/2])
+    y=np.array([0,0,ny-1,ny-1,(ny-1)/2])
+    return float(np.max(a.pixel_to_world(x,y).icrs.separation(
+        b.pixel_to_world(x,y).icrs).arcsec))
+
+
+def ring_sums(image,labels):
+    use=labels>0
+    return np.bincount(labels[use],weights=image[use],minlength=11)[1:]
+
+
+def profile_parameters(a):
+    z,lo,hi=(a[k].copy() for k in ("initial","lower","upper"))
+    for v in (z,lo,hi):
+        v[[2,5]]=np.log(v[[2,5]])
+    return z,(lo,hi)
+
+
+def summarize_records(records,ref_labels):
+    out={}
+    for r in records:
+        ring=r["ring_index"]+1
+        out[r["dataset_id"].split("/")[-1]]={
+            "record_flux_nMgy":r["observed_flux_nMgy"],
+            "valid_pixel_count":r["valid_pixel_count"],
+            "formal_variance_nMgy2":r["formal_diagonal_variance_nMgy2"],
+            "coverage":r["coverage"],
+            "pixels_removed_from_historical_support":int(np.count_nonzero((ref_labels>0)&(ring==0))),
+            "pixels_added_to_historical_support":int(np.count_nonzero((ref_labels==0)&(ring>0))),
+            "pixels_changed_ring_on_common_support":int(np.count_nonzero((ref_labels>0)&(ring>0)&(ring!=ref_labels))),
+            "ring_index_sha256":r["ring_index_sha256"]}
+    return out
+
+
+def serialize(value):
+    if isinstance(value,np.ndarray):
+        return serialize(value.tolist())
+    if isinstance(value,np.generic):
+        return serialize(value.item())
+    if isinstance(value,dict):
+        return {str(k):serialize(v) for k,v in value.items()}
+    if isinstance(value,(tuple,list)):
+        return [serialize(v) for v in value]
+    if isinstance(value,float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def run(args,report):
+    stages=report["stages"]
+    print("Checking original files and exact archived reference...",flush=True)
+    report["original_preflight"]=pre=original_preflight(args.data_root)
+    if not pre["all_original_bytes_match"]:
+        raise ValueError("Original full-byte hashes failed")
+    m,a=load_reference(args.reference)
+    report["reference_sha256"]=REFERENCE_SHA
+    report["reference_manifest"]=m
+    ref=a["labels"]
+    shape=ref.shape
+    wref=WCS(fits.Header(m["wcs_header"])).celestial
+    frames=[];psfs=[];frozen=[];band_checks={}
+    stages["A_native_pixels"]={"status":"RUNNING","bands":band_checks}
+    bits,bw,_=read_window(pre["files"]["maskbits"]["path"],m["window_xyxy"])
+    for b in "gr":
+        inputs={}
+        checks={}
+        for kind in ("image","invvar","nexp"):
+            image,w,unit=read_window(pre["files"][b+"_"+kind]["path"],m["window_xyxy"])
+            diff=max_wcs_difference(w,wref,shape)
+            if image.shape!=shape or not np.isfinite(diff) or diff>1e-5:
+                raise ValueError("Native WCS or shape mismatch: "+b+" "+kind)
+            inputs[kind]=image
+            checks[kind]={"wcs_max_separation_arcsec":diff,"BUNIT":unit}
+            if kind=="image":
+                iw=w
+            if kind!="nexp":
+                target=a[b+("_image" if kind=="image" else "_ivar")]
+                checks[kind]["exact_archived_array_match"]=bool(np.array_equal(image,target,equal_nan=True))
+                if not checks[kind]["exact_archived_array_match"]:
+                    raise ValueError("Raw pixel array differs from archived cutout: "+b+" "+kind)
+        if max_wcs_difference(bw,iw,shape)>1e-5:
+            raise ValueError("MASKBITS WCS mismatch")
+        f=NativeBandFrame(inputs["image"],inputs["invvar"],inputs["nexp"],bits,iw,
+            release="dr11",region="north",brick="0965p780",band=b,
+            source_evidence={"historical_reference_sha256":REFERENCE_SHA,
+                "original_fits_sha256_local":{k:pre["files"][b+"_"+k]["actual_sha256"]
+                    for k in ("image","invvar","nexp")}})
+        p=PSFDescription("EMPIRICAL_KERNEL",a[b+"_psf"],{"source":"frozen historical PSF"})
+        frames.append(f);psfs.append(p)
+        cs=tuple(NativeCorrection(kind,f.native_grid_fingerprint,f.native_input_sha256,
+            "frozen historical reference "+REFERENCE_SHA,a[b+"_"+key])
+            for kind,key in (("compact_sources","compact"),("residual_sky","sky"),("stellar_halo","halo")))
+        frozen.append(cs)
+        checks["native_input_sha256"]=f.native_input_sha256
+        checks["grid_id"]=f.native_grid_fingerprint
+        checks["historical_ring_pixels_now_hard_invalid"]=int(np.count_nonzero((ref>0)&~f.valid))
+        checks["historical_hard_mask_disagreement_pixels"]=int(np.count_nonzero(a[b+"_hard"]!=~f.valid))
+        checks["nexp_on_historical_support"]={str(v):int(n) for v,n in
+            zip(*np.unique(f.nexp[ref>0],return_counts=True))}
+        band_checks[b]=checks
+    stages["A_native_pixels"]["status"]="PASS"
+    stages["A_native_pixels"]["original_fits_pixels_read"]=True
+
+    print("Recomputing historical signed flux and PSF operator...",flush=True)
+    stages["B_frozen_pixel_closure"]={"status":"RUNNING","bands":{}}
+    # Historical footprint is exact. Crop only the computation of the
+    # adjoint, padded by the largest finite kernel; no new measurement crop.
+    yy,xx=np.nonzero(ref)
+    pad=max(max(p.kernel.shape)//2 for p in psfs)
+    sl=np.s_[yy.min()-pad:yy.max()+pad+1,xx.min()-pad:xx.max()+pad+1]
+    masks=np.array([ref[sl]==j for j in range(1,11)])
+    nodes=a["radial_nodes"]
+    d=[];ops=[]
+    for i,(f,p,cs) in enumerate(zip(frames,psfs,frozen)):
+        b=f.band
+        if np.any((ref>0)&~f.valid):
+            raise ValueError("Historical support contains current hard-invalid pixels; no restoration")
+        image=f.image_nMgy.copy()
+        for c in cs:
+            image-=c.values
+        flux=ring_sums(image,ref)
+        op=adjoint_annular_operator(a["radius"][sl],nodes,masks,p.kernel,
+            grid_id=f.native_grid_fingerprint,mask_grid_id=f.native_grid_fingerprint)
+        delta=flux-a["reference_flux"][10*i:10*(i+1)]
+        opdiff=op-a["reference_ops_"+b]
+        stages["B_frozen_pixel_closure"]["bands"][b]={
+            "observed_flux_nMgy":flux,"flux_difference_nMgy":delta,
+            "max_abs_flux_difference_nMgy":float(np.max(np.abs(delta))),
+            "max_abs_operator_difference":float(np.max(np.abs(opdiff))),
+            "raw_ring_flux_nMgy":ring_sums(f.image_nMgy,ref),
+            "compact_ring_flux_nMgy":ring_sums(cs[0].values,ref),
+            "sky_ring_flux_nMgy":ring_sums(cs[1].values,ref),
+            "halo_ring_flux_nMgy":ring_sums(cs[2].values,ref)}
+        np.testing.assert_allclose(flux,a["reference_flux"][10*i:10*(i+1)],atol=1e-8,rtol=0)
+        np.testing.assert_allclose(op,a["reference_ops_"+b],atol=1e-7,rtol=0)
+        d.append(flux);ops.append(op)
+    initial,bounds=profile_parameters(a)
+    pred=lambda z:np.concatenate([op@sersic_intensity(nodes,*v)
+                 for op,v in zip(ops,np.exp(z).reshape(2,3))])
+    fit=fit_conditional_gls(np.concatenate(d),a["reference_covariance"],pred,
+        initial,bounds,train=np.tile(np.arange(10)>0,2))
+    stages["B_frozen_pixel_closure"].update(status="PASS",chi2=fit["chi2"],dof=fit["dof"],
+        physical_parameters=np.exp(fit["parameters"]),covariance="FROZEN_HISTORICAL_C")
+
+    print("Measuring current WCS geometry with frozen corrections...",flush=True)
+    stages["C_current_wcs_frozen_corrections"]={"status":"RUNNING"}
+    g=np.array(m["geo"])
+    g[[3,7]]=np.rad2deg(g[[3,7]])
+    geometry=NestedEllipse(EllipseNode(*g[:4]),EllipseNode(*g[4:]),*m["transition_arcsec"])
+    anchor=tuple(m["anchor_icrs"])
+    y,x=np.indices(shape)
+    sx,sy=m["source_xy"]
+    core=np.hypot(x-sx,y-sy)*m["pixel_scale_arcsec"]<26.
+    star=frames[0].wcs.pixel_to_world(sx,sy).icrs
+    star_icrs=(float(star.ra.deg),float(star.dec.deg))
+    # Same pre-core historical validity/ray exclusions and common sky-safe
+    # veto, applied as explicit layers, not a fresh catalogue/source fit.
+    scenes=[];frozen_scenes=[]
+    for f in frames:
+        grid=f.native_grid_fingerprint
+        layer=MaskLayer("historical_precore_exclusions",LayerKind.MANUAL_EXCLUDE,
+                        ~a["historical_fitok"],grid,f.band)
+        veto=MaskLayer("historical_sky_veto",LayerKind.TARGET_PROTECT,
+                       ~(a["g_sky_safe"]&a["r_sky_safe"]),grid,f.band)
+        s=SceneState("NGC2146sat-pixel-replay",grid,f.band,shape,(layer,veto))
+        scenes.append(s)
+        frozen_scenes.append(s.with_layer(MaskLayer("historical_core26",LayerKind.STAR_CORE,
+                                                       core,grid,f.band)))
+    # 150 arcsec historical grid plus uniform extension over the full frame.
+    # The added nodes do not affect the compact annular PSF footprint.
+    radial_nodes=np.r_[nodes,np.arange(150.05,500.001,.05)]
+    ann=dict(anchor_icrs=anchor,ring_edges=np.arange(0,51,5),radial_nodes=radial_nodes,
+             n_sectors=8,ring_min=.7,cumulative_min=.7,sector_min=.5,retain_pixel_support=True)
+    def measure(scenes,corrections):
+        common=common_native_validity(frames,scenes)
+        return tuple(prepare_native_annuli(f,s,geometry,corrections=c,psf=p,
+            psf_input_sha256=f.native_input_sha256,psf_grid_id=f.native_grid_fingerprint,
+            common_valid=common,**ann) for f,s,c,p in zip(frames,scenes,corrections,psfs))
+    rec=measure(frozen_scenes,frozen)
+    stages["C_current_wcs_frozen_corrections"].update(status="MEASURED",
+        bands=summarize_records(rec,ref),historical_covariance_reused=False)
+
+    print("Attempting new independent sky/halo and covariance...",flush=True)
+    # One predeclared hypothesis: circular 90 arcsec galaxy guard (not the
+    # historical elliptical guard), 130 arcsec far star guard, 60 degree
+    # southern holdout and 10 degree buffer. No nominal galaxy subtraction.
+    settings=[dict(star_icrs=star_icrs,galaxy_icrs=anchor,core_arcsec=26.,
+        cutoff_arcsec=cut,power=0.,pivot_arcsec=30.,galaxy_guard_arcsec=90.,
+        far_star_guard_arcsec=130.,rays=(),block_size=16,minimum_block_fraction=.7,
+        holdout_pa_deg=180.,holdout_width_deg=60.,buffer_deg=10.,sky_degree=1)
+        for cut in (70.,100.)]
+    stages["D_new_sky_halo"]={"status":"RUNNING","settings":settings,
+        "nominal_galaxy_subtraction":False,"compact_source_model":"FROZEN_HISTORICAL"}
+    # Enforce exact common support also in training: use shared hard
+    # intersection without restoring any band-specific invalid pixel.
+    common=common_native_validity(frames,scenes)
+    scenes=[s.with_layer(MaskLayer("common_hard_intersection",LayerKind.MANUAL_EXCLUDE,
+            ~common,f.native_grid_fingerprint,f.band)) for f,s in zip(frames,scenes)]
+    prepared=prepare_scene_candidates(frames,scenes,halo_settings=settings,
+        compact_sources=[c[0] for c in frozen],psfs=psfs,
+        psf_identities=[(f.native_input_sha256,f.native_grid_fingerprint) for f in frames])
+    stages["D_new_sky_halo"].update(status="MEASURED",bands={
+        f.band:{"sky_coefficients":h["sky_coefficients"],"halo_amplitude":h["amplitude"],
+                "holdout_rmse":h["holdout_rmse"],"n_far":int(h["far"].sum()),
+                "n_near":int(h["near"].sum()),"n_holdout":int(h["holdout"].sum()),
+                "n_far_control":int(h["far_control"].sum())}
+        for f,h in zip(frames,prepared.halo_fits)})
+    stages["E_new_annuli"]={"status":"RUNNING"}
+    rec2=measure(prepared.proposed_scenes,prepared.corrections)
+    stages["E_new_annuli"].update(status="MEASURED",bands=summarize_records(rec2,ref))
+    stages["F_new_covariance"]={"status":"RUNNING","length_arcsec":15.,"mix":.5,
+                                  "minimum_control_tiles":12,"clip_sigma":3.}
+    cov=native_scene_block_covariance(frames,rec2,prepared.halo_fits,
+        length_arcsec=15.,mix=.5,minimum_control_tiles=12,clip_sigma=3.)
+    stages["F_new_covariance"].update(status="CONDITIONAL",covariance_nMgy2=cov["covariance"],
+        n_matched_far_controls=cov["n_matched_far_controls"],
+        control_statistics=cov["control_statistics"],noise_split=cov["noise_split"],
+        historical_covariance_reused=False)
+    stages["G_new_gls"]={"status":"RUNNING"}
+    for limit in (45,50):
+        tr=(np.arange(1,11)*5<=limit)&(np.arange(10)>0)
+        te=(np.arange(1,11)*5>limit)
+        fit=fit_native_covariance_sersic(rec2,cov,train_rings=tr,test_rings=te,
+            initial=initial,bounds=bounds)
+        stages["G_new_gls"][str(limit)]={k:fit[k] for k in
+            ("success","boundary","chi2","dof","parameters","model_extrapolations","holdout")}
+        if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
+            raise ValueError("New fit not interior/full rank")
+    stages["G_new_gls"]["status"]="CONDITIONAL"
+    report["complete"]=True
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--reference",type=Path,required=True)
+    p.add_argument("--data-root",type=Path,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    args=p.parse_args()
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    report={"status":STATUS,"scope":"REAL_NATIVE_FITS_STAGED_COMPARISON",
+            "complete":False,"covariance_calibrated":False,"science_adopted":False,"stages":{}}
+    try:
+        run(args,report)
+    except Exception as exc:
+        report["blocked"]={"type":type(exc).__name__,"reason":str(exc),
+            "traceback":traceback.format_exc()}
+        for stage in report["stages"].values():
+            if stage["status"]=="RUNNING":
+                stage["status"]="BLOCKED"
+    with args.output.open("x",encoding="utf-8") as f:
+        json.dump(serialize(report),f,indent=2,allow_nan=False)
+    print("WROTE",args.output,"complete:",report["complete"],flush=True)
+    if "blocked" in report:
+        print(report["blocked"]["reason"],flush=True)
+    return 0 if report["complete"] else 2
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
