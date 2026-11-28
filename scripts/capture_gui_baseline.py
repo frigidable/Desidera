@@ -846,6 +846,54 @@ def main():
             editor.reject()
             editor.deleteLater()
             app.processEvents()
+    # Geometry comparison: explicitly synthetic presentation fixture.
+    # No model fitting or FITS I/O occurs in this capture.
+    from lsbpipe.gui.joint_launch_dialog import JointLaunchDialog
+    with tempfile.TemporaryDirectory(prefix="desidera-geometry-ui-") as tmp:
+        dialog=JointLaunchDialog(project_root=tmp,snapshot=("synthetic-ui-only",),
+            sga_prior=None,current_snapshot=lambda:None)
+        try:
+            dialog._session={}
+            dialog.masks.setChecked(True)
+            node=dict(east_arcsec=0.,north_arcsec=0.,q=.6,pa_deg=30.)
+            geo=dict(inner=node,outer=dict(node),transition_start=4.,transition_end=16.)
+            def candidate(rank,score,held,penalty,boundary=False):
+                return dict(success=True,boundary=boundary,jacobian_rank_with_penalty=rank,
+                            training_weighted_score=score,holdout_weighted_score=held,
+                            regularization_penalty=penalty,
+                            holdout_mae_by_band=np.array([.001,.002]),geometry=geo)
+            dialog._show_comparison(dict(band_order=("g","r"),train=np.array([True,False]),
+                holdout=np.array([False,True]),candidates={
+                    "fixed":candidate(6,12.,5.,0.),
+                    "constant":candidate(10,10.,4.,0.,True),
+                    "variable":candidate(14,8.,3.,.1)}))
+            dialog.tabs.setCurrentIndex(2)
+            for width,height in ((900,720),(640,600)):
+                dialog.resize(width,height)
+                dialog.show()
+                for _ in range(5):
+                    app.processEvents()
+                shot=dialog.grab()
+                path=outdir/f"joint_geometry_comparison_{width}x{height}.png"
+                if ((shot.width(),shot.height())!=(width,height) or not shot.save(str(path),"PNG")
+                        or path.stat().st_size<1024):
+                    raise AssertionError("Joint geometry screenshot failed")
+                actions={k:_bounds(w,dialog) for k,w in (
+                    ("compare",dialog.compare_btn),("choice",dialog.geometry_choice),
+                    ("run",dialog.run_btn))}
+                if any(not v["visible"] or v["x"]<0 or v["y"]<0
+                       or v["x"]+v["width"]>width or v["y"]+v["height"]>height for v in actions.values()):
+                    raise AssertionError("Joint geometry actions clipped")
+                if dialog.run_btn.isEnabled():
+                    raise AssertionError("Geometry confirmation must be explicit")
+                reports.append(dict(state="joint_geometry_comparison",screenshot=path.name,
+                    screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                    viewer_content="SYNTHETIC_PRESENTATION_FIXTURE_NOT_FITTED_DATA",network_used=False,
+                    scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        finally:
+            dialog.reject()
+            dialog.deleteLater()
+            app.processEvents()
     index = {
         "evidence_level": "E1_CAPTURED_NOT_VISUALLY_REVIEWED",
         "screens": reports,
