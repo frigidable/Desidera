@@ -32,6 +32,28 @@ def read_launch_settings(path):
     return validate_launch_settings(json.loads(raw,object_pairs_hook=unique,parse_constant=invalid))
 
 
+def save_launch_settings(path,config):
+    """Validate and save an explicit new reusable settings file; never overwrite."""
+    authored=validate_launch_settings(config)["authored"]
+    data=(json.dumps(authored,indent=2,allow_nan=False)+"\n").encode("utf-8")
+    if len(data)>256*1024:
+        raise ValueError("Settings exceed the portable file size limit")
+    with Path(path).open("xb") as f:
+        f.write(data)
+
+
+def _num(value,name):
+    if isinstance(value,bool) or not isinstance(value,(int,float)) or not np.isfinite(value):
+        raise ValueError(f"{name}: finite numerical value required")
+    return float(value)
+
+
+def _int(value,name,minimum):
+    if type(value) is not int or value<minimum:
+        raise ValueError(f"{name}: integer >= {minimum} required")
+    return value
+
+
 def validate_launch_settings(config):
     if not isinstance(config,dict) or set(config)!={"schema","bands","halo","geometry",
                         "annular","covariance","fit","asymptotic"}:
@@ -52,6 +74,18 @@ def validate_launch_settings(config):
         h=dict(config["halo"][b])
         if set(h)!=fields:
             raise ValueError("Explicit halo parameters required for "+b)
+        core,cut,pivot,p,gg,fg,frac,pa,hw,buf=(_num(h[k],b+" "+k) for k in
+            ("core_arcsec","cutoff_arcsec","pivot_arcsec","power","galaxy_guard_arcsec",
+             "far_star_guard_arcsec","minimum_block_fraction","holdout_pa_deg",
+             "holdout_width_deg","buffer_deg"))
+        if not 0<core<=pivot<cut<=fg or p<0 or gg<=0 or not 0<frac<=1 or not 0<hw<180 or buf<0 or hw/2+buf>=180:
+            raise ValueError(b+": invalid halo guards, power, block fraction or holdout")
+        ra,dec=(_num(v,b+" star ICRS") for v in h["star_icrs"])
+        if not 0<=ra<360 or not -90<=dec<=90:
+            raise ValueError(b+": invalid stellar ICRS")
+        _int(h["block_size"],b+" block size",2)
+        if _int(h["sky_degree"],b+" sky degree",0)>1:
+            raise ValueError(b+": sky degree must be 0 or 1")
         h["rays"]=tuple(RayMask(**r) for r in h["rays"])
         halo[b]=h
     geo=config["geometry"]
@@ -69,9 +103,17 @@ def validate_launch_settings(config):
             or nodes.ndim!=1 or not 2<=len(nodes)<=20001 or nodes[0]!=0
             or not np.isfinite(nodes).all() or np.any(np.diff(nodes)<=0)):
         raise ValueError("Invalid or oversized radial grids")
+    _int(ann["n_sectors"],"Sector count",2)
+    if any(not 0<_num(ann[k],k)<=1 for k in ("ring_min","cumulative_min","sector_min")):
+        raise ValueError("Coverage fractions must lie in (0, 1]")
     cov=dict(config["covariance"])
     if set(cov)!={"length_arcsec","mix","minimum_control_tiles","clip_sigma"}:
         raise ValueError("Explicit covariance hypothesis required")
+    if _num(cov["length_arcsec"],"Correlation length")<=0 or not 0<=_num(cov["mix"],"Mix")<=1 or _num(cov["clip_sigma"],"Clip sigma")<=0:
+        raise ValueError("Invalid covariance settings")
+    _int(cov["minimum_control_tiles"],"Minimum matched controls",max(3,len(bands)+1))
+    if len({h["block_size"] for h in halo.values()})!=1:
+        raise ValueError("All bands must use the same native block size")
     fs=dict(config["fit"])
     if set(fs)!={"train_rings","test_rings","initial","lower","upper"}:
         raise ValueError("Explicit ring split and physical profile bounds required")
@@ -90,6 +132,14 @@ def validate_launch_settings(config):
             set(asym) not in ({"aperture_count"},{"aperture_count","plateau_inner_count",
                                                "fractional_tolerance","normal_multiplier"})):
         raise ValueError("Explicit optional asymptotic settings required")
+    if asym is not None:
+        count=_int(asym["aperture_count"],"Aperture count",1)
+        if count>n:
+            raise ValueError("Aperture count exceeds measured rings")
+        if "plateau_inner_count" in asym:
+            inner=_int(asym["plateau_inner_count"],"Plateau inner count",1)
+            if inner>=count or not 0<_num(asym["fractional_tolerance"],"Plateau tolerance")<1 or _num(asym["normal_multiplier"],"Plateau multiplier")<=0:
+                raise ValueError("Invalid plateau interval or tolerance")
     # Preserve the exact authored JSON for the resulting archive.
     return {"authored":json.loads(json.dumps(config,allow_nan=False)),
             "bands":tuple(bands),"halo":tuple(halo[b] for b in bands),
@@ -101,7 +151,8 @@ def validate_launch_settings(config):
 
 
 def prepare_joint_launch(project_root,dataset,draft,contamination,settings_path,*,sga_prior=None):
-    config=read_launch_settings(settings_path)
+    config=(validate_launch_settings(settings_path) if isinstance(settings_path,dict)
+            else read_launch_settings(settings_path))
     inputs=load_joint_native_inputs(project_root,dataset,draft,contamination,
                                     bands=config["bands"],sga_prior=sga_prior)
     settings=[]
