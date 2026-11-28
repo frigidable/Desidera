@@ -514,7 +514,14 @@ def run(args,report):
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
-    if args.differential_injection:
+    if args.aperture_transfer:
+        from lsbpipe.photometry.aperture_transfer import run_transfer
+        report["baseline_complete"]=True
+        stage=stages["I_aperture_transfer"]={"status":"RUNNING"}
+        stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
+        run_transfer(stage,frames,scenes,psfs,frozen,settings,rec2)
+        report["complete"]=stage["status"]=="CONDITIONAL"
+    elif args.differential_injection:
         report["baseline_complete"]=True
         stage=stages["H_native_differential_injection"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
@@ -536,20 +543,25 @@ def main():
     p.add_argument("--calibration-parity",type=int,choices=(0,1),default=0)
     p.add_argument("--differential-injection",action="store_true",
         help="Run the fixed 12-trial native differential suite, retaining blocked trials")
+    p.add_argument("--aperture-transfer",action="store_true",
+        help="Evaluate translated control footprints within reviewed historical window")
     p.add_argument("--baseline-report",type=Path,
         help="Verified distributed JSON; required for differential injection")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
-    if args.differential_injection:
+    if args.differential_injection and args.aperture_transfer:
+        p.error("Choose one experiment per report")
+    if args.differential_injection or args.aperture_transfer:
         if (args.baseline_report is None or args.background_right_edge_arcsec!=25.
                 or args.calibration_macroblock_tiles!=8 or args.calibration_parity!=0):
-            p.error("Injection requires the verified baseline, edge25, macroblock8, parity0")
+            p.error("Experiment requires the verified baseline, edge25, macroblock8, parity0")
     elif args.baseline_report is not None:
-        p.error("Baseline report is only used by the differential injection suite")
+        p.error("Baseline report is only used by the opt-in experiments")
     if args.output.exists():
         raise FileExistsError(args.output)
     report={"status":STATUS,"scope":("REAL_NATIVE_DIFFERENTIAL_INJECTION"
-            if args.differential_injection else "REAL_NATIVE_FITS_STAGED_COMPARISON"),
+            if args.differential_injection else "REAL_NATIVE_APERTURE_TRANSFER" if args.aperture_transfer
+            else "REAL_NATIVE_FITS_STAGED_COMPARISON"),
             "complete":False,"covariance_calibrated":False,"science_adopted":False,"stages":{}}
     try:
         run(args,report)
