@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from .joint_launch import prepare_joint_launch, run_joint_launch, export_joint_launch
+from .joint_settings_dialog import JointSettingsDialog
 from lsbpipe.photometry.native_annular_diagnostic import common_native_validity
 
 
@@ -51,7 +52,7 @@ class JointLaunchDialog(QDialog):
         self._result=None
         self._future=None
         self._task=None
-        self._closed=False
+        self._last_settings=None
         self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="joint-native-run")
         self._timer=QTimer(self)
         self._timer.setInterval(100)
@@ -61,10 +62,10 @@ class JointLaunchDialog(QDialog):
         heading.setStyleSheet("font-size: 19px; font-weight: 600;")
         root.addWidget(heading)
         note=QLabel("DIAGNOSTIC_NOT_ADOPTED · Local original FITS and saved PSF-0 only. "
-                    "Load explicit settings, review proposed masks and geometry, then run.")
+                    "Configure the research settings, review proposed masks and geometry, then run.")
         note.setWordWrap(True)
         root.addWidget(note)
-        self.open_btn=QPushButton("Load settings and prepare…")
+        self.open_btn=QPushButton("Configure and prepare…")
         self.open_btn.setObjectName("joint_launch_prepare")
         self.open_btn.clicked.connect(self._choose_settings)
         root.addWidget(self.open_btn,0,Qt.AlignLeft)
@@ -173,16 +174,29 @@ class JointLaunchDialog(QDialog):
         self._timer.start()
 
     def _choose_settings(self):
-        path,_=QFileDialog.getOpenFileName(self,"Select explicit joint settings",str(self._root),"JSON (*.json)")
-        if not path:
+        if not self._matches():
+            self.status.setText("Current prepared Scene is required. Close and reopen after refreshing Scene.")
+            self._session=None
+            self._result=None
+            self._actions()
             return
+        _,ds,draft,cm=self._snapshot
+        dialog=JointSettingsDialog(project_root=self._root,current_band=ds["band"],
+            region=ds["source_quartet_key"][1],initial=self._last_settings,parent=self)
+        try:
+            if dialog.exec()!=QDialog.Accepted or dialog.accepted_config is None:
+                return
+            config=dialog.accepted_config
+        finally:
+            dialog.deleteLater()
+        self._last_settings=config
         self._session=None;self._result=None
         self.masks.setChecked(False);self.geometry.setChecked(False)
         self.band.clear();self.image.clear()
         self.image.setText("No proposed masks.")
         self.summary.clear()
         _,ds,draft,cm=self._snapshot
-        self._submit("Prepare",prepare_joint_launch,self._root,ds,draft,cm,path,sga_prior=self._sga)
+        self._submit("Prepare",prepare_joint_launch,self._root,ds,draft,cm,config,sga_prior=self._sga)
 
     def _show_mask(self,*_):
         if self._session is None or self.band.currentIndex()<0:
