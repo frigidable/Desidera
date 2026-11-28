@@ -501,3 +501,83 @@ stale source, mask and PSF evidence and preserve original support.
 A staged GUI launch must expose input settings and explicit review,
 run local I/O and calculations off the Qt event loop, and refuse stale
 results. A complete run must not automatically update last_science.
+
+
+### Implemented native launch increment
+
+Photometry → 4 · Apertures → **Run joint photometry…** now opens a
+staged diagnostic dialog. A currently loaded original Scene and current
+prepared catalogue masks are required. The launch does not read FITS
+until the explicit settings selection. No network or automatic download.
+The user selects a settings JSON; the worker restores the saved PSF-0
+models, reuses the active cutout, loads explicitly selected other bands
+at the same width, regenerates their catalogue masks with the same
+draft/SGA/preview policy, and prepares independent sky and halo candidates.
+
+The bridge verifies original local quartet hashes, catalogue/draft/PSF
+identity, hard validity, same grid, and exact source/manual/veto masks.
+Sky-only protection and ambiguous overlaps are not photometric exclusions.
+The existing contamination builder currently supports DR11 only.
+The existing 2 million native work-pixel limit applies; a large cutout
+can fail and must not be silently shrunk. Saved PSF-0 kernels are finite
+experimental models, not validated extended/spatially varying PSFs.
+
+The dialog shows the exact configuration and source evidence, plus
+per-band native display rasters with existing and proposed exclusions.
+The researcher explicitly confirms masks and the supplied nested
+geometry/fit settings before running GLS. The run uses the pre-existing
+native_workflow API in a worker. Geometry is a supplied hypothesis,
+not automatically optimized in this dialog. Compact source corrections
+are not applied by this first launch path. A successful result is held
+in memory. A separate explicit save dialog writes a new ZIP, with
+optional six-figure products. The fit JSON retains launch settings,
+original full FITS hashes at Scene load, PSF lineage and mask digests.
+No project passport, original data, or adopted science is edited.
+
+The modal launch checks the current Scene identity and project binding
+before and after workers; a stale result is not attached to the active
+workspace. Closing during prepare/GLS cancels queued work or discards
+the result of a running worker (no forced termination). Closing during
+export is blocked until the operation returns. This does not lock
+external file editors or rehash original FITS again at export.
+The archive describes the frozen loaded inputs. No automatic persistence
+of a partially completed run is implemented.
+
+#### Settings JSON schema
+
+Top-level keys are exactly:
+schema, bands, halo, geometry, annular, covariance, fit, asymptotic.
+schema must be "desidera.joint-launch/1". bands is the explicit ordered
+list, including the currently loaded Scene band. halo maps each band to
+star_icrs, core_arcsec, cutoff_arcsec, power, pivot_arcsec,
+galaxy_guard_arcsec, far_star_guard_arcsec, rays, block_size,
+minimum_block_fraction, holdout_pa_deg, holdout_width_deg, buffer_deg,
+sky_degree. Each rays entry is {pa_deg, knots}, where knots are pairs
+of distance and full width in arcsec. The galaxy anchor is taken from
+the validated project, not from the settings file.
+
+geometry contains inner and outer (each east_arcsec, north_arcsec, q,
+pa_deg), transition_start, transition_end. annular contains ring_edges
+and radial_nodes (explicit arrays in arcsec beginning at zero),
+n_sectors, ring_min, cumulative_min, sector_min. The radial nodes must
+span the native radius map. covariance contains length_arcsec, mix,
+minimum_control_tiles, clip_sigma. fit contains train_rings, test_rings
+(Boolean arrays per ring, at least four training and one held-out),
+initial, lower, upper (one physical parameter triple per ordered band:
+central nMgy/pixel, radial scale arcsec, Sérsic index). The adapter
+converts these triples into log parameters. asymptotic is null or an
+object containing aperture_count and optionally all of
+plateau_inner_count, fractional_tolerance, normal_multiplier.
+There are no universal NGC2146sat-derived numerical defaults.
+A synthetic example is available in tests/test_joint_native_launch.py;
+it is NOT a configuration for a real galaxy.
+
+Tests added for original hash/PSF/grid/draft/veto checks, sky-only
+mask semantics, explicit configuration and empty dialog. The existing
+synthetic native workflow now exercises the launch wrapper and
+separate export, including the no-write-before-export gate.
+The offline capture script adds the empty launch state. Populated
+launch visual review, interactive stale-state/worker tests, high-DPI
+review and full real-FITS replay remain outstanding. At this increment
+new exact-head CI has not yet been observed. Do not mark the GUI or
+scientific methods accepted based on source or test presence.
