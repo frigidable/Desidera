@@ -128,3 +128,69 @@ def test_launch_empty_gui_has_no_run_or_export(tmp_path,monkeypatch):
         dialog.reject()
         dialog.deleteLater()
         app.processEvents()
+
+
+def test_settings_preflight_and_portable_roundtrip(tmp_path):
+    from lsbpipe.gui.joint_launch import read_launch_settings, save_launch_settings
+    cfg=settings_fixture()
+    cfg["annular"]["radial_nodes"]=np.linspace(0,120,6001).tolist()
+    p=tmp_path/"settings.json"
+    save_launch_settings(p,cfg)
+    assert read_launch_settings(p)["authored"]==cfg
+    with pytest.raises(FileExistsError):
+        save_launch_settings(p,cfg)
+    assert read_launch_settings(p)["authored"]==cfg
+    for invalid in (
+        dict(cfg,covariance=dict(cfg["covariance"],mix=1.1)),
+        dict(cfg,halo=dict(cfg["halo"],r=dict(cfg["halo"]["r"],block_size=4))),
+        dict(cfg,annular=dict(cfg["annular"],ring_min=0)),
+        dict(cfg,asymptotic={"aperture_count":7}),
+    ):
+        with pytest.raises(ValueError):
+            save_launch_settings(tmp_path/"invalid.json",invalid)
+    assert not (tmp_path/"invalid.json").exists()
+
+
+def test_structured_editor_preserves_long_grid_and_band_order(tmp_path,monkeypatch):
+    pytest.importorskip("PySide6")
+    monkeypatch.setenv("QT_QPA_PLATFORM","offscreen")
+    from PySide6.QtWidgets import QApplication
+    from lsbpipe.gui.joint_settings_dialog import JointSettingsDialog
+    app=QApplication.instance() or QApplication([])
+    cfg=settings_fixture()
+    cfg["bands"]=["r","g"]
+    for k in ("initial","lower","upper"):
+        cfg["fit"][k]=cfg["fit"][k][::-1]
+    cfg["halo"]["r"]["rays"]=[{"pa_deg":12.5,"knots":[[5.,1.],[15.,.5]]}]
+    cfg["annular"]["radial_nodes"]=np.linspace(0,120,6001).tolist()
+    cfg["asymptotic"]={"aperture_count":6,"plateau_inner_count":5,
+                       "fractional_tolerance":.02,"normal_multiplier":1.96}
+    dialog=JointSettingsDialog(project_root=tmp_path,current_band="r",region="north")
+    try:
+        assert dialog.accepted_config is None
+        assert "i" not in dialog._allowed
+        dialog._use()
+        assert dialog.accepted_config is None
+        assert "Invalid settings" in dialog.status.text()
+        dialog.set_config(cfg)
+        assert dialog.config()==cfg
+        nodes=dialog._fields[("annular","radial_nodes")][0]
+        assert len(nodes.toPlainText())>32767
+        nodes.setPlainText("120:6001")
+        assert dialog.config()["annular"]["radial_nodes"]==cfg["annular"]["radial_nodes"]
+        dialog.roles.setText("T T T T T T")
+        dialog._use()
+        assert dialog.accepted_config is None
+        dialog.set_config(cfg)
+        dialog.resize(640,600)
+        dialog.show()
+        app.processEvents()
+        assert dialog.prepare_btn.isVisible()
+        assert dialog.save_btn.isVisible()
+        dialog._use()
+        assert dialog.accepted_config==cfg
+        assert not list(tmp_path.iterdir())  # Use does not save or launch anything.
+    finally:
+        dialog.reject()
+        dialog.deleteLater()
+        app.processEvents()
