@@ -178,6 +178,12 @@ def read_joint_archive(path, *, project_id, source_triplet, target_icrs,
         raise ValueError("Fit provenance or status does not match manifest")
     if fit.get("covariance_calibrated") is not False or fit.get("science_adopted") is True:
         raise ValueError("Unexpected adopted or calibrated fit status")
+    launch=fit.get("native_launch_evidence")
+    if launch is not None:
+        if (not isinstance(launch,dict) or launch.get("project_id")!=context["project_id"]
+                or launch.get("source_triplet")!=context["source_triplet"]
+                or launch.get("science_adopted") is not False):
+            raise ValueError("Archive launch evidence belongs to a different project or source")
     reader=csv.DictReader(io.StringIO(keep["rings.csv"].decode("utf-8")))
     cols=("band","a_inner_arcsec","a_outer_arcsec","observed_nMgy",
           "model_same_support_nMgy","conditional_sigma_nMgy","eligible","train","test")
