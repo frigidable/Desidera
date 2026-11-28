@@ -194,3 +194,64 @@ def test_structured_editor_preserves_long_grid_and_band_order(tmp_path,monkeypat
         dialog.reject()
         dialog.deleteLater()
         app.processEvents()
+
+
+def test_comparison_ui_requires_mask_review_and_invalidates_previous_fit(tmp_path,monkeypatch):
+    pytest.importorskip("PySide6")
+    monkeypatch.setenv("QT_QPA_PLATFORM","offscreen")
+    from PySide6.QtWidgets import QApplication
+    from lsbpipe.gui.joint_launch_dialog import JointLaunchDialog
+    from lsbpipe.gui.joint_launch import geometry_candidate_usable
+    app=QApplication.instance() or QApplication([])
+    dialog=JointLaunchDialog(project_root=tmp_path,snapshot=("synthetic-ui-only",),
+                             sga_prior=None,current_snapshot=lambda:None)
+    try:
+        assert not dialog.compare_btn.isEnabled()
+        assert not dialog.run_btn.isEnabled()
+        dialog._session={}
+        dialog._actions()
+        assert not dialog.compare_btn.isEnabled()
+        dialog.masks.setChecked(True)
+        assert dialog.compare_btn.isEnabled()
+        # Explicitly synthetic presentation fixture; no scientific computation.
+        node=dict(east_arcsec=0.,north_arcsec=0.,q=.6,pa_deg=30.)
+        geo=dict(inner=node,outer=dict(node),transition_start=4.,transition_end=16.)
+        def candidate(rank,success=True,boundary=False):
+            return dict(success=success,boundary=boundary,jacobian_rank_with_penalty=rank,
+                        training_weighted_score=12.,holdout_weighted_score=5.,
+                        regularization_penalty=0.,holdout_mae_by_band=np.array([.001,.002]),
+                        geometry=geo)
+        candidates={"fixed":candidate(6),"constant":candidate(10,boundary=True),
+                    "variable":candidate(13)}
+        result=dict(band_order=("g","r"),train=np.array([True,False]),
+                    holdout=np.array([False,True]),candidates=candidates)
+        assert geometry_candidate_usable(candidates["fixed"],"fixed",2)
+        assert not geometry_candidate_usable(candidates["constant"],"constant",2)
+        assert not geometry_candidate_usable(candidates["variable"],"variable",2)
+        dialog._show_comparison(result)
+        assert dialog.geometry_choice.count()==2
+        assert dialog.geometry_choice.currentData() is None
+        assert "CONSTANT — blocked" in dialog.comparison.toPlainText()
+        assert not dialog.geometry.isChecked()
+        dialog.geometry.setChecked(True)
+        dialog._result={"synthetic":True}
+        dialog._actions()
+        assert dialog.export_btn.isEnabled()
+        dialog.geometry_choice.setCurrentIndex(1)
+        assert dialog.geometry_choice.currentData()=="fixed"
+        assert not dialog.geometry.isChecked()
+        assert dialog._result is None
+        assert not dialog.export_btn.isEnabled()
+        assert not dialog.run_btn.isEnabled()
+        dialog.geometry.setChecked(True)
+        assert dialog.run_btn.isEnabled()
+        dialog.tabs.setCurrentIndex(2)
+        dialog.resize(640,600)
+        dialog.show()
+        app.processEvents()
+        assert dialog.compare_btn.isVisible()
+        assert dialog.geometry_choice.isVisible()
+    finally:
+        dialog.reject()
+        dialog.deleteLater()
+        app.processEvents()
