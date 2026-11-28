@@ -172,7 +172,10 @@ def run_reviewed_annular_workflow(prepared, *, masks_confirmed, geometry_confirm
                      "contamination":[{"band":f.band,
                         "sky_coefficients":h["sky_coefficients"].tolist(),
                         "amplitude":h["amplitude"],"sky_condition":h["sky_condition"],
-                        "holdout_rmse":h["holdout_rmse"],"block_counts":list(h["counts"])}
+                        "holdout_rmse":h["holdout_rmse"],"block_counts":list(h["counts"]),
+                        "background_exclusions":h["background_exclusions"],
+                        "background_exclusion_policy":h["background_exclusion_policy"],
+                        "n_background_intersecting_complete_blocks":h["n_background_intersecting_complete_blocks"]}
                         for f,h in zip(frames,prepared.halo_fits)],
                      "science_adopted":False}
     if asymptotic_settings is not None:
