@@ -478,3 +478,26 @@ parameter setup and staged cancellable worker runs. Full resumable
 computation state, original FITS verification, and real NGC2146sat
 replay remain open. No changes to the numerical photometry algorithms
 or science-adoption status in this GUI increment.
+
+
+## Native launch bridge: acceptance plan
+
+Prior exact head 36428dab865322c5e9856b7b88c22ab579da907f passed
+scientific and Windows offline GUI Actions (46147055701, 46147055697).
+Screenshots have not been visually inspected.
+
+Reuse the current Scene snapshot and the existing local original-cutout
+loader for explicitly requested additional bands. Require the same
+project, source triplet, anchor, cutout width, full local quartet hashes,
+draft digest, catalogue hash, grid fingerprint, and exact matching saved
+PSF-0 source hashes. Preserve the current contamination-policy settings;
+rebuild masks in the same native grid, never reproject. Sky-only target
+protection and ambiguous-source veto must not become photometric
+exclusions. No automatic star selection or model subtraction.
+A mismatch must block preparation. The saved PSF's finite kernel is
+experimental, not a science-accepted spatial PSF. Tests must exercise
+stale source, mask and PSF evidence and preserve original support.
+
+A staged GUI launch must expose input settings and explicit review,
+run local I/O and calculations off the Qt event loop, and refuse stale
+results. A complete run must not automatically update last_science.
