@@ -1145,3 +1145,65 @@ sectors. The present controls are not enough for calibrated target
 aperture coverage. A subsequent native injection/GLS recovery should
 refit covariance and preserve evidence of blocked cases. Retain
 guarded reference only as diagnostic; no science adopted.
+
+
+## Nested spatial covariance comparison on guarded archived pixels
+
+Same verified frozen reference and tangent-plane approximation, same
+1028 eligible matched far tiles, same 25 arcsec right edge guard and
+fixed spatial kernel length=15 arcsec, mix=.5. Compare three fixed
+models: stationary, spatially varying coherent r scale with Gaussian
+kernel bandwidth 40 arcsec, or bandwidth 80 arcsec. Local scale uses
+calibration-only weighted MAD about the calibration global median,
+subtracts weighted-median formal variance, and shrinks the coherent
+variance halfway toward the stationary estimate (further shrinkage
+for Kish weight ESS below 30). The global coherent interband
+correlation is retained; scaling the coherent kernel by positive
+per-position factors preserves PSD. Nonpositive local variances block.
+
+Outer PA=0,60,...300, width60, buffer10. Outside each held-out sector
+and buffer, two complementary checkerboard allocations of 8x8 tile
+macroblocks separate sky fitting and calibration. Each split has
+331--487 training and calibration tiles, 54--250 test tiles. Inner
+selection uses three macroblock colours within calibration, removing
+calibration tiles within two tile spacings of inner validation tiles.
+Sky plane fitted on separate training blocks. All 108 inner model
+scores (12 splits x 3 inner groups x 3 models) and 36 outer model
+comparisons completed. Selection criterion is marginal Gaussian
+negative log score in r (lower better), not joint likelihood.
+Prediction covariance includes frozen Huber sky influence and
+training-evaluation correlations, but not uncertainty in noise
+hyperparameters. No target galaxy fit used for selection.
+
+At 16x16 px, 1992 test occurrences (996 unique locations):
+stationary RMS g/r=.968458/1.148553, r coverage=.911145,
+r negative log score=-5.662515, joint95=.925201.
+Local40 r RMS=1.122048, coverage=.918675, score=-5.654022,
+joint95=.927209. Local80 r RMS=1.130413, coverage=.916667,
+score=-5.665883, joint95=.928715. Inner-selected model chosen
+stationary 7/12, local80 4/12, local40 1/12; outer selected
+r RMS=1.130000, coverage=.916667, score=-5.655329,
+joint95=.928715. At 32x32 px (270 occurrences,135 unique):
+stationary r RMS=1.162661, coverage=.925926; local40
+1.131795/.918519; local80 1.136910/.925926; nested
+1.151847/.925926. Only six unique 64x64 groups.
+Local40 beats stationary marginal log score in 4/12 outer
+splits, local80 in 6/12. No convincing gain from nonstationarity;
+distributed stationary allocation improves markedly relative to
+the earlier opposite-sector scheme but changes both sky training
+and calibration, so the comparison is not a single-factor
+attribution. Nominal r coverage still not achieved. The outer
+sectors were inspected in earlier exploratory work and repeated
+in complementary splits: no new independent dataset or
+independent trials. Do not interpret the small score differences
+as significant or claim calibrated target aperture errors.
+
+Evidence NGC2146sat_spatial_noise_nested.zip SHA256
+a5e659395523acabc23b83791472c93608325613a03d011c4ecd37ac57f86b08
+contains executed script, five CSV tables, README and manifest.
+Keep stationary kernel as reference diagnostic, do not introduce
+a local scale field by default. Next native protocol should separate
+explicitly distributed calibration from sky/halo training and held
+out evaluation, propagate the fitted-plane dependence, and assess
+transfer to galaxy-sized control apertures. No new native C or GLS
+was computed here; no numerical package change or scientific adoption.
