@@ -546,7 +546,7 @@ def main():
     p.add_argument("--aperture-transfer",action="store_true",
         help="Evaluate translated control footprints within reviewed historical window")
     p.add_argument("--baseline-report",type=Path,
-        help="Verified distributed JSON; required for differential injection")
+        help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
     if args.differential_injection and args.aperture_transfer:

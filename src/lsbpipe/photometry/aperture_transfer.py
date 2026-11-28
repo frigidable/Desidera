@@ -79,6 +79,7 @@ def project_control(frames, fits, corrections, ring, *, length_arcsec=15., mix=.
     nobs=len(obs)
     n=np.bincount(rr*nobs+inv,minlength=nr*nobs).reshape(nr,nobs)
     data=[]; white=[]; maps=[]; flux=[]; formal=[]; tile_sets=[]
+    training_sets=[]; calibration_sets=[]; validation_sets=[]
     for f,h,cs in zip(frames,fits,corrections):
         if (h["grid_id"]!=f.native_grid_fingerprint or h["native_input_sha256"]!=f.native_input_sha256
                 or h["block_size"]!=size or ring.shape!=f.shape
@@ -92,6 +93,9 @@ def project_control(frames, fits, corrections, ring, *, length_arcsec=15., mix=.
             raise ValueError("Control footprint intersects fitting/calibration/validation tiles")
         if np.any((train&cal)|(train&held)|(cal&held)):
             raise ValueError("Overlapping block roles")
+        training_sets.append({keys[i] for i in np.flatnonzero(train)})
+        calibration_sets.append({keys[i] for i in np.flatnonzero(cal)})
+        validation_sets.append({keys[i] for i in np.flatnonzero(held)})
         star=SkyCoord(*h["star_icrs"],unit=u.deg,frame="icrs")
         sky=f.wcs.pixel_to_world(xx,yy).icrs
         rad=star.separation(sky).arcsec
@@ -130,6 +134,11 @@ def project_control(frames, fits, corrections, ring, *, length_arcsec=15., mix=.
         tr=np.flatnonzero(train)
         data.append((keys,tr,q))
         tile_sets.append(set(obs)|{keys[i] for i in tr})
+    tr_union=set.union(*training_sets)
+    cal_union=set.union(*calibration_sets)
+    val_union=set.union(*validation_sets)
+    if tr_union&cal_union or (tr_union|cal_union)&val_union:
+        raise ValueError("Cross-band role leakage")
     matched=sorted(k for k in set.intersection(*(set(m) for m in maps))
                    if len({m[k][0] for m in maps})==1)
     r=np.array([[m[k][1] for m in maps] for k in matched])
