@@ -98,9 +98,35 @@ def test_full_native_workflow(tmp_path):
         "asymptotic":{"aperture_count":6},"authored":{"fixture":"synthetic"}}}
     with pytest.raises(WorkflowBlocked,match="MASK_REVIEW"):
         run_joint_launch(session,masks_confirmed=False,geometry_confirmed=True)
+    from lsbpipe.gui.joint_launch import (
+        compare_launch_geometry, resolve_launch_geometry, geometry_candidate_usable,
+    )
+    comparison_settings=dict(region_inner_arcsec=0.,region_outer_arcsec=12.,
+        holdout_pa_deg=180.,holdout_width_deg=100.,buffer_tiles=1,block_size=2,
+        min_block_fraction=.5,block_scales=[.0001,.0001],
+        midpoint_lower=[-.2,-.2,.87,9.],midpoint_upper=[.2,.2,.93,11.],
+        delta_limits=[.15,.15,.02,1.],delta_scales=[.5,.5,.05,5.],max_nfev=50)
+    with pytest.raises(ValueError,match="Confirm"):
+        compare_launch_geometry(session,comparison_settings,masks_confirmed=False)
+    comparison=compare_launch_geometry(session,comparison_settings,masks_confirmed=True)
+    assert set(comparison["candidates"])=={"fixed","constant","variable"}
+    assert not np.any(comparison["train"]&comparison["holdout"])
+    assert comparison["selected_geometry"] is None
+    assert geometry_candidate_usable(comparison["candidates"]["fixed"],"fixed",2)
+    session["geometry_comparison"]=comparison
+    with pytest.raises(ValueError,match="confirmation"):
+        resolve_launch_geometry(session,"fixed",confirmed=False)
+    stale=dict(session,config=dict(session["config"],authored={"fixture":"changed"}))
+    with pytest.raises(ValueError,match="stale"):
+        resolve_launch_geometry(stale,"fixed",confirmed=True)
+    chosen,evidence=resolve_launch_geometry(session,"fixed",confirmed=True)
+    assert chosen==geo
+    assert evidence["selected_mode"]=="fixed"
+    assert not evidence["annular_holdout_independent_of_geometry_selection"]
+    assert not evidence["geometry_uncertainty_propagated"]
     from importlib.util import find_spec
     has_matplotlib=find_spec("matplotlib") is not None
-    out=run_joint_launch(session,masks_confirmed=True,geometry_confirmed=True)
+    out=run_joint_launch(session,masks_confirmed=True,geometry_confirmed=True,geometry_mode="fixed")
     assert not path.exists()
     assert out["fit"]["native_launch_evidence"]["project_id"]=="synthetic-native-workflow"
     export_joint_launch(path,session,out,publication=has_matplotlib)
@@ -114,6 +140,8 @@ def test_full_native_workflow(tmp_path):
         assert z.testzip() is None
         fit=json.loads(z.read("fit.json"))
         assert fit["workflow"]["masks_explicitly_reviewed"]
+        assert fit["native_launch_evidence"]["geometry_comparison"]["selected_mode"]=="fixed"
+        assert fit["native_launch_evidence"]["selected_geometry"]==fit["native_launch_evidence"]["geometry_comparison"]["candidates"]["fixed"]["geometry"]
         assert "asymptotic.json" in z.namelist()
         if has_matplotlib:
             import io
