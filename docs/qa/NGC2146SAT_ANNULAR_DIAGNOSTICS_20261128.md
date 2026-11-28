@@ -755,3 +755,57 @@ level in a subsequent native replay. Do not force new results to
 match the historical conditional fit by silently adjusting thresholds,
 fixing covariance or replacing actual observations. No science value
 was adopted and no new directories or branches were created.
+
+
+## Real-FITS pixel replay (next gate)
+
+User-provided local PowerShell output for 2581caf confirms the installed
+package archived-ring replay and all eight original file hashes:
+full chi2=65.35565472976897 (12 dof), training chi2=46.73788875242486
+(10 dof), holdout chi2=18.76479062766031, maximum predicted-ring
+difference=1.8174003990623078e-6 nMgy. This is not a raw FITS replay.
+
+A separate frozen pixel reference was reconstructed by executing the
+historical compact-halo preparation prefix and using the archived
+core26 calibration amplitude, exact native PSF kernels, sky plane,
+compact-source raster, and the old ring labels. Its footprint agrees
+pixel-for-pixel with the archived outer-control template at full-brick
+offset (2914,1221), counts [643,1913,3099,4448,5925,7533,9287,11143,12358,13578].
+Reconstructed signed ring sums agree to 1.07e-13 (g), 1.50e-13 (r)
+nMgy. Independent adjoint reconstruction using the current linear
+interpolation equation agrees to 9.88e-12 and 8.97e-12 in the operator
+entries. No original FITS were available in the reconstruction environment.
+
+External reference: NGC2146sat_pixel_reference_v2.zip,
+SHA-256 e144206185160f66955836ba8995df9dcb24014a521258f6fa3e56d1e9f33226.
+This is a diagnostic evidence bundle, not a committed binary or adopted
+science. The archive contains the historical window [2408,463,3600,1848],
+WCS header, raw image/IVAR arrays, exact support, old radius map and
+frozen correction rasters, PSF and old C. CRC and array counts verified.
+
+scripts/replay_ngc2146sat_pixels.py reads local original files only,
+checks the original full-byte hashes, reconstructs the native window
+and compares image/IVAR arrays and WCS. It recomputes frozen-support
+fluxes and operators before using the historical C for GLS. Then it
+measures the current spherical-offset geometry on frozen corrections
+and reports changed ring assignments. Historical covariance is never
+applied to changed support. The new independent sky/halo attempt uses
+the frozen compact-source model, historical pre-core support and
+common historical sky-only veto, no nominal galaxy subtraction,
+circular 90 arcsec galaxy guard (different from historical elliptical
+guard), core 26, cutoffs g70/r100, pivot30, far star guard130 arcsec,
+16-pixel blocks, min usable fraction .7, southern PA180 full width60
+and buffer10 degrees. These are declared diagnostic hypotheses, not
+calibrated or universally recommended parameters. The new C is
+attempted with 15 arcsec correlation length, mix .5, at least 12
+matched controls, clip sigma3. A failed gate is recorded in a new JSON
+with all completed earlier stages; no automatic fallback or threshold
+relaxation. It does not regenerate catalogue masks or refit compact
+sources/geometry and does not calibrate noise. No local astropy or
+original FITS was available for executing the new complete script;
+local user execution is required. The previous intermittent Windows
+GUI abort remains unresolved; the pixel script does not launch Qt.
+
+Run with --reference <pixel reference ZIP> --data-root <local project>
+--output <new JSON path>. Preserve the external reference unchanged.
+Do not rerun the archival ring script. No new branch or directory.
