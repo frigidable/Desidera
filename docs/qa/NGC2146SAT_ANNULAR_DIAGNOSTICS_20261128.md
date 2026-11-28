@@ -887,3 +887,72 @@ scratch, independent injection recovery, empirical covariance and
 geometry uncertainty calibration, and the unresolved Windows GUI
 failure remain separate gates. No numerical algorithm modified in
 this record.
+
+
+## Archived pixel halo attribution: right brick edge
+
+Executed an object-specific offline comparison on the frozen pixel
+reference and original historical preparation scripts. All historical
+amplitudes and observed-support flux sums were reproduced (g .00415233733585,
+r .00316505561231 nMgy/pixel at 30 arcsec). The following bridge uses
+the historical tangent-plane radii/linear plane basis, not another
+full spherical WCS run. Photometric support, compact-source rasters,
+PSFs and halo family are held fixed. No new covariance is inferred.
+The approximate new endpoint recovers the actual local 915 far and
+26/205 near training counts, and amplitudes .00432516694/.00168164258
+versus actual .00432511821/.00168162000 (relative differences 1.13e-5
+and 1.34e-5). The original local report remains authoritative.
+
+Sequential bridge amplitudes in 1e-3 nMgy/pixel (g,r):
+historical (4.152337,3.165056); no nominal galaxy subtraction
+(4.154796,3.165452); current Huber IRLS (4.154796,3.165452);
+strict near cutoff (4.158897,3.165561); southern held sector
+(3.947012,3.372177); circular guard (4.566946,3.382696);
+tapered ray policy (4.609674,3.536359); remove historical 25 arcsec
+right-edge guard (4.406963,1.928800); apply sky-safe pixel veto
+with whole-block far safe gate (4.348998,1.600481); remove whole-block
+safe gate (4.325167,1.681643). Order-dependent attribution, not an
+additive variance decomposition. At historical support, nominal
+galaxy subtraction changes r amplitude by only .013%, estimator
+change is negligible.
+
+Direct one-factor comparison using current approximate policy:
+restore only historical x < width - 25 arcsec / pixel_scale exclusion
+in the background fit (right native brick edge, not cutout borders
+generally). Far training counts 915 -> 726, near counts remain
+26/205. Halo amplitudes g .004325167 -> .004481, r .001681643 ->
+.003329. Flux on fixed historical observed support to 50 arcsec:
+g 196.637357 -> 197.933527, r 345.530982 -> 321.136401 nMgy.
+Historical r =321.529310 (difference -.122%). Extinction-corrected
+observed-support color .512394 -> .425767; historical .392995.
+Not total/extrapolated magnitudes.
+
+Matched six angular folds (PA 0,60,...300, width60, buffer10), no
+shared training/held-out tiles within a fold. Evaluate same block
+means, not fitted values from differing masks. On current common
+far interior blocks (996 held-out block occurrences), RMSE
+g .000439 -> .000437, r .000847 -> .000814 nMgy/pixel with
+25 arcsec exclusion. Near current controls (101 g/385 r occurrences)
+g .000410 -> .000409, r .000819 -> .000807. In 193 held-out far
+edge blocks (two folds), unguarded RMSE g .019230, r .025686,
+about 44 and 30 times far interior RMSE. The edge-guarded fit
+does not model the excluded edge: RMSE there .019236/.025735.
+For the shared historical/current strict evaluation support
+(809 far, 65 g /296 r near), r far RMSE .000845 -> .000806
+and near .000855 -> .000838; historical .000806/.000842.
+No physical cause of edge structure established; RMSE is sensitive
+to outliers; not independent exposures or calibrated probabilities.
+
+Evidence bundle NGC2146sat_halo_edge_attribution.zip SHA-256
+6db51a98954e1658d7a8c0c9f1c890a846595ada53f17969d3913f4543e06c55
+contains executable comparison script (requires prior historical
+dependencies), bridge and per-fold CSVs, summary and manifest.
+No need for another historical replay. Next native change should
+support an explicit source-grid-bound sky/halo exclusion layer
+for verified native-brick edge regions, not a universal 25 arcsec
+default or a photometric mask. Verify the current native guarded
+fit and newly rebuilt covariance, with independent held-out
+control/recovery evidence. The previous native C cannot be used
+as the corrected fit covariance. No geometry retuning, original
+FITS modification, science adoption or new numerical implementation
+in this attribution increment.
