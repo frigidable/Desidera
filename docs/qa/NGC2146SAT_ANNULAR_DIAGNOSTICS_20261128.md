@@ -2512,3 +2512,67 @@ https://github.com/dstndstn/tractor/blob/main/tractor/psfex.py
 https://github.com/dstndstn/tractor/blob/main/tractor/splinesky.py
 Reviewed current upstream source, not executed historical Tractor.
 New synthetic tests and real run not yet observed.
+
+
+### Evaluated native CCD calibrations and idealized SBF feasibility forecast
+
+ccd-r-calibration-evaluation.json 585937 bytes SHA256
+ddc826e8c16179172a4dce8ab90fbfaa194febc91ab3de5e7e083529ad9acd1d.
+Actual report read; acquisition digest matches received calibration JSON.
+Original CCD hashes and calibration metadata match reported by local
+script; reviewer has not rerun FITS processing. All 12 reported
+31x31 normalized kernels independently summed (unity to floating
+precision), nonnegative. Target raw sum 1.0919286034, axial
+FWHM 4.9460151/4.8710804 px, geometric 2.2243990 arcsec using nominal
+.4531816599 arcsec/px. Compared with CCD metadata 2.01666 arcsec,
+not identical. Target NEA=1/sum(K^2)=87.9398356 px^2; centroid
+offset from peak +.1691211/+ .2988930 px. Finite kernel cumulative
+growth at r=2/4/6/8/12/15 px .2865082/.6474703/.8447498/
+.9292764/.9914878/.9999221, not total astrophysical EEF.
+Nine local +/-100px grid positions: FWHM 2.2221382--2.2271316
+arcsec, max normalized kernel L1 difference .0017839424 from target.
+These are spatial model comparisons, not empirical PSF validation.
+Raw sum not an aperture correction. Target +1px coordinate
+sensitivity L1 1.75851e-5.
+SplineSky full valid pixel min/median/max 18.3520701/18.3915633/
+18.4632555 ADU/s. Median sky-only residual .04231136 ADU/s
+(.00270913 nMgy/pix) across entire valid detector, not a clean-sky
+offset estimate. Within circular 25 arcsec sky range .0003041673
+nMgy/pix. Raw residual sums at 25/50 arcsec 263.7303/673.0039
+nMgy, not comparable galaxy photometry; source/halo not subtracted.
+Same 525 tile origins before/after, all matched. Median low PSD
+16.26871243 ->16.26866986, high .89291079 ->.89290471,
+MAD .98881431 ->.98854217. Each already has local plane
+removed, so similarity expected and does not validate preservation
+of diffuse galaxy light. No clean-sky selection.
+
+Additional report-level conditional Fisher forecast (not a measurement
+or rigorous bound): use baseline 5--25 arcsec gr common ring flux/count
+to estimate mean r model per CCD pixel by nominal area ratio
+(.45318166/.262)^2: .02858220638 nMgy. Use primary coadd compact
+veto support 14293 scaled by inverse area ratio => effective
+4777.2869 CCD pixels (NOT a measured CCD mask). Sigma=.01919681206
+nMgy from CCD 25arcsec median weight, constant white noise;
+P1=sigma^2/M=.01289325213 nMgy. Periodic homogeneous Gaussian
+approximation, known fixed PSF/mean, no source residuals, no mask
+mode mixing or fitted-model attenuation. E=abs(FFT(K,512x512))^2;
+average over full FFT grid with radial angular frequency cut,
+F=N/2 * mean(1_band E^2/(P1+P0 E)^2), factor 1/2 for real field.
+P0 near/far .011929639829/.000931967156 nMgy conditional prior.
+Pixel SBF rms .0019691/.00055037 nMgy, variance ratio
+.01052154/.000821963 to formal noise. For frozen coadd-equivalent
+.04--.20 cycles/pix (CCD .06919--.34594), approximate P0 sqrt(F)
+.80414/.07049 if white amplitude known, .76527/.06681 if jointly
+estimated constant noise via Schur complement. For exploratory
+lower cuts .02 and 0 (DC excluded), known-noise ratios
+1.61319/.16559 and 2.05850/.23469; unknown-noise
+1.55755/.15893 and 1.99851/.22639. Low k exploration NOT a
+proposal to tune fit on data. No calibrated detection probability
+or exclusion, conditional forecast not strict upper bound. Bare
+PSF radial power annulus width .01 centered at k=.0692/.10/.15/.20
+approximately .23288/.07978/.01140/.001342.
+Recommend pause expensive CCD modeling until population LF grid
+and ideal sensitivity refined; if proceeding, use fixed source-mask
+catalog and empirical PSF validation then end-to-end null/injection
+tests, not just differential response. No science adoption, distance,
+limit or photometric changes. Documentation only.
