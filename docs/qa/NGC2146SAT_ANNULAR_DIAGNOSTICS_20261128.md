@@ -2118,3 +2118,50 @@ original full brick, no global fit. M1 is post-review exploratory
 model comparison, old holdouts no longer untouched selection evidence.
 Full-brick candidates need exposure-identity verification; no new
 downloads, no flux measurements. Real run not yet validated.
+
+
+### z rescue: M1 conditional core; NEXP1 transfer blocked
+
+pixel-z-psf-rescue.json (805108 bytes), SHA256
+636ea5bedff36b9267432aebf03c1fc038ad01033b7df2d7bf6e7c877a65a95e.
+A--G, original preflight and prior L payload excluding experiment
+exactly match previous reports. M1 same 10 training/3 holdout
+Gaia IDs/roles; converged, no active bounds. Finite 31x31 kernel
+sum 1, min 1.3509067e-6, negative mass zero by construction.
+Native geometric FWHM 4.3330017 px = 1.1354464 arcsec;
+continuous major/minor FWHM 4.2228704/4.1779008 px,
+beta 3.1319096, q .98935094. Model finite stamp integral
+fraction .9976817 is not observed wide-angle encircled energy.
+Median absolute residual/peak ePSF vs M1 core
+.01296387/.01840703, intermediate .01007094/.00882037,
+outer .00921708/.00915503. Core-normalized absolute growth
+discrepancy at 2 guessed FWHM .00673547/.00293002,
+at 3 .00672846/.01529091. No independent new holdout.
+Full brick strict uniform candidates NEXP1 2/25, both new;
+NEXP2 47/137, 38 outside old window. NEXP1 objids 155 and 65
+at native xy 3314.009,1984.563 and 3407.694,1960.869;
+target separations 171.450/176.390 arcsec.
+Archived external-evidence-v2.zip dr11_north_ccds.fits SHA256
+461f78b3f1251689e0131ed508379dc14243d1816b6986955634eee35dd10345,
+18 rows, 12 z. Target centre within metadata bounding rectangles
+of 111937/CCD1 and 69968/CCD1 only (z), CCD fwhm metadata
+5.39/3.41 px, exptime 250.103/80.103 s, sig1 .01971195/.02874137.
+Both NEXP1 candidate centres outside both target CCD rectangles;
+objid 65 in 160622/CCD3 rectangle, 155 in 111936/CCD3 and
+160622/CCD3 rectangles. Rectangle membership is not coadd
+exposure identity or weights. No basis for transferring their
+PSF to target NEXP1. Need actual CCD footprint and calibrated
+single-epoch evidence. No threshold relaxation or further
+optimization on three known holdouts. Prioritize r SBF feasibility
+and gr population constraints while z remains unadopted.
+From E flux and F conditional ring covariance, 25 arcsec gr
+observed support 16027 pixels: Fg=95.34095833,
+Fr=156.18883715 nMgy, g0=17.24646033, r0=16.81019268,
+(g-r)0=.43626764 +/- .05613236 conditional only (frozen
+Ag=.30534089, Ar=.20568234). At 15/20/30 arcsec gr colors
+.43735511/.44378737/.43976816, conditional sigmas
+.05028319/.05231902/.06260286. Nested apertures not independent;
+30 arcsec gr support differs from grz. No extinction systematic
+or full covariance calibration; no resolved CMD.
+CI 01670fb Survey Explorer 46261333800 and offline Qt
+46261333746 both successful.
