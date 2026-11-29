@@ -173,6 +173,165 @@ def tile_diagnostics(im, w, dq, center_xy, star_xy, scale, size=128):
     return rows
 
 
+CAL_SHA = "0f9189bb2e42485d91aa5020b14cfa698569615553a00a997817ee0def168138"
+
+
+def evaluate_psfex(row,x,y):
+    """Tractor PsfExModel.at convention, without subpixel stamp shifting."""
+    if (int(row["poldeg1"])!=2 or float(row["psf_samp"])!=1 or
+        int(row["polngrp"])!=1 or int(row["polnaxis"])!=2 or
+        int(row["polgrp1"])!=1 or int(row["polgrp2"])!=1 or
+        str(row["polname1"]).strip()!="X_IMAGE" or
+        str(row["polname2"]).strip()!="Y_IMAGE"):
+        raise ValueError("Unsupported PSFEx schema")
+    b=np.asarray(row["psf_mask"],float)
+    if b.shape!=(6,31,31) or not np.isfinite(b).all():
+        raise ValueError("Unexpected PSFEx bases")
+    dx=(x-float(row["polzero1"]))/float(row["polscal1"])
+    dy=(y-float(row["polzero2"]))/float(row["polscal2"])
+    return np.einsum("i,ijk->jk",[1,dx,dx*dx,dy,dx*dy,dy*dy],b)
+
+
+def evaluate_splinesky(row,x,y):
+    from scipy.interpolate import RectBivariateSpline
+    gx=np.asarray(row["xgrid"],float); gy=np.asarray(row["ygrid"],float)
+    v=np.asarray(row["gridvals"],float)
+    order=int(row["order"])
+    if (v.shape!=(len(gy),len(gx)) or not np.isfinite(v).all() or
+        not np.all(np.diff(gx)>0) or not np.all(np.diff(gy)>0) or order!=3):
+        raise ValueError("Unexpected SplineSky grid")
+    spl=RectBivariateSpline(gx,gy,v.T,kx=order,ky=order)
+    np.testing.assert_allclose(spl(gx,gy).T,v,atol=1e-10,rtol=0)
+    xx=np.asarray(x)+int(row["x0"]); yy=np.asarray(y)+int(row["y0"])
+    if xx.min()<gx[0] or xx.max()>gx[-1] or yy.min()<gy[0] or yy.max()>gy[-1]:
+        raise ValueError("SplineSky extrapolation forbidden")
+    return spl(xx,yy).T
+
+
+def kernel_metrics(k):
+    total=float(k.sum())
+    if not np.isfinite(k).all() or total<=0:
+        raise ValueError("Invalid evaluated PSF")
+    v=k/total
+    iy,ix=np.unravel_index(np.argmax(v),v.shape)
+    def fwhm(a,i):
+        half=a[i]/2
+        l=i; r=i
+        while l>0 and a[l]>=half: l-=1
+        while r<len(a)-1 and a[r]>=half: r+=1
+        if a[l]>=half or a[r]>=half or l==i or r==i:
+            return None
+        left=l+(half-a[l])/(a[l+1]-a[l])
+        right=r-1+(half-a[r-1])/(a[r]-a[r-1])
+        return float(right-left)
+    y,x=np.indices(v.shape)
+    rad=np.hypot(x-ix,y-iy)
+    return dict(raw_sum=total,peak_xy=[int(ix),int(iy)],
+        negative_absolute_fraction=float(-v[v<0].sum()/np.abs(v).sum()),
+        axial_fwhm_pixels=[fwhm(v[iy,:],ix),fwhm(v[:,ix],iy)],
+        finite_stamp_signed_growth={str(r):float(v[rad<=r].sum()) for r in (2,4,6,8,12,15)},
+        normalized_signed_kernel=v.tolist())
+
+
+def evaluate_calibrations(args,acq):
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from astropy.coordinates import SkyCoord
+    raw=args.evaluate_calibrations.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=CAL_SHA:
+        raise ValueError("Calibration acquisition digest mismatch")
+    cal=json.loads(raw)
+    if cal["acquisition_sha256"]!=ACQ_SHA or cal["ccd"]!=acq["ccd"]:
+        raise ValueError("Calibration acquisition lineage mismatch")
+    arrays={}
+    for kind,name in NAMES.items():
+        path=args.data_root/name
+        ref=acq["products"][kind]
+        if digest(path)!=ref["inspection"]["sha256"] or digest(path,"md5")!=ref["md5"]:
+            raise ValueError("CCD input changed: "+kind)
+        with fits.open(path,memmap=False) as h:
+            arrays[kind]=h[3].data.copy()
+            if kind=="ooi":
+                wcs=WCS(h[3].header).celestial
+                imgdsum=str(h[3].header["DATASUM"]).strip()
+    rows={}
+    for kind,key in (("psfex","psfver"),("sky","skyver")):
+        path=args.data_root/f"90prime-{EXP}-{kind}.fits"
+        ref=cal["calibrations"][kind]
+        if digest(path)!=ref["sha256"]:
+            raise ValueError("Calibration bytes changed: "+kind)
+        with fits.open(path,memmap=False) as h:
+            t=h[1].data
+            idx=np.flatnonzero((t["expnum"]==int(EXP))&
+                (np.char.upper(np.char.strip(t["ccdname"].astype(str)))=="CCD3"))
+            if len(idx)!=1:
+                raise ValueError("Expected unique calibration CCD row")
+            row=t[int(idx[0])]
+            expected={"legpipev":acq["ccd"][key],"plver":acq["ccd"]["plver"],
+                      "plprocid":acq["ccd"]["plprocid"],"procdate":acq["ccd"]["procdate"],
+                      "imgdsum":imgdsum}
+            for k,v in expected.items():
+                if str(row[k]).strip()!=str(v).strip():
+                    raise ValueError("Calibration provenance mismatch: "+kind+"/"+k)
+            rows[kind]={k:np.array(row[k],copy=True) if np.ndim(row[k]) else row[k]
+                        for k in t.names}
+    im,iv,dq=(arrays[k] for k in ("ooi","oow","ood"))
+    valid=np.isfinite(im)&np.isfinite(iv)&(iv>0)&(dq==0)
+    center=tuple(map(float,wcs.world_to_pixel(SkyCoord(*ANCHOR,unit="deg"))))
+    star=tuple(map(float,wcs.world_to_pixel(SkyCoord(*STAR,unit="deg"))))
+    scale=float(3600*np.sqrt(abs(np.linalg.det(wcs.pixel_scale_matrix))))
+    zpscale=10**(.4*(float(acq["ccd"]["ccdzpt"])-22.5))
+    psfs={}
+    positions={"target":center,"bright_star":star,"detector_center":(2015.5,2047.5)}
+    for dx in (-100,0,100):
+        for dy in (-100,0,100):
+            positions[f"target_offset_{dx}_{dy}"]=(center[0]+dx,center[1]+dy)
+    for name,(x,y) in positions.items():
+        k=evaluate_psfex(rows["psfex"],x,y)
+        shifted=evaluate_psfex(rows["psfex"],x+1,y+1)
+        metrics=kernel_metrics(k)
+        metrics.update(xy=[x,y],one_pixel_coordinate_sensitivity_l1=float(
+            np.abs(k/k.sum()-shifted/shifted.sum()).sum()))
+        psfs[name]=metrics
+    sky=evaluate_splinesky(rows["sky"],np.arange(im.shape[1]),np.arange(im.shape[0]))
+    residual=im.astype(float)-sky
+    sky_stats=quantiles(sky[valid])
+    residual_stats=quantiles(residual[valid])
+    cx,cy=center
+    x0,x1=int(cx)-160,int(cx)+161
+    y0,y1=int(cy)-160,int(cy)+161
+    sl=np.s_[y0:y1,x0:x1]
+    yy,xx=np.mgrid[y0:y1,x0:x1]
+    rho=SkyCoord(*ANCHOR,unit="deg").separation(wcs.pixel_to_world(xx,yy)).arcsec
+    aperture={}
+    for rad in (5,10,15,20,25,30,50):
+        m=(rho<=rad)&valid[sl]
+        aperture[str(rad)]={"pixels":int(m.sum()),
+            "sky_adu_per_second":quantiles(sky[sl][m]),
+            "residual_nMgy":quantiles(residual[sl][m]/zpscale),
+            "unmasked_residual_sum_nMgy":float(residual[sl][m].sum()/zpscale)}
+    print("Evaluating same fixed detector tile inventory after archive sky subtraction",flush=True)
+    tiles=tile_diagnostics(residual,iv,dq,center,star,scale)
+    return dict(schema="desidera.ngc2146sat-ccd-calibration-evaluation/1",
+        status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,
+        distance_measured=False,covariance_calibrated=False,
+        calibration_acquisition_sha256=CAL_SHA,original_ccd_hashes_match=True,
+        calibration_metadata_match=True,psf_empirically_validated=False,
+        sky_target_preservation_validated=False,nominal_cp_wcs_only=True,
+        nominal_scale_arcsec=scale,zpscale=zpscale,
+        psf_coordinate_convention="Tractor PsfExModel.at, unshifted signed basis stamps",
+        psf_models=psfs,sky_grid_adu_per_second=rows["sky"]["gridvals"].tolist(),
+        sky_xgrid=rows["sky"]["xgrid"].tolist(),sky_ygrid=rows["sky"]["ygrid"].tolist(),
+        sky_adu_per_second=sky_stats,residual_adu_per_second=residual_stats,
+        circular_aperture_diagnostics=aperture,
+        tile_inventory={"count":len(tiles),"rows":tiles,
+            "warning":"No source masks; local plane removal; not validated noise controls."},
+        limitations=["No compact source or bright-star halo subtraction.",
+          "Circular residual sums are NOT galaxy photometry.",
+          "No sky pattern or additional legacypipe corrections evaluated.",
+          "PSFEx finite signed stamp, no empirical wings or star validation."])
+
+
 def main():
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -185,7 +344,11 @@ def main():
                    help="Probe and save only uniquely matching calibration table files")
     p.add_argument("--calibrations-only",action="store_true",
                    help="Verify original input hashes and fetch calibrations without recomputing CCD statistics")
+    p.add_argument("--evaluate-calibrations",type=Path,
+                   help="Evaluate verified local PSFEx and SplineSky, no science fit")
     args=p.parse_args()
+    if args.evaluate_calibrations is not None and (args.fetch_calibrations or args.calibrations_only):
+        p.error("Calibration evaluation is separate from acquisition")
     if args.calibrations_only and not args.fetch_calibrations:
         p.error("--calibrations-only requires --fetch-calibrations")
     if args.output.exists() or not args.output.parent.is_dir():
@@ -194,6 +357,12 @@ def main():
     if hashlib.sha256(raw).hexdigest()!=ACQ_SHA:
         raise ValueError("Acquisition reference digest mismatch")
     acq=json.loads(raw)
+    if args.evaluate_calibrations is not None:
+        out=evaluate_calibrations(args,acq)
+        with args.output.open("x",encoding="utf-8") as f:
+            json.dump(out,f,indent=2,ensure_ascii=False,allow_nan=False)
+        print(args.output)
+        return
     if args.calibrations_only:
         for kind,name in NAMES.items():
             path=args.data_root/name

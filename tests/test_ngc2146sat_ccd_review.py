@@ -53,3 +53,22 @@ def test_calibration_table_inventory():
     assert row["array_columns"]["model"]["shape"]==[3]
     assert row["array_columns"]["model"]["min"]==4
     assert row["array_columns"]["model"]["max"]==6
+
+
+def test_psf_polynomial_order():
+    from review_ngc2146sat_ccd import evaluate_psfex
+    b=np.broadcast_to(np.arange(1,7)[:,None,None],(6,31,31))
+    row=dict(poldeg1=2,psf_samp=1,polngrp=1,polnaxis=2,polgrp1=1,
+             polgrp2=1,polname1="X_IMAGE",polname2="Y_IMAGE",
+             psf_mask=b,polzero1=0,polzero2=0,polscal1=1,polscal2=1)
+    np.testing.assert_allclose(evaluate_psfex(row,2,3),
+                               1+2*2+3*4+4*3+5*6+6*9)
+
+
+def test_splinesky_axes_and_offsets():
+    from review_ngc2146sat_ccd import evaluate_splinesky
+    x=np.arange(6.); y=np.arange(7.)
+    row=dict(xgrid=x,ygrid=y,gridvals=2*x[None,:]+3*y[:,None],
+             order=3,x0=1,y0=2)
+    np.testing.assert_allclose(evaluate_splinesky(row,[0,1],[0,1,2]),
+                               [[8,10],[11,13],[14,16]],atol=1e-10)

@@ -2475,3 +2475,40 @@ range of selected row to guide later model evaluation. No assumption
 that filename or row identity establishes calibration version closure.
 No local calibration bytes received or evaluated yet.
 New tests not yet run. No changes to frozen numerical photometry.
+
+
+### CCD calibration acquisition confirmed; evaluation preflight
+
+ccd-r-calibrations.json 10337 bytes SHA256
+0f9189bb2e42485d91aa5020b14cfa698569615553a00a997817ee0def168138.
+Original CCD hashes verified by user's script. Both HTTP200,
+unique CCD3 row in four-row tables. PSFEx 103680 bytes SHA256
+88e9a64cdef548e22bac315f81e2d9356ecc638e4b5f0f34b4863dbf373ddefc;
+SplineSky 20160 bytes SHA256
+de5fce1d7e34ad4f706db9ce1b62f61e27975a1fb5f295fe81f0a7400e1ce683.
+Both PLVER V2.3, PLPROCID 9572048, procdate 2019-08-29T06:06:22,
+imgdsum 3732815993 agree with CCD table and saved image HDU DATASUM.
+legpipev PSF dr9c2-35-gd97c723b and sky DR10.9.1 agree with frozen
+CCD metadata. PSFEx 538/556 accepted, 31x31 six finite polynomial
+bases, sampling 1, degree 2, header FWHM 6.11455345 px vs CCD
+4.45 px; not local evaluated widths. SplineSky grid 18x17, cubic,
+offsets 0, all 306 nodes finite 18.3522186--18.4626503 ADU/s.
+sky sig1 .292153149843 ADU/s / 15.6180354337 = .01870613952 nMgy,
+about -.03676% relative to CCD table sig1. blob_masked true,
+sky_fmasked .3173119, templ_ver/run -1, templ_scale 0.
+No pixel arrays reviewed independently. New evaluation mode verifies
+all five files and provenance, evaluates PSFEx with Tractor polynomial
+ordering [1,x,x^2,y,xy,y^2] in scaled coordinates, preserves signed
+kernel and records finite stamp normalization, axial FWHM and
+growth, local spatial variation and +1 pixel coordinate sensitivity.
+Uses Tractor SplineSky convention RectBivariateSpline(x,y,grid.T)
+and stored offsets, checks grid reconstruction, forbids extrapolation.
+Evaluates sky on detector; records sky-only residual circular sums
+(not photometry) and fixed tile statistics. No source masks, no
+halo/compact subtraction, no SBF amplitude, no coadd reproduction,
+no empirical PSF or sky preservation validation. Nominal CP WCS.
+Reference implementations:
+https://github.com/dstndstn/tractor/blob/main/tractor/psfex.py
+https://github.com/dstndstn/tractor/blob/main/tractor/splinesky.py
+Reviewed current upstream source, not executed historical Tractor.
+New synthetic tests and real run not yet observed.
