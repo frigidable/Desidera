@@ -1941,3 +1941,51 @@ inverse variance), stack.mask, stack.exp. Native 1800px nominal
 450 arcsec field. Separate local image ZIP and metadata ZIP.
 No new science inference, no PS1 photometric calibration or
 SBF yet. Runtime responses not tested by reviewer.
+
+
+### External evidence archive 2: primary names and nearby UV/IR entries
+
+external-evidence-v2.zip 53806 bytes SHA256
+44be30af7b665d2d50d4be4c66365b48e97fd92efeed44a6463afda3ca48d57b.
+ZIP CRC and all listed SHA256/size verified. 35 requests, 15
+returned rows, 7 no returned rows, 13 errors.
+Harvard SIMBAD returns [KKK2015] NGC2146sat, RA 96.055,
+Dec 77.9647222222, position reference 2018MNRAS.479.4136K.
+NED exact name NGC 2146:[KKM2018a] sat agrees, references
+2018MNRAS.479.4136K and 2024AJ....167...31O (Ohlson et al.,
+50 Mpc Galaxy Catalog, VizieR J/AJ/167/31). Coordinates in both
+NED references identical and position origin marked uncertain.
+Not independent centroid measurements. PGC 5479042 remains
+unconfirmed. NED reports no photometry/redshift for satellite record.
+WISEA J062415.56+775807.1 has WISE position 96.0648602,
+77.9686439 and linked GALEXMSCJ062417.27+775805.1 at
+96.071995468203,77.968103722161. Association to galaxy not adopted.
+NUV Kron 21.911 +/- .324170 AB, 6.25 +/- 1.86 microJy;
+FUV 3sigma upper limit 6.43 microJy inside NUV Kron aperture.
+NUV fixed diameter 7.5 arcsec 24.0156 +/- .36917 AB.
+AllWISE W1 Vega profile-fit 17.052 +/- .089 (46.8 +/- 3.83 microJy),
+8.25 arcsec 15.852 +/- .060 (141 +/- 7.8 microJy),
+22 arcsec 14.253 +/- .040 (616 +/- 22.7 microJy).
+W2 8.25 arcsec 16.252 +/- .212 (54.2 +/- 10.6 microJy),
+22 arcsec 15.400 +/- .196 (119 +/- 21.5 microJy),
+profile-fit upper limit 24.6 microJy at 95%.
+W3/W4 22 arcsec upper limits 340/3620 microJy at 95%.
+WISE detections explicitly uncorrected for known sources in beam.
+W1 22arcsec/PSF flux ratio 13.16; W1-W2 at 22 arcsec
+=-1.147 Vega, not a reliable stellar-population color.
+Possible contamination, background or aperture effects; no flux
+or mass adoption. Do not fit these heterogeneous catalogue values
+with optical 50 arcsec measurements as one SED.
+MAST obsid 1200 product list 372 rows. Combined NGA_NGC2146
+direct imaging FUV/NUV int, rrhr, skybg, flags available;
+flags have different native pixel scale (12 arcsec versus 1.5
+arcsec science), require WCS-aware conservative mask transfer.
+GALEX technical docs https://www.galex.caltech.edu/researcher/techdoc-ch4.html
+int is counts/sec/pixel, rrhr effective exposure seconds.
+No UV FITS downloaded, local response and contamination untested.
+All seven VizieR queries failed at collector serialization:
+astroquery 0.4.11 TableList lacks items(). Not catalogue absence.
+Fix via keys() and indexing; add targeted --catalogues-only and
+50MGC. Real mirror retry remains untested. PS1 deferred at user
+request. Next local inventory for existing Legacy z image, invvar,
+nexp and maskbits before deciding new downloads. No new science adoption.

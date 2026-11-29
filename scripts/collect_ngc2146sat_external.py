@@ -28,7 +28,11 @@ def main():
                         help="Use CDS mirrors and the NED names found in the first archive")
     parser.add_argument("--ps1-output", type=Path,
                         help="Optional separate ZIP of native PS1 cutouts (not photometry)")
+    parser.add_argument("--catalogues-only", action="store_true",
+                        help="Retry VizieR catalogues only, using the Harvard mirror")
     args = parser.parse_args()
+    if args.catalogues_only and args.ps1_output is not None:
+        parser.error("Catalogue retry cannot download PS1 images")
     if args.ps1_output is not None:
         if (args.ps1_output.exists() or not args.ps1_output.parent.is_dir()
                 or args.ps1_output.resolve() == args.output.resolve()):
@@ -76,7 +80,7 @@ def main():
                 elif isinstance(result, Table):
                     tables = [("result", result)]
                 else:
-                    tables = list(result.items())
+                    tables = [(key, result[key]) for key in result.keys()]
                 total = 0
                 for i, (label, table) in enumerate(tables):
                     if not isinstance(table, Table):
@@ -126,8 +130,25 @@ def main():
             sim.server = "simbad.harvard.edu"
         Ned.TIMEOUT = 60
         viz = Vizier(columns=["**"], row_limit=-1, timeout=60,
-                     **({"vizier_server": "vizier.cfa.harvard.edu"} if args.followup else {}))
+                     **({"vizier_server": "vizier.cfa.harvard.edu"} if args.followup or args.catalogues_only else {}))
         cone = dict(ra_deg=RA, dec_deg=DEC, radius_arcmin=RADIUS_ARCMIN)
+        def collect_vizier():
+            for key, cat in (
+                ("lv", "J/MNRAS/479/4136"), ("50mgc", "J/AJ/167/31"), ("sga2020", "J/ApJS/269/3"),
+                ("udg", "J/ApJS/267/27"), ("gaia", "I/355/gaiadr3"),
+                ("allwise", "II/328/allwise"), ("2mass_psc", "II/246/out"),
+                ("2mass_xsc", "VII/233/xsc"),
+            ):
+                query("vizier_" + key, "CDS VizieR:" + viz.VIZIER_SERVER, dict(cone, catalog=cat),
+                      lambda cat=cat: viz.query_region(center, radius=radius, catalog=cat))
+
+        if args.catalogues_only:
+            collect_vizier()
+            report["status"] = ("COLLECTED_WITH_ERRORS" if any(
+                r["status"] == "ERROR" for r in entries) else "COLLECTED_NOT_REVIEWED")
+            z.writestr("manifest.json", json.dumps(report, indent=2, ensure_ascii=False))
+            print(f"Saved {args.output}; {report['status']}")
+            return 0
         sim_names = ("[KKK2015] NGC2146sat", "PGC 5479042")
         if args.followup:
             sim_names += ("NGC 2146:[KKM2018a] sat", "WISEA J062415.56+775807.1")
@@ -150,14 +171,7 @@ def main():
                 query(f"ned_{i}_{kind}", "NASA/IPAC NED",
                       {"name": name, "table": kind},
                       lambda name=name, kind=kind: Ned.get_table(name, table=kind))
-        for key, cat in (
-            ("lv", "J/MNRAS/479/4136"), ("sga2020", "J/ApJS/269/3"),
-            ("udg", "J/ApJS/267/27"), ("gaia", "I/355/gaiadr3"),
-            ("allwise", "II/328/allwise"), ("2mass_psc", "II/246/out"),
-            ("2mass_xsc", "VII/233/xsc"),
-        ):
-            query("vizier_" + key, "CDS VizieR:" + viz.VIZIER_SERVER, dict(cone, catalog=cat),
-                  lambda cat=cat: viz.query_region(center, radius=radius, catalog=cat))
+        collect_vizier()
         if args.followup:
             query("galex_nga_products", "MAST", {"obsid": "1200"},
                   lambda: Observations.get_product_list("1200"))
