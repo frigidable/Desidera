@@ -103,3 +103,25 @@ def test_inventory_requires_all_rings_and_matches_ivar():
     bad=inventory_full_scale(t,g,g,[iv*10,iv],np.ones((2,10)),stride=4,buffer_pixels=1)
     assert bad["n_coverage_and_ivar_eligible"]==0
     assert bad["retention_counts"]["1.0"]==bad["n_grid"]
+
+
+def test_exhaustive_inventory_matches_direct_search_and_coarse_grid():
+    from lsbpipe.photometry.aperture_transfer import inventory_full_scale, exhaustive_full_scale
+    rng=np.random.default_rng(12)
+    t=np.arange(10,dtype=int).reshape(2,5)
+    g=np.ones((20,22),dtype=bool); g[:2]=False; g[9:11,10:13]=False
+    s=g & (rng.random(g.shape)>.12)
+    iv=[np.ones(g.shape),np.ones(g.shape)*1.3]
+    tv=np.ones((2,10))
+    coarse=inventory_full_scale(t,g,s,iv,tv,stride=4,buffer_pixels=1)
+    brute=inventory_full_scale(t,g,s,iv,tv,stride=1,buffer_pixels=1)
+    exact=exhaustive_full_scale(t,g,s,iv,tv,coarse,coarse_stride=4,buffer_pixels=1)
+    for key in ("n_grid","n_geometry_eligible","n_coverage_and_ivar_eligible",
+                "best_minimum_retention"):
+        assert exact[key]==brute[key]
+    assert [r["origin_xy"] for r in exact["candidates"]]==[
+        r["origin_xy"] for r in brute["candidates"] if r["minimum_ring_retention"]>=.9]
+    assert exact["coarse_count_closure"]
+    coarse["candidates"][0]["ring_counts"][0]+=1
+    with pytest.raises(AssertionError):
+        exhaustive_full_scale(t,g,s,iv,tv,coarse,coarse_stride=4,buffer_pixels=1)

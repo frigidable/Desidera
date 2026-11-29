@@ -297,7 +297,7 @@ def run_injection_suite(stage,frames,scenes,psfs,frozen,settings,geometry,
 
 
 
-def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes):
+def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes, *, inventory_report=None):
     """Read verified full original brick; enumerate preliminary mask-only controls."""
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -408,6 +408,32 @@ def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes):
                  full_scale_gate=("MASK_REVIEW_REQUIRED" if result["n_coverage_and_ivar_eligible"]
                                   else "INSUFFICIENT_FULL_SCALE_CONTROLS"),
                  coverage_calibration_claimed=False)
+    if inventory_report is not None:
+        from lsbpipe.photometry.aperture_transfer import exhaustive_full_scale
+        raw=inventory_report.read_bytes()
+        digest=hashlib.sha256(raw).hexdigest()
+        if digest!="7af9b969678456331c303ccdb7c6a946a161d6d4dd58c35b78628f37148b5d06":
+            raise ValueError("Full-brick inventory report SHA-256 mismatch")
+        old=json.loads(raw)["stages"]["J_full_brick_inventory"]
+        # Preserve the previous 32-pixel experiment; check masks, all direct
+        # counts, IVAR values and provenance before refining only the grid.
+        if serialize(stage)!=old:
+            raise ValueError("Reconstructed coarse full-brick inventory differs from reference")
+        fine={"status":"RUNNING","stride_pixels":1,
+              "reference_inventory_sha256":digest,
+              "same_masks_and_gate":True,"flux_measured":False,
+              "covariance_calibrated":False,"science_adopted":False}
+        stage["integer_translation_inventory"]=fine
+        print("Searching all integer translations with FFT integer count closure...",flush=True)
+        try:
+            exact=exhaustive_full_scale(t,geo,safe,ivars,
+                [r["formal_diagonal_variance_nMgy2"] for r in records],result)
+            fine.update(exact,status="MEASURED",
+                        full_scale_gate=("MASK_REVIEW_REQUIRED" if exact["n_coverage_and_ivar_eligible"]
+                                         else "INSUFFICIENT_FULL_SCALE_CONTROLS"))
+        except Exception as exc:
+            fine.update(status="BLOCKED",reason=str(exc))
+            raise
 
 
 def run(args,report):
@@ -632,7 +658,7 @@ def run(args,report):
         report["baseline_complete"]=True
         stage=stages["J_full_brick_inventory"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
-        run_full_brick_inventory(stage,pre,m,rec2,frames,scenes)
+        run_full_brick_inventory(stage,pre,m,rec2,frames,scenes,inventory_report=args.inventory_report)
         report["complete"]=True  # inventory completion, not scientific calibration
     elif args.aperture_transfer:
         from lsbpipe.photometry.aperture_transfer import run_transfer
@@ -667,10 +693,14 @@ def main():
         help="Evaluate translated control footprints within reviewed historical window")
     p.add_argument("--full-brick-inventory",action="store_true",
         help="Inventory strict catalogue-masked control positions; no new sky fits or flux")
+    p.add_argument("--inventory-report",type=Path,
+        help="Verified previous full-brick JSON; enables exhaustive integer translations")
     p.add_argument("--baseline-report",type=Path,
         help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
+    if args.inventory_report is not None and not args.full_brick_inventory:
+        p.error("Inventory report requires --full-brick-inventory")
     if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory))>1:
         p.error("Choose one experiment per report")
     if args.differential_injection or args.aperture_transfer or args.full_brick_inventory:

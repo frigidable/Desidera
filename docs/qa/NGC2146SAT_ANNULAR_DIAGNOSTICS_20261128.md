@@ -1492,3 +1492,29 @@ consider separately justified additional coverage or explicitly
 different support diagnostics. Keep all results conditional;
 no science adoption. This documentation increment implements
 no new numerical experiment.
+
+
+### Full-brick catalogue inventory (32-pixel grid)
+
+Verified report pixel-full-brick-inventory.json SHA256
+7af9b969678456331c303ccdb7c6a946a161d6d4dd58c35b78628f37148b5d06.
+Original file identities match, baseline closure succeeds, stage J
+MEASURED, complete=true means screening completed, not calibration.
+10404 grid positions, 8161 pass geometric guards, 54/4/1/1/0
+meet every-ring retention >=80/85/88/89/90%. All 54 >=80% pass
+normalized IVAR ratios 0.5--2. Best origin (1456,1776) retains
+64749/69928 pixels, minimum 6743/7533=.895128103 in 25--30 arcsec
+ring (37 more needed to reach 90%). Other nine rings meet 90%.
+Source-clean mask 5430784 pixels, matched native NEXP/quality mask
+7627799, combined eligible sky 3047309. Tractor 4103 rows,
+maximum WCS discrepancy .090811 pixel.
+Recomputed all counts/ratios from saved rows; no FITS reexecution.
+CI on 5d39d70 both workflows success.
+The historical source radius formula was checked against the original
+archive; screening is not a visual source-mask review.
+Do not lower the 90% criterion. Since the grid is discrete, perform
+a separate exhaustive integer-translation screen with identical
+masks, template, edge/guard and IVAR policy, and verify coarse counts.
+FFT integer closure and direct checks of all eligible candidates
+are required. No independent controls or flux are implied by counts.
+No new scientific adoption, and no adjacent brick download.

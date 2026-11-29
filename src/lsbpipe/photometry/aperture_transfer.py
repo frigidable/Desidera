@@ -380,3 +380,117 @@ def inventory_full_scale(template, geometrical_safe, pixel_safe, ivars,
             "n_coverage_and_ivar_eligible":len(eligible),
             "best_minimum_retention":max((r["minimum_ring_retention"] for r in rows),default=None),
             "review_origins_xy":selected,"candidates":rows}
+
+
+def exhaustive_full_scale(template, geometrical_safe, pixel_safe, ivars,
+                          target_variances, coarse, *, buffer_pixels=16,
+                          coarse_stride=32, max_direct_candidates=100000):
+    """Search every integer translation, preserving the coarse mask and gate.
+
+    FFT counts are rounded only after checking their integer closure.
+    Every coarse grid count and every 90%-eligible fine position is
+    independently checked against direct pixel indexing. No residuals used.
+    """
+    t=np.asarray(template); g=np.asarray(geometrical_safe); s=np.asarray(pixel_safe)
+    if (t.ndim!=2 or t.dtype.kind not in "iu" or not t.size or np.any(t < -1)
+            or g.ndim!=2 or g.dtype.kind!="b" or s.shape!=g.shape
+            or s.dtype.kind!="b" or np.any(s&~g) or buffer_pixels<0
+            or coarse_stride<1 or max_direct_candidates<1):
+        raise ValueError("Invalid exhaustive inventory geometry")
+    yy,xx=np.nonzero(t>=0); ids=t[yy,xx]
+    if not np.array_equal(np.unique(ids),np.arange(10)):
+        raise ValueError("Exactly ten nonempty target rings required")
+    n=np.bincount(ids,minlength=10)
+    tv=np.asarray(target_variances,float); ivars=tuple(map(np.asarray,ivars))
+    if (len(ivars)!=2 or any(iv.shape!=g.shape for iv in ivars)
+            or tv.shape!=(2,10) or not np.isfinite(tv).all() or np.any(tv<=0)):
+        raise ValueError("Invalid matched variance inputs")
+    h,w=t.shape; ny,nx=g.shape; b=buffer_pixels
+    if ny-h+1<=2*b or nx-w+1<=2*b:
+        raise ValueError("No buffered integer translations")
+    region=np.s_[b:ny-h+1-b,b:nx-w+1-b]
+    # Check every FFT map against integer counts before using the result.
+    errors=[]
+    def counts(mask, footprint, maximum):
+        z=fftconvolve(mask.astype(np.float64), footprint[::-1,::-1].astype(np.float64),
+                      mode="valid")
+        z=np.array(z[region],copy=True)
+        rounded=np.rint(z)
+        error=float(np.max(np.abs(z-rounded)))
+        errors.append(error)
+        if (not np.isfinite(z).all() or error>1e-4
+                or rounded.min()<0 or rounded.max()>maximum):
+            raise ValueError("FFT integer count closure failed")
+        return rounded.astype(np.int32)
+    geo=counts(g,t>=0,int(n.sum()))==n.sum()
+    coarse_rows=coarse["candidates"]
+    coords=np.asarray([r["origin_xy"] for r in coarse_rows],dtype=int).reshape(-1,2)
+    cx=coords[:,0]-b; cy=coords[:,1]-b
+    gy,gx=np.nonzero(geo[::coarse_stride,::coarse_stride])
+    expected=np.column_stack((gx*coarse_stride+b,gy*coarse_stride+b))
+    np.testing.assert_array_equal(coords,expected)
+    stored=np.asarray([r["ring_counts"] for r in coarse_rows],dtype=int).reshape(-1,10)
+    minimum=np.ones(geo.shape,dtype=np.float64)
+    eligible=geo.copy()
+    for k in range(10):
+        count=counts(s,t==k,int(n[k]))
+        np.testing.assert_array_equal(count[cy,cx],stored[:,k])
+        np.minimum(minimum,count/n[k],out=minimum)
+        eligible &= count>=int(np.ceil(.9*n[k]))
+        del count
+    minimum[~geo]=-1.
+    thresholds={str(q):int(np.count_nonzero(minimum>=q)) for q in (.8,.85,.88,.89,.9,.95,1.)}
+    best=float(minimum.max())
+    if best<0:
+        return {"n_grid":int(geo.size),"n_geometry_eligible":0,
+                "n_coverage_eligible":0,"n_coverage_and_ivar_eligible":0,
+                "retention_counts":thresholds,"best_minimum_retention":None,
+                "best_position":None,"review_origins_xy":[],"candidates":[],
+                "fft_max_integer_error":max(errors),"coarse_count_closure":True}
+    def direct(x,y):
+        sl=np.s_[y:y+h,x:x+w]
+        if not np.all(g[sl][yy,xx]):
+            raise ValueError("Direct geometry check failed")
+        valid=s[sl][yy,xx]
+        count=np.bincount(ids[valid],minlength=10)
+        frac=count/n
+        if float(frac.min())!=float(minimum[y-b,x-b]):
+            raise ValueError("Direct minimum retention check failed")
+        row={"origin_xy":[int(x),int(y)],"ring_counts":count.tolist(),
+             "minimum_ring_retention":float(frac.min()),"eligible":False}
+        if np.all(frac>=.9):
+            vv=[]
+            for iv in ivars:
+                v=iv[sl][yy[valid],xx[valid]].astype(float)
+                if not np.isfinite(v).all() or np.any(v<=0):
+                    raise ValueError("Invalid IVAR in direct candidate")
+                vv.append(np.bincount(ids[valid],weights=1/v,minlength=10))
+            ratio=np.asarray(vv)/(tv*frac**2)
+            row.update(formal_variances_nMgy2=np.asarray(vv).tolist(),
+                       normalized_formal_variance_ratio=ratio.tolist(),
+                       eligible=bool(np.all((ratio>=.5)&(ratio<=2))))
+        return row
+    by,bx=np.unravel_index(np.argmax(minimum),minimum.shape)
+    best_row=direct(bx+b,by+b)
+    count=int(eligible.sum())
+    if count!=thresholds["0.9"] or count>max_direct_candidates:
+        raise ValueError("Fine candidate enumeration inconsistent or exceeds direct-check budget")
+    ys,xs=np.nonzero(eligible)
+    rows=[direct(x+b,y+b) for x,y in zip(xs,ys)]
+    if any(row["minimum_ring_retention"]<.9 for row in rows):
+        raise ValueError("Direct coverage check failed")
+    accepted=[row for row in rows if row["eligible"]]
+    selected=[]
+    for row in sorted(accepted,key=lambda r:(-r["minimum_ring_retention"],
+                                             r["origin_xy"][1],r["origin_xy"][0])):
+        x,y=row["origin_xy"]
+        if any(abs(x-u)<w+2*b and abs(y-v)<h+2*b for u,v in selected):
+            continue
+        selected.append([x,y])
+        if len(selected)==3:
+            break
+    return {"n_grid":int(geo.size),"n_geometry_eligible":int(geo.sum()),
+            "n_coverage_eligible":count,"n_coverage_and_ivar_eligible":len(accepted),
+            "retention_counts":thresholds,"best_minimum_retention":best,
+            "best_position":best_row,"review_origins_xy":selected,"candidates":rows,
+            "fft_max_integer_error":max(errors),"coarse_count_closure":True}
