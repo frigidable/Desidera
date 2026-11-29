@@ -2674,3 +2674,54 @@ New tests not yet observed. Source:
 https://stev.oapd.inaf.it/cmd_3.9/help.html
 https://stev.oapd.inaf.it/cmd_3.9/faq.html
 https://stev.oapd.inaf.it/cmd/photsys.html
+
+
+### Expanded population grid v2: report-level independent verification
+
+padova-population-sbf-v2.json 1795653 bytes SHA256
+cd4674eb2f654a2b71ae0db877cdf8db10b2d20c6ff0ce303b6a09e4771515fb.
+New source recorded as 37070449 bytes SHA256
+d1d9c55afd6ab40bc2fcc6661cd47e54e5e9f04be7755cec624d5d51cdf04817.
+Reviewer has only older original isochrone file (32825932 bytes,
+digest c71d58e9...); new source not supplied. Thus no independent
+integration of new raw grid or verification of its IMF reversal.
+All four prior report bytes independently hash-match. 383 successful
+SSP, missing logAge7.9 MH0, rejected for monotonicity tolerance;
+do not relax before inspecting actual row. 41 reported backwards
+intervals and 185 extreme faint rows among accepted SSPs. 297 common
+SSPs with v1 report differ max .000263075 mag gr and .00233739 mag
+r Mbar, consistent with regenerated rather than identical grid.
+Recompute all colors/Mbar from saved moments max abs residual
+1.39e-17/5.56e-17 mag. Independently recompute 9 Fisher thresholds
+using frozen CCD PSF and report inputs: SNR error <1.2e-11.
+57 color-compatible SSP, ages log9--10.10001, Mbar r min/median/max
+-1.7906743/-1.0806503/+0.4536860. Max SNR fixed near/far
+1.2562583/.11812696, exploratory all low 2.88644835/.39079295.
+No compatible SSP reaches 3 in any frequency band. 
+239 young x 144 older x7 =240912 mixes, independent recomputation
+58436 compatible, 7035/121 fixed SNR>=3 near/far, 2651/0 >=5.
+Counts by fraction .001/.003/.01/.03/.1/.3/.5:
+compatible 13882/14246/13223/9795/4854/1758/678;
+near 414/1581/2626/1386/976/47/5; far 0/34/21/66/0/0/0.
+All 121 far models require logAge=7 exactly (lower grid boundary),
+MHyoung -.6--0, logAgeold 9.2--10.10001, f=.003--.03,
+young r light fraction .2402823--.5693515, median .3928559.
+Brightest Mbar -6.80293286, young 10Myr MH-.2, old log10.10001
+MH-.4, f=.03, gr=.3350531, r light fraction .5693515,
+fixed SNR 10.82338/4.84484. Not inferred physical parameters.
+Conditional subsets: young>=100Myr 34588 compatible, 45/0
+fixed >=3; same metallicity 4892 compatible 628/12; both 2870
+compatible 0/0; young light <=10% 36626 compatible 963/0.
+45 near models with young>=100Myr: logAge8--8.3, young MH
+-2.19174-- -1.8, old MH -1.4--0, young light .20555--.53239.
+Independent label9-adjacent omission sensitivity: 63 compatible
+SSP, Mbar range -1.790485--+.453686; 65667 compatible mixes,
+7339/78 fixed >=3. All 78 far still logAge7 and young light
+.240339--.446391. Max individual r Mbar shift 1.838631 mag,
+endpoint trapezoid 1.516583 mag. Counts are not probabilities.
+Next require new raw expanded isochrone file, official CMD LF,
+verify actual young end of grid and passband, constrain 10Myr light
+fraction from matched aperture spectroscopy and GALEX image-level
+photometry. Do not use NED catalog UV as matched aperture limit.
+No inference of age, distance, SBF detection, calibrated exclusion,
+or numerical photometry change. Documentation only.
