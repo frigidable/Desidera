@@ -17,9 +17,20 @@ No changes to numerical code or NGC2146sat products.
 
 ## P0 — dataset and reproducibility
 
-Use existing Galaxy Project Hub and archive download workflow; no automatic network requests. Start with DR11 North if the native quartet exists and is suitable; record underlying release lineage; DR9 North fallback is not independent. Discover all intersecting bricks, inspect full native frames and choose adequate support rather than assuming one brick. Initial target-centered diagnostic field 424 x 424 arcsec (~12 times reference Re across, a planning value only). Use full brick/adjacent valid regions for PSF stars and background/control selection; expand if sky guard fails.
+Use the headless CLI and archive download workflow; GUI is optional and not required. No implicit FITS downloads. Start with DR11 North if the native quartet exists and is suitable; record underlying release lineage; DR9 North fallback is not independent. Discover all intersecting bricks, inspect full native frames and choose adequate support rather than assuming one brick. Initial target-centered diagnostic field 424 x 424 arcsec (~12 times reference Re across, a planning value only). Use full brick/adjacent valid regions for PSF stars and background/control selection; expand if sky guard fails.
 
 For each band record IMAGE, INVVAR, NEXP, MASKBITS (shared if appropriate), Tractor catalog; original local path, URL, SHA-256, header units, WCS fingerprint, release/region/brick, dimensions, exact footprint, mask semantics, per-ring coverage and NEXP strata. Check aligned grids and actual positive IVAR/NEXP, hard exclusions, source shredding, no missing pixels treated as zero. Keep FITS immutable and outside Git. Record environment, exact commit, configuration, random seeds and manual edits. No image download or local FITS inspection performed at initialization.
+
+### Headless P0 execution (Windows PowerShell)
+
+From the existing repository checkout on science/kdg61, run:
+
+```powershell
+python -m pip install -e ".[exact]"
+python scripts/benchmark_preflight.py --ra 149.261250 --dec 68.591667 --width-arcmin 7.0666666667 --release dr11 --region north --bands g r z --target-radius 140 --sky-inner 160 --sky-outer 210 --directory "..\KDG61" --download
+```
+
+The directory is a suggested archive root; use the existing KDG61 data root if one exists. The three circular radii are provisional coverage triage only, not adopted galaxy geometry or background-fit masks. The script uses existing survey discovery, original-product transfer and per-pixel coverage functions. Explicit invocation permits catalog retrieval; --download permits FITS downloads. Omit --download to inspect existing files. Candidate manifests and reports have unique timestamps; reused FITS are not claimed identical to remote originals. No automatic science brick selection, PSF fitting, sky adoption, flux measurement or science acceptance. P0 implementation is not yet executed on real KDG61 data; no new scientific tests have been run. Exit 2 indicates incomplete evaluation, while exit 0 does not mean good science coverage. Review the reports before the next stage.
 
 ## P1 — baseline (freeze before comparison)
 
