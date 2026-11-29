@@ -297,7 +297,122 @@ def run_injection_suite(stage,frames,scenes,psfs,frozen,settings,geometry,
 
 
 
-def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes, *, inventory_report=None):
+
+def export_full_brick_mask_review(stage, reference_report, image_path, pre,
+                                wref, t, geo, safe, valid, source_clean, ivars, records):
+    """Render actual native FITS pixels for manual review; never approve a mask."""
+    from lsbpipe.photometry.sky_masks import native_boolean_mask_sha256
+    raw=reference_report.read_bytes()
+    digest=hashlib.sha256(raw).hexdigest()
+    if digest!="627f43f83c027c38c6d38ae0c10916ba5c563aca0f4c627f459d330dae5ab093":
+        raise ValueError("Exhaustive reference report SHA-256 mismatch")
+    original=json.loads(raw)
+    old=dict(original["stages"]["J_full_brick_inventory"])
+    fine=old.pop("integer_translation_inventory")
+    if serialize(stage)!=old or not original["complete"]:
+        raise ValueError("Coarse inventory or mask identity differs from exhaustive reference")
+    if (fine["status"]!="MEASURED" or fine["full_scale_gate"]!="MASK_REVIEW_REQUIRED"
+            or fine["review_origins_xy"]!=[[1463,1766]]
+            or fine["best_position"]["origin_xy"]!=[1463,1766]):
+        raise ValueError("Unexpected review shortlist")
+    x,y=fine["review_origins_xy"][0]
+    h,w=t.shape; sl=np.s_[y:y+h,x:x+w]
+    support=(t>=0)&safe[sl]
+    if not np.all(geo[sl][t>=0]):
+        raise ValueError("Review geometry changed")
+    n=np.bincount(t[t>=0],minlength=10)
+    count=np.bincount(t[support],minlength=10)
+    ref=fine["best_position"]
+    np.testing.assert_array_equal(count,ref["ring_counts"])
+    frac=count/n
+    variance=np.array([np.bincount(t[support],weights=1/iv[sl][support].astype(float),
+                                    minlength=10) for iv in ivars])
+    ratio=variance/(np.array([r["formal_diagonal_variance_nMgy2"] for r in records])*frac**2)
+    np.testing.assert_allclose(variance,ref["formal_variances_nMgy2"],rtol=1e-12,atol=1e-14)
+    np.testing.assert_allclose(ratio,ref["normalized_formal_variance_ratio"],rtol=1e-12,atol=1e-14)
+    if not (np.all(frac>=.9) and np.all((ratio>=.5)&(ratio<=2))):
+        raise ValueError("Review placement no longer meets the original gate")
+    pad=192
+    x0=max(0,x-pad); y0=max(0,y-pad)
+    x1=min(safe.shape[1],x+w+pad); y1=min(safe.shape[0],y+h+pad)
+    crop=np.s_[y0:y1,x0:x1]
+    labels=np.full((y1-y0,x1-x0),-1,dtype=t.dtype)
+    cs=np.s_[y-y0:y-y0+h,x-x0:x-x0+w]
+    labels[cs]=t
+    measured=labels>=0
+    kept=measured&safe[crop]
+    footprint=measured
+    center=wref.pixel_to_world(x+(w-1)/2,y+(h-1)/2).icrs
+    review=stage["mask_review"]={"status":"RUNNING",
+        "reference_exhaustive_sha256":digest,"origin_xy":[x,y],
+        "window_xyxy":[x0,y0,x1,y1],"bbox_center_icrs":[float(center.ra.deg),float(center.dec.deg)],
+        "ring_counts":count,"ring_retention":frac,
+        "formal_variances_nMgy2":variance,"normalized_formal_variance_ratio":ratio,
+        "support_sha256":native_boolean_mask_sha256(support),
+        "source_mask_reviewed_outside_window":False,"flux_measured":False,
+        "covariance_calibrated":False,"science_adopted":False,
+        "display_only":True}
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import ListedColormap, BoundaryNorm
+        from matplotlib.patches import Patch
+        fig,ax=plt.subplots(2,3,figsize=(16,10),constrained_layout=True)
+        extent=(x0-.5,x1-.5,y0-.5,y1-.5)
+        def outline(a):
+            a.contour(footprint.astype(float),levels=[.5],colors=["#ffb000"],
+                      linewidths=.55,origin="lower",extent=extent)
+        for i,band in enumerate("gr"):
+            image,wcs,_=read_window(pre["files"][band+"_image"]["path"],(x0,y0,x1,y1),kind="image")
+            if max_wcs_difference(wcs,wref.slice((slice(y0,y1),slice(x0,x1))),image.shape)>1e-5:
+                raise ValueError("Review image WCS mismatch")
+            v=image[safe[crop]]
+            median=float(np.median(v)); mad=float(1.4826*np.median(np.abs(v-median)))
+            if not np.isfinite(mad) or mad<=0:
+                raise ValueError("Invalid display stretch")
+            review[band+"_display_median_mad_nMgy_per_pixel"]=[median,mad]
+            for a,lo,hi,label in ((ax[i,0],-2,20,"wide"),
+                                  (ax[i,1],-2,3,"deep")):
+                a.imshow(image,origin="lower",extent=extent,cmap="gray",
+                         vmin=median+lo*mad,vmax=median+hi*mad,interpolation="nearest")
+                outline(a)
+                a.set_title(f"{band} raw FITS — {label} stretch ({lo}, {hi}) MAD")
+        # Diagnostic classes are derived from the exact combined eligibility mask.
+        codes=np.where(~geo[crop],1,np.where(~valid[crop],2,
+                  np.where(~source_clean[crop],3,np.where(~safe[crop],4,0))))
+        colors=["#f4f4f4","#808080","#6b53a3","#c25542","#e0a72f"]
+        ax[0,2].imshow(codes,origin="lower",extent=extent,
+                      cmap=ListedColormap(colors),norm=BoundaryNorm(np.arange(-.5,5.5),5),
+                      interpolation="nearest")
+        outline(ax[0,2])
+        ax[0,2].set_title("Combined mask (same gate as inventory)")
+        ax[0,2].legend(handles=[Patch(facecolor=c,label=l) for c,l in zip(colors,
+                      ("eligible","geometry veto","native quality/NEXP","catalogue source","other veto"))],
+                      loc="lower left",fontsize=7,framealpha=.9)
+        # Plot kept rings and lost pixels, not measured flux.
+        display=np.where(kept,labels+2,np.where(measured,1,0))
+        ax[1,2].imshow(display,origin="lower",extent=extent,interpolation="nearest",
+                       cmap=ListedColormap(["#eeeeee","#202020"]+list(plt.get_cmap("tab10").colors)),
+                       norm=BoundaryNorm(np.arange(-.5,12.5),12))
+        ax[1,2].set_title("Translated target support: retained rings / black lost")
+        for a in ax.flat:
+            a.set_xlabel("native x (0-based)"); a.set_ylabel("native y (0-based)")
+            a.set_aspect("equal")
+        fig.suptitle("NGC2146sat: full-brick control mask review — NOT APPROVED")
+        try:
+            with image_path.open("xb") as stream:
+                fig.savefig(stream,format="png",dpi=170)
+        finally:
+            plt.close(fig)
+        review.update(status="REVIEW_REQUIRED",image_path=str(image_path),
+                      image_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest())
+    except Exception as exc:
+        review.update(status="BLOCKED",reason=str(exc))
+        raise
+
+
+def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes, *, inventory_report=None, review_exhaustive_report=None, review_image=None):
     """Read verified full original brick; enumerate preliminary mask-only controls."""
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -408,6 +523,9 @@ def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes, *, i
                  full_scale_gate=("MASK_REVIEW_REQUIRED" if result["n_coverage_and_ivar_eligible"]
                                   else "INSUFFICIENT_FULL_SCALE_CONTROLS"),
                  coverage_calibration_claimed=False)
+    if review_exhaustive_report is not None:
+        export_full_brick_mask_review(stage,review_exhaustive_report,review_image,pre,
+                                     wref,t,geo,safe,valid,source_clean,ivars,records)
     if inventory_report is not None:
         from lsbpipe.photometry.aperture_transfer import exhaustive_full_scale
         raw=inventory_report.read_bytes()
@@ -658,7 +776,10 @@ def run(args,report):
         report["baseline_complete"]=True
         stage=stages["J_full_brick_inventory"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
-        run_full_brick_inventory(stage,pre,m,rec2,frames,scenes,inventory_report=args.inventory_report)
+        run_full_brick_inventory(stage,pre,m,rec2,frames,scenes,
+                                 inventory_report=args.inventory_report,
+                                 review_exhaustive_report=args.review_exhaustive_report,
+                                 review_image=args.review_image)
         report["complete"]=True  # inventory completion, not scientific calibration
     elif args.aperture_transfer:
         from lsbpipe.photometry.aperture_transfer import run_transfer
@@ -695,10 +816,23 @@ def main():
         help="Inventory strict catalogue-masked control positions; no new sky fits or flux")
     p.add_argument("--inventory-report",type=Path,
         help="Verified previous full-brick JSON; enables exhaustive integer translations")
+    p.add_argument("--review-exhaustive-report",type=Path,
+        help="Verified exhaustive inventory; render its frozen control placement")
+    p.add_argument("--review-image",type=Path,
+        help="New PNG path for native FITS mask review")
     p.add_argument("--baseline-report",type=Path,
         help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
+    if (args.review_exhaustive_report is None)!=(args.review_image is None):
+        p.error("Review report and review image must be supplied together")
+    if args.review_exhaustive_report is not None:
+        if not args.full_brick_inventory or args.inventory_report is not None:
+            p.error("Review requires full-brick inventory without rerunning exhaustive FFT")
+        if args.review_image.suffix.lower()!=".png" or args.review_image.exists():
+            p.error("Review image must be a new PNG path")
+        if args.review_image.resolve()==args.output.resolve():
+            p.error("Review PNG and JSON must use different paths")
     if args.inventory_report is not None and not args.full_brick_inventory:
         p.error("Inventory report requires --full-brick-inventory")
     if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory))>1:

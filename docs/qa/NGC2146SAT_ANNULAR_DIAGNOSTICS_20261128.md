@@ -1518,3 +1518,40 @@ masks, template, edge/guard and IVAR policy, and verify coarse counts.
 FFT integer closure and direct checks of all eligible candidates
 are required. No independent controls or flux are implied by counts.
 No new scientific adoption, and no adjacent brick download.
+
+
+### Exhaustive integer translations: one spatial control region
+
+Report pixel-full-brick-exhaustive.json SHA256
+627f43f83c027c38c6d38ae0c10916ba5c563aca0f4c627f459d330dae5ab093.
+Compared with the saved 32-pixel report: all top-level fields and
+stages A--G identical, and stage J identical after removing only
+integer_translation_inventory. All eight original inputs MATCH.
+Integer-grid positions 10555857, geometry-eligible 8359092.
+Every-ring coverage >=80/85/88/89/90/95/100%:
+56308/4796/604/312/89/0/0. All 89 pass IVAR gate.
+FFT maximum integer error 5.820766091346741e-11, coarse count closure true.
+Report-level independent recalculation of all 89 retention and IVAR
+ratios agrees exactly. No new FITS execution by the reviewer.
+Best origin (1463,1766) retains 65100/69928 pixels (.9309575563);
+minimum 6838/7533=.9077392805 in the 25--30 arcsec ring.
+All 89 origins lie in x=1457..1476, y=1747..1774, hence every
+buffered bounding box overlaps and the fixed shortlist contains
+only one control. These placements are not independent replicates.
+Gate MASK_REVIEW_REQUIRED, not calibration. Even a successful
+single aperture measurement cannot close the >=3-fold
+exploratory gate or establish galaxy-scale coverage.
+CI caa8341 both workflows success (46204888097,46204888105).
+
+Next review: reconstruct original masks and coarse inventory and
+compare to verified exhaustive report, verify best support and
+formal variance directly, render actual raw g/r FITS at fixed
+wide/deep display stretches with catalogue/quality mask and
+translated ring support. Review margin 192 native pixels.
+No flux or covariance fit in this review-only increment; no
+automatic mask approval. If contamination is visible, document
+and strengthen masks rather than tuning the position by flux.
+If visually acceptable, a single control can be measured as an
+explicitly limited transfer test; further independent sky
+coverage is needed for larger-sample calibration. Target sky/halo
+uncertainty remains separate. No adjacent bricks downloaded.
