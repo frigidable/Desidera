@@ -15,3 +15,22 @@ def test_exact_name_and_hash_not_prefix():
     d = {"original_filename": name, "md5sum": "bad"}
     assert set(mod.exact_candidates([a,b,c,d], name)) == {"a"*32}
     assert len(mod.exact_candidates([a, dict(b, md5sum="c"*32)], name)) == 2
+
+
+
+def test_parse_qualified_and_legacy_archive_responses():
+    fields = ["md5sum", "archive_filename"]
+    row = {"md5sum": "a"*32, "archive_filename": mod.NAMES["ooi"]}
+    for prefix in ("", "file:"):
+        raw = {prefix+k: v for k,v in row.items()}
+        header = {"HEADER": {k: {} for k in raw}}
+        assert mod.parse_archive_response([header, raw], fields) == [row]
+        assert mod.parse_archive_response([header], fields) == []
+
+
+def test_parse_archive_response_rejects_invalid_schema():
+    import pytest
+    for bad in ({}, [], [{"error": "bad"}], [{"HEADER": {}}],
+                [{"HEADER": {"md5sum": {}}}, {}]):
+        with pytest.raises(ValueError):
+            mod.parse_archive_response(bad, ["md5sum"])

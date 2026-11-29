@@ -2324,3 +2324,22 @@ Compare to observed 25-arcsec gr conditional color .43626764
 No age estimate, mass estimate, theoretical SBF prediction or
 distance inferred until actual LF grid is obtained and reviewed.
 No new branch, GUI, or changes to frozen replay.
+
+
+### NOIRLab client compatibility fix
+
+User ran exact-name unit test successfully (1 passed), then acquisition
+aborted before archive requests: ModuleNotFoundError astroquery.noirlab.
+Do not upgrade the existing environment solely for the wrapper. Use
+requests directly, current POST /api/adv_search/find/ with rectype=file
+and limit=100; fallback to documented legacy /api/adv_search/fasearch/
+only for 404/405/410. Preserve HTTP status and raw JSON. Parse HEADER
+and file-qualified (or legacy unqualified) field names; reject malformed
+responses. Both searches must return without hitting the limit before
+automatic acquisition. Existing exact-name and MD5 gates unchanged.
+Current client source:
+https://docs.astropy.org/projects/astroquery/en/latest/_modules/astroquery/noirlab/core.html
+Legacy example:
+https://datalab.noirlab.edu/help/index.php?qa=762
+No actual archive query or downloaded CCD yet. Offline response parser
+tests added; new tests and live execution not yet observed.

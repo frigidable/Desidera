@@ -41,6 +41,55 @@ def exact_candidates(rows, name):
     return matches
 
 
+def parse_archive_response(payload, fields):
+    """Accept documented header-plus-rows format, with qualified or legacy keys."""
+    if (not isinstance(payload, list) or not payload or
+            not isinstance(payload[0], dict) or
+            not isinstance(payload[0].get("HEADER"), dict)):
+        raise ValueError("Unexpected NOIRLab response (missing HEADER)")
+    header = payload[0]["HEADER"]
+    names = {}
+    for field in fields:
+        keys = [k for k in (field, "file:" + field) if k in header]
+        if len(keys) != 1:
+            raise ValueError("Missing or ambiguous NOIRLab header field: " + field)
+        names[field] = keys[0]
+    rows = []
+    for row in payload[1:]:
+        if not isinstance(row, dict) or any(k not in row for k in names.values()):
+            raise ValueError("Malformed NOIRLab data row")
+        rows.append({field: row[key] for field, key in names.items()})
+    return rows
+
+
+def query_archive(spec, entry, *, limit=100):
+    """Use the documented REST interface, not astroquery's optional wrapper."""
+    import requests
+    endpoints = (
+        ("/api/adv_search/find/", {"rectype": "file", "limit": limit}),
+        ("/api/adv_search/fasearch/", {"limit": limit}),
+    )
+    entry["http_attempts"] = []
+    for suffix, params in endpoints:
+        attempt = {"endpoint": ARCHIVE + suffix, "params": params}
+        entry["http_attempts"].append(attempt)
+        r = requests.post(ARCHIVE + suffix, params=params, json=spec,
+                          timeout=(20, 120))
+        attempt.update(http_status=r.status_code, response_url=r.url)
+        # Retry only if the endpoint itself is unsupported, not arbitrary
+        # query errors or server failures.
+        if r.status_code in (404, 405, 410) and suffix == endpoints[0][0]:
+            attempt["response_excerpt"] = r.text[:2000]
+            continue
+        if not r.ok:
+            attempt["response_excerpt"] = r.text[:2000]
+        r.raise_for_status()
+        payload = r.json()
+        attempt["response"] = payload
+        return parse_archive_response(payload, spec["outfields"])
+    raise ValueError("No supported NOIRLab search endpoint")
+
+
 def inspect(path):
     import numpy as np
     from astropy.io import fits
@@ -109,7 +158,6 @@ def main():
         p.error("Use an existing data root and a new output in an existing directory")
     import numpy as np
     from astropy.io import fits
-    from astroquery.noirlab import NOIRLab
     with zipfile.ZipFile(args.evidence) as z:
         raw = z.read("dr11_north_ccds.fits")
     if hashlib.sha256(raw).hexdigest() != CCD_SHA:
@@ -130,7 +178,8 @@ def main():
                   "ccdraoff", "ccddecoff")
         evidence = {k: row[k].item() if isinstance(row[k], np.generic)
                     else row[k] for k in fields}
-    report = dict(schema="desidera.ngc2146sat-ccd-acquisition/1",
+    report = dict(schema="desidera.ngc2146sat-ccd-acquisition/2",
+                  metadata_client="NOIRLAB_DIRECT_REST",
                   status="NOT_REVIEWED", science_adopted=False,
                   distance_measured=False, covariance_calibrated=False,
                   frozen_ccd_sha256=CCD_SHA, ccd=evidence, queries=[],
@@ -145,8 +194,7 @@ def main():
         entry = dict(spec=spec)
         report["queries"].append(entry)
         try:
-            tab = NOIRLab.query_metadata(spec, limit=100)
-            rr = [{k: str(r[k]) for k in tab.colnames} for r in tab]
+            rr = query_archive(spec, entry, limit=100)
             entry.update(status="RETURNED", rows=rr, limit_reached=len(rr)>=100)
             rows.extend(rr)
         except Exception as e:
@@ -156,7 +204,11 @@ def main():
         out = report["products"][kind] = dict(
             filename=name, candidates=candidates, status="UNRESOLVED")
         try:
-            if len(candidates) != 1 or any(q.get("limit_reached") for q in report["queries"]):
+            if any(q["status"] != "RETURNED" or q.get("limit_reached")
+                   for q in report["queries"]):
+                out["status"] = "SEARCH_INCOMPLETE"
+                continue
+            if len(candidates) != 1:
                 out["status"] = "NO_UNIQUE_EXACT_MATCH"
                 continue
             md5 = next(iter(candidates))
