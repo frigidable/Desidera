@@ -76,3 +76,30 @@ def test_control_projection_preserves_signed_flux_and_full_cumulative_covariance
     bad=label.copy(); bad[0,0]=0
     with pytest.raises(ValueError,match="intersects"):
         project_control(frames,fits,corrections,bad)
+
+
+def test_historical_source_clean_gaia_and_extended_radii():
+    from lsbpipe.photometry.aperture_transfer import historical_source_clean
+    dtype=[(k,"f8") for k in ("bx","by","gaia_phot_g_mean_mag","flux_g","flux_r","shape_r")]+[("type","S4")]
+    cat=np.array([(150,150,11.5,1,1,0,b"PSF"),(450,150,0,100,10,5,b"EXP"),
+                  (450,450,0,1000,1,0,b"PSF")],dtype=dtype)
+    mask,r=historical_source_clean(cat,(600,600),pixel_scale=1.)
+    np.testing.assert_array_equal(r,[130,20,9])
+    assert not mask[150,279] and mask[150,280]
+    assert not mask[150,469] and mask[150,470]
+    assert not mask[450,458] and mask[450,459]
+
+
+def test_inventory_requires_all_rings_and_matches_ivar():
+    from lsbpipe.photometry.aperture_transfer import inventory_full_scale
+    t=np.arange(10,dtype=int).reshape(2,5)
+    g=np.ones((12,16),dtype=bool)
+    s=g.copy(); s[1,1]=False
+    iv=np.ones_like(g,dtype=float)
+    out=inventory_full_scale(t,g,s,[iv,iv],np.ones((2,10)),stride=4,buffer_pixels=1)
+    row=next(r for r in out["candidates"] if r["origin_xy"]==[1,1])
+    assert row["minimum_ring_retention"]==0 and not row["eligible"]
+    assert out["n_coverage_and_ivar_eligible"]>0
+    bad=inventory_full_scale(t,g,g,[iv*10,iv],np.ones((2,10)),stride=4,buffer_pixels=1)
+    assert bad["n_coverage_and_ivar_eligible"]==0
+    assert bad["retention_counts"]["1.0"]==bad["n_grid"]

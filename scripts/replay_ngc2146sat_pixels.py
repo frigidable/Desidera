@@ -296,6 +296,116 @@ def run_injection_suite(stage,frames,scenes,psfs,frozen,settings,geometry,
     stage["status"]="CONDITIONAL" if stage["n_completed"]==12 else "BLOCKED"
 
 
+
+def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes):
+    """Read verified full original brick; enumerate preliminary mask-only controls."""
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from lsbpipe.survey import LEGACY_BITS, maskbits_to_uint
+    from lsbpipe.photometry.aperture_transfer import (
+        historical_source_clean, inventory_full_scale, HISTORICAL_SOURCE_SCRIPT_SHA)
+    from lsbpipe.photometry.native_annular_diagnostic import numeric_sha256
+    from lsbpipe.photometry.sky_masks import native_boolean_mask_sha256
+
+    stage.update(status="RUNNING",scope="FULL_ORIGINAL_BRICK_CATALOGUE_SCREEN_ONLY",
+                 source_script_sha256=HISTORICAL_SOURCE_SCRIPT_SHA,
+                 source_mask_reviewed_outside_window=False,science_adopted=False,
+                 covariance_calibrated=False,flux_measured=False,
+                 stride_pixels=32,buffer_pixels=16,minimum_ring_retention=.9,
+                 formal_variance_ratio_limits=[.5,2.],nexp_required=1,
+                 galaxy_guard_arcsec=130.,star_guard_arcsec=130.,all_edge_guard_arcsec=25.)
+    shape=(3600,3600); window=(0,0,3600,3600)
+    ox,oy,x1,y1=manifest["window_xyxy"]
+    sl=np.s_[oy:y1,ox:x1]
+    bits,wref,_=read_window(pre["files"]["maskbits"]["path"],window,kind="maskbits")
+    scale=manifest["pixel_scale_arcsec"]
+    # All layers must agree with the verified original cutout and each other.
+    if max_wcs_difference(wref.slice((slice(oy,y1),slice(ox,x1))),
+                          frames[0].wcs,frames[0].shape)>1e-5:
+        raise ValueError("Full brick WCS does not close to archived cutout")
+    bitmask=sum(1<<LEGACY_BITS[k] for k in
+                ("NPRIMARY","SATUR_G","SATUR_R","ALLMASK_G","ALLMASK_R"))
+    valid=(maskbits_to_uint(bits)&bitmask)==0
+    del bits
+    ivars=[]
+    ring=np.asarray(records[0]["ring_index"])
+    np.testing.assert_array_equal(ring,records[1]["ring_index"])
+    for b,f,rec in zip("gr",frames,records):
+        arrays={}
+        for kind in ("image","invvar","nexp"):
+            arr,w,_=read_window(pre["files"][b+"_"+kind]["path"],window,kind=kind)
+            if max_wcs_difference(w,wref,shape)>1e-5:
+                raise ValueError("Full brick WCS mismatch: "+b+" "+kind)
+            target={"image":f.image_nMgy,"invvar":f.invvar_nMgy2,"nexp":f.nexp}[kind]
+            if not np.array_equal(arr[sl],target,equal_nan=True):
+                raise ValueError("Full brick data does not close to verified cutout: "+b+" "+kind)
+            arrays[kind]=arr
+        valid &= np.isfinite(arrays["image"]) & np.isfinite(arrays["invvar"]) & (
+            arrays["invvar"]>0) & (arrays["nexp"]==1)
+        if not np.all(arrays["nexp"][sl][ring>=0]==1):
+            raise ValueError("Target NEXP differs from fixed single-exposure-count policy")
+        ivars.append(arrays["invvar"])
+        yy,xx=np.nonzero(ring>=0)
+        rv=np.bincount(ring[yy,xx],weights=1/arrays["invvar"][sl][yy,xx].astype(float),minlength=10)
+        np.testing.assert_allclose(rv,rec["formal_diagonal_variance_nMgy2"],rtol=1e-10,atol=1e-12)
+        del arrays
+    with fits.open(pre["files"]["tractor"]["path"],memmap=False) as hd:
+        if len(hd)<2 or not isinstance(hd[1],fits.BinTableHDU):
+            raise ValueError("Expected verified Tractor binary table in HDU1")
+        cat=np.array(hd[1].data)
+    names={k.lower():k for k in cat.dtype.names}
+    if not {"ra","dec","bx","by"}<=set(names):
+        raise ValueError("Tractor coordinate columns missing")
+    sky=SkyCoord(np.asarray(cat[names["ra"]],float)*u.deg,
+                 np.asarray(cat[names["dec"]],float)*u.deg,frame="icrs")
+    if not np.isfinite(sky.ra.deg).all() or not np.isfinite(sky.dec.deg).all():
+        raise ValueError("Nonfinite Tractor sky coordinates")
+    cx,cy=wref.world_to_pixel(sky)
+    discrepancy=np.hypot(cx-np.asarray(cat[names["bx"]],float),cy-np.asarray(cat[names["by"]],float))
+    if not np.isfinite(discrepancy).all() or np.max(discrepancy)>1.:
+        raise ValueError("Tractor native position mismatch exceeds one pixel")
+    source_clean,radii=historical_source_clean(cat,shape,pixel_scale=scale)
+    stage.update(tractor_rows=len(cat),tractor_max_wcs_offset_pixels=float(discrepancy.max()),
+                 source_radius_range_arcsec=[float(radii.min()),float(radii.max())],
+                 source_clean_pixels=int(source_clean.sum()),
+                 source_clean_sha256=native_boolean_mask_sha256(source_clean),
+                 native_nexp_mask_pixels=int(valid.sum()))
+    # Strict old 130 arcsec target guard, not a relaxation of the newer 90
+    # arcsec fit guard; apply 25 arcsec to all four native brick edges.
+    star=frames[0].wcs.pixel_to_world(*manifest["source_xy"]).icrs
+    galaxy=SkyCoord(*manifest["anchor_icrs"],unit=u.deg,frame="icrs")
+    geo=np.zeros(shape,dtype=bool)
+    margin=int(np.ceil(25/scale))
+    for y in range(0,shape[0],128):
+        yy,xx=np.mgrid[y:min(y+128,shape[0]),:shape[1]]
+        sky=wref.pixel_to_world(xx,yy).icrs
+        geo[y:y+len(yy)]=(star.separation(sky).arcsec>=130)&(galaxy.separation(sky).arcsec>=130)&(
+            xx>=margin)&(xx<shape[1]-margin)&(yy>=margin)&(yy<shape[0]-margin)
+    safe=valid&source_clean&geo
+    # Preserve the reviewed-window vetoes in addition to catalogue masking.
+    inside=common_native_validity(frames,scenes)
+    for s in scenes:
+        for layer in s.layers:
+            if layer.kind in (LayerKind.TARGET_PROTECT,LayerKind.BACKGROUND_EXCLUDE):
+                inside &= ~layer.data
+    safe[sl]&=inside
+    yy,xx=np.nonzero(ring>=0)
+    t=ring[yy.min():yy.max()+1,xx.min():xx.max()+1]
+    stage.update(template_sha256=numeric_sha256(t),
+                 target_bbox_full_xyxy=[int(ox+xx.min()),int(oy+yy.min()),int(ox+xx.max()+1),int(oy+yy.max()+1)],
+                 target_ring_counts=np.bincount(t[t>=0],minlength=10),
+                 eligible_sky_pixel_count=int(safe.sum()),
+                 eligible_sky_sha256=native_boolean_mask_sha256(safe),
+                 geometry_sha256=native_boolean_mask_sha256(geo))
+    print("Enumerating strict full-brick 50 arcsec control placements...",flush=True)
+    result=inventory_full_scale(t,geo,safe,ivars,
+                [r["formal_diagonal_variance_nMgy2"] for r in records])
+    stage.update(result,status="MEASURED",
+                 full_scale_gate=("MASK_REVIEW_REQUIRED" if result["n_coverage_and_ivar_eligible"]
+                                  else "INSUFFICIENT_FULL_SCALE_CONTROLS"),
+                 coverage_calibration_claimed=False)
+
+
 def run(args,report):
     stages=report["stages"]
     print("Checking original files and exact archived reference...",flush=True)
@@ -514,7 +624,13 @@ def run(args,report):
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
-    if args.aperture_transfer:
+    if args.full_brick_inventory:
+        report["baseline_complete"]=True
+        stage=stages["J_full_brick_inventory"]={"status":"RUNNING"}
+        stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
+        run_full_brick_inventory(stage,pre,m,rec2,frames,scenes)
+        report["complete"]=True  # inventory completion, not scientific calibration
+    elif args.aperture_transfer:
         from lsbpipe.photometry.aperture_transfer import run_transfer
         report["baseline_complete"]=True
         stage=stages["I_aperture_transfer"]={"status":"RUNNING"}
@@ -545,13 +661,15 @@ def main():
         help="Run the fixed 12-trial native differential suite, retaining blocked trials")
     p.add_argument("--aperture-transfer",action="store_true",
         help="Evaluate translated control footprints within reviewed historical window")
+    p.add_argument("--full-brick-inventory",action="store_true",
+        help="Inventory strict catalogue-masked control positions; no new sky fits or flux")
     p.add_argument("--baseline-report",type=Path,
         help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
-    if args.differential_injection and args.aperture_transfer:
+    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory))>1:
         p.error("Choose one experiment per report")
-    if args.differential_injection or args.aperture_transfer:
+    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory:
         if (args.baseline_report is None or args.background_right_edge_arcsec!=25.
                 or args.calibration_macroblock_tiles!=8 or args.calibration_parity!=0):
             p.error("Experiment requires the verified baseline, edge25, macroblock8, parity0")
@@ -561,6 +679,7 @@ def main():
         raise FileExistsError(args.output)
     report={"status":STATUS,"scope":("REAL_NATIVE_DIFFERENTIAL_INJECTION"
             if args.differential_injection else "REAL_NATIVE_APERTURE_TRANSFER" if args.aperture_transfer
+            else "REAL_NATIVE_FULL_BRICK_INVENTORY" if args.full_brick_inventory
             else "REAL_NATIVE_FITS_STAGED_COMPARISON"),
             "complete":False,"covariance_calibrated":False,"science_adopted":False,"stages":{}}
     try:

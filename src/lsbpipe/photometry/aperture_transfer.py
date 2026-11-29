@@ -264,3 +264,119 @@ def run_transfer(stage, frames, scenes, psfs, frozen, settings, records):
     stage["status"]="CONDITIONAL" if n>=3 else "BLOCKED"
     stage["full_scale_gate"]="EXPLORATORY_ONLY" if n>=3 else "INSUFFICIENT_FULL_SCALE_CONTROLS"
     stage["coverage_calibration_claimed"]=False
+
+
+# Source policy recovered from the verified full_brick_controls_script.zip
+# SHA256 8df0e70408fd00412bab32f6812b8cfdf89d8499116a9a8e19810adea9beb7e8.
+# This is a catalogue-only preliminary exclusion, not a reviewed sky mask.
+HISTORICAL_SOURCE_SCRIPT_SHA="8df0e70408fd00412bab32f6812b8cfdf89d8499116a9a8e19810adea9beb7e8"
+
+
+def historical_source_clean(catalog, shape, *, pixel_scale):
+    """Recover the historical all-source circular exclusion policy.
+
+    No source flux is subtracted. Do not treat an unrecognized type as PSF.
+    Fail closed on nonfinite positions or missing required columns.
+    """
+    if not np.isfinite(pixel_scale) or pixel_scale<=0:
+        raise ValueError("Positive pixel scale required")
+    names={name.lower():name for name in catalog.dtype.names or ()}
+    needed=("bx","by","gaia_phot_g_mean_mag","flux_g","flux_r","shape_r","type")
+    if not set(needed)<=set(names):
+        raise ValueError("Missing historical Tractor source mask columns")
+    x,y,g,fg,fr,sh=(np.asarray(catalog[names[k]],dtype=float) for k in needed[:-1])
+    if not len(x) or not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("Invalid Tractor positions")
+    typ=np.asarray(catalog[names["type"]]).astype("U").astype(str)
+    typ=np.char.strip(typ)
+    if np.any(typ==""):
+        raise ValueError("Empty Tractor source type")
+    flux=np.maximum(fg,fr)
+    radii=np.where(np.isfinite(flux),3+2*np.clip(np.log10(np.maximum(flux,1)),0,3),3.)
+    radii=np.where((typ!="PSF")&np.isfinite(sh),np.maximum(radii,4*sh),radii)
+    for threshold,r in ((16,25.),(15,50.),(13,100.),(11.5,130.)):
+        radii=np.where((g>0)&(g<=threshold),r,radii)
+    radii=np.minimum(radii,180.)
+    good=np.ones(shape,dtype=bool)
+    for cx,cy,r in zip(x,y,radii):
+        rp=r/pixel_scale
+        x0=max(0,int(np.floor(cx-rp))); x1=min(shape[1],int(np.ceil(cx+rp))+1)
+        y0=max(0,int(np.floor(cy-rp))); y1=min(shape[0],int(np.ceil(cy+rp))+1)
+        if x0>=x1 or y0>=y1:
+            continue
+        yy,xx=np.ogrid[y0:y1,x0:x1]
+        good[y0:y1,x0:x1]&=((xx-cx)**2+(yy-cy)**2>=rp**2)
+    return good,radii
+
+
+def inventory_full_scale(template, geometrical_safe, pixel_safe, ivars,
+                         target_variances, *, stride=32, buffer_pixels=16):
+    """Enumerate fixed-grid candidate origins, without residuals or area scaling.
+
+    All ten rings count, unlike the historical profile-only gate.
+    Compare the formal variance of a hypothetical area-normalized estimator
+    for noise matching only; no such estimator is used to measure flux.
+    Retain every geometrically allowed placement, including failed coverage.
+    """
+    t=np.asarray(template)
+    g=np.asarray(geometrical_safe); s=np.asarray(pixel_safe)
+    if (t.ndim!=2 or t.dtype.kind not in "iu" or not t.size
+            or g.ndim!=2 or g.dtype.kind!="b" or s.shape!=g.shape
+            or s.dtype.kind!="b" or np.any(s&~g) or np.any(t < -1)
+            or stride<1 or buffer_pixels<0):
+        raise ValueError("Invalid full-scale inventory geometry")
+    yy,xx=np.nonzero(t>=0); ids=t[yy,xx]
+    if not len(ids) or not np.array_equal(np.unique(ids),np.arange(10)):
+        raise ValueError("Exactly ten nonempty target rings required")
+    n=np.bincount(ids,minlength=10)
+    tv=np.asarray(target_variances,dtype=float)
+    ivars=tuple(np.asarray(iv) for iv in ivars)
+    if (len(ivars)!=2 or any(iv.shape!=g.shape for iv in ivars)
+            or tv.shape!=(2,10) or np.any(tv<=0) or not np.isfinite(tv).all()):
+        raise ValueError("Invalid matched variance inputs")
+    h,w=t.shape; ny,nx=g.shape; b=buffer_pixels
+    rows=[]; n_grid=0
+    for y in range(b,ny-h-b+1,stride):
+        for x in range(b,nx-w-b+1,stride):
+            n_grid+=1
+            sl=np.s_[y:y+h,x:x+w]
+            if not np.all(g[sl][yy,xx]):
+                continue
+            valid=s[sl][yy,xx]
+            count=np.bincount(ids[valid],minlength=10)
+            frac=count/n
+            row={"origin_xy":[x,y],"ring_counts":count.tolist(),
+                 "minimum_ring_retention":float(frac.min()),
+                 "outer_ring_retention":float(frac[-1]),
+                 "eligible":False}
+            # Include near misses >=80% for comparison, but never relax the
+            # predeclared 90% acceptance gate to force an eligible placement.
+            if np.all(frac>=.8):
+                variance=[]
+                for iv in ivars:
+                    v=iv[sl][yy[valid],xx[valid]]
+                    if not np.isfinite(v).all() or np.any(v<=0):
+                        raise ValueError("Invalid IVAR in candidate support")
+                    variance.append(np.bincount(ids[valid],weights=1/v.astype(float),minlength=10))
+                ratio=np.asarray(variance)/(tv*frac**2)
+                row.update(formal_variances_nMgy2=np.asarray(variance).tolist(),
+                           normalized_formal_variance_ratio=ratio.tolist(),
+                           eligible=bool(np.all(frac>=.9) and np.all((ratio>=.5)&(ratio<=2))))
+            rows.append(row)
+    eligible=[row for row in rows if row["eligible"]]
+    # Deterministic spatially separated review shortlist, not independent trials.
+    selected=[]
+    for row in sorted(eligible,key=lambda r:(-r["minimum_ring_retention"],
+                                             r["origin_xy"][1],r["origin_xy"][0])):
+        x,y=row["origin_xy"]
+        if any(abs(x-u)<w+2*b and abs(y-v)<h+2*b for u,v in selected):
+            continue
+        selected.append((x,y))
+        if len(selected)==3:
+            break
+    return {"n_grid":n_grid,"n_geometry_eligible":len(rows),
+            "retention_counts":{str(k):sum(r["minimum_ring_retention"]>=k for r in rows)
+                                for k in (.8,.9,.95,1.)},
+            "n_coverage_and_ivar_eligible":len(eligible),
+            "best_minimum_retention":max((r["minimum_ring_retention"] for r in rows),default=None),
+            "review_origins_xy":selected,"candidates":rows}
