@@ -1888,3 +1888,56 @@ population injection/recovery and external distance calibrators.
 Annular covariance is not a pixel power spectrum. DR9 and DR11
 are not independent exposure halves. No SBF detection, upper
 limit, distance or scientific adoption established by this step.
+
+
+### External evidence archive 1: reviewed
+
+external-evidence.zip 88260 bytes SHA256
+51b1bdbcd92f49dad5833e9efb8e53253e33ed2d1ef1903633f3933b2cc9c5be.
+ZIP CRC and all listed file SHA256/size verified. 36 requests:
+10 returned rows, 2 no returned rows, 24 errors. No claim of
+catalogue absence. All SIMBAD and VizieR requests failed 404;
+CDS reports degraded service and identifies Harvard mirrors.
+NED distances was an unsupported astroquery 0.4.11 table type
+(collector defect); removed, use separate NED-D resource.
+
+NED cone has 150 rows, identifies NGC 2146:[KKM2018a] sat
+(96.05500,77.96472), 0.287 arcmin, galaxy, 2 references,
+0 photometry/velocity/diameter points. Exact-name followup needed.
+WISEA J062415.56+775807.1 (96.06486,77.96864) is 0.033 arcmin
+from current center, UvS, 16 photometry points. Candidate association
+only; inspect source morphology, origin, aperture and flags.
+Host NGC 2146 (94.65713,78.35702) NED velocity 899 km/s;
+angular separation 29.05 arcmin. No host distance assigned.
+
+CCD tables both 18 rows, joined exactly by camera,expnum,ccdname,filter.
+All image_filename,image_hdu,mjd_obs,exptime,fwhm,ccdzpt,ccdphrms,
+sig1,psfver identical. Skyver DR9.5.9 -> DR10.9.1, co_sky differs
+for all rows. Only one brick_y0 differs by 1 pixel. No independent
+DR9/11 photons. Original FITS table decoded using standard FITS
+BINTABLE field layouts (Astropy unavailable in reviewer environment).
+Nominal TAN center x~3076.1,y~1375.0 (not actual FITS WCS):
+g 90prime 85140066 CCD3 181s, fwhm ~1.410 arcsec,
+r 90prime 77870035 CCD3 250.4s, fwhm ~2.017 arcsec,
+z mosaic 111937 CCD1 250.103s and 69968 CCD1 80.103s,
+fwhm ~1.399/.885 arcsec. Bounding boxes only, verify actual
+z NEXP/IVAR/mask and coverage; CCD x1=3188/3224, near target.
+
+PS1 filenames confirm skycell 2604.058 grizy, badflag=0.
+MAST exposure metadata g/r/i/z/y 731/920/1890/630/850s;
+not local effective depth. Also returns skycell 2604.048,
+possibly shared warp exposures, not independent stacks.
+MAST 113 rows: PS1 10, GALEX 14, TESS 13, HLSP TESS 76;
+no HST/JWST rows in this query. GALEX NGA_NGC2146 image
+FUV/NUV 1568.8s, off-axis 29.31 arcmin, MAST obsid 1200.
+AIS_93_1_59 218/328s, off-axis 24.07 arcmin;
+AIS_93_1_66 216/325s, 37.06 arcmin (near nominal edge).
+Grism and nearby spectra not additional imaging. Check actual
+response, local exposure and flags; no detection/UV flux inferred.
+Followup collector uses mirror configuration and exact NED names,
+queries MAST product metadata and optionally saves PS1 skycell
+cutouts for all five filters: stack, stack.wt (variance, NOT
+inverse variance), stack.mask, stack.exp. Native 1800px nominal
+450 arcsec field. Separate local image ZIP and metadata ZIP.
+No new science inference, no PS1 photometric calibration or
+SBF yet. Runtime responses not tested by reviewer.
