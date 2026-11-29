@@ -2042,3 +2042,45 @@ and formal variances, preliminary far coverage only. No z
 flux, PSF, sky/halo fit or color. Threshold .9 is an exploratory
 coverage screen, not science acceptance. No downloads or
 modification of FITS. Real z execution/CI not yet confirmed.
+
+
+### z feasibility: central matched-support photometry only
+
+pixel-z-feasibility.json 105307 bytes SHA256
+3faefd855ba113bcbe0e192bd89afca4a92d880e9042116915375da9a3d2a423.
+All A--G, original preflight and reference manifest exactly equal
+the saved distributed baseline. All eight historic originals MATCH.
+Local new z image/IVAR/NEXP WCS offsets zero against verified g/r;
+BUNIT nanomaggy and 1/nanomaggy^2 as expected. Local hashes frozen,
+not compared to upstream checksum.
+Target 69928 g/r pixels, z retains 56522 (80.8288525%).
+NEXP0/1/2 = 13406/13964/42558; zero-exposure and bad-IVAR
+counts match all missing counts ring by ring. No NPRIMARY,
+SATUR_Z, ALLMASK_Z, nonfinite image, BRIGHT or BAILOUT counts
+on g/r support; MEDIUM=12674 (not automatically rejected).
+Ring retention 1,1,1,1,1,.959246,.814404,.748205,.689968,.651079.
+Cumulative counts 16027/16027 at 25, 23253/23560 at 30,
+30818/32849 at 35, 56522/69928 at 50 arcsec.
+Proposed primary grz aperture 25 arcsec; sensitivity 30
+(remeasure g/r on actual triple-band intersection).
+These fractions are relative to existing g/r support, not
+unmasked full ellipses. At 25 NEXP1/2=4487/11540.
+Formal z sum sigma 2.71442/3.33349/4.96318 nMgy at 25/30/50;
+pixel RMS equivalents .01706--.02276 vs g .00355--.00366
+and r .00617--.00627. Formal only; no z covariance.
+Far sky candidates 226062, NEXP1/2=12037/214025.
+No z flux or color. Full-scale gate insufficient.
+CI d749fef survey tests success 46260187523, offline UI
+capture failure 46260187454 at Offline GUI smoke tests;
+cause not established. No visual approval inferred.
+Next diagnostic replays verified L stage, exports raw g/r/z,
+NEXP, IVAR and matched support with actual native pixels,
+and attempts existing conservative Gaia/Tractor PSF0 core
+reconstruction separately for NEXP=1 and 2. Sky-source veto
+not applied to stellar training (would exclude the stars);
+geometry guards and exact stratum exclusions enforced.
+4.5 px initial seeing guess, standard PSF0Config, not a
+measurement. NEXP classes do not prove common exposure
+identity. Core-only, no spatial or wing validation, no compact
+model or background subtraction yet. Real execution not tested.
+No new data download or raw file changes.

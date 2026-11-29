@@ -605,7 +605,7 @@ def run_structural_comparison(stage, records, cov, initial, bounds, baseline):
     stage["all_models_executed"]=all(r.get("success") for rows in stage["models"].values() for r in rows.values())
 
 
-def run_z_feasibility(stage, root, manifest, pre, frames, records, archived):
+def run_z_feasibility(stage, root, manifest, pre, frames, records, archived, *, review_report=None, review_image=None):
     """Check new z data against the exact current g/r support, without flux adoption."""
     from lsbpipe.photometry.native_annular_diagnostic import numeric_sha256
     from lsbpipe.survey import LEGACY_BITS, maskbits_to_uint
@@ -682,6 +682,152 @@ def run_z_feasibility(stage, root, manifest, pre, frames, records, archived):
         z_psf_reviewed=False,z_compact_model_reviewed=False,
         z_sky_halo_reviewed=False,
         note="Existing g/r support only; no z correction, no model fill, no colors.")
+    if review_report is not None:
+        raw=review_report.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!="3faefd855ba113bcbe0e192bd89afca4a92d880e9042116915375da9a3d2a423":
+            raise ValueError("z feasibility reference digest mismatch")
+        old=json.loads(raw)
+        if not old["complete"] or serialize(stage)!=old["stages"]["L_z_feasibility"]:
+            raise ValueError("Reconstructed z feasibility differs from verified reference")
+        run_z_review(stage,root,manifest,pre,frame,ring,matched,far,frames,review_image)
+
+
+def run_z_review(stage,root,manifest,pre,frame,ring,matched,far,frames,image_path):
+    """Visual evidence and conservative native core-PSF attempts by NEXP stratum."""
+    from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
+    from lsbpipe.photometry.psf_empirical import (
+        PSF0Config, PSF0QualityError, build_empirical_coadd_psf)
+    from lsbpipe.photometry.contracts import NativeBandFrame
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap, BoundaryNorm
+
+    review=stage["z_review"]={"status":"RUNNING",
+        "reference_feasibility_sha256":"3faefd855ba113bcbe0e192bd89afca4a92d880e9042116915375da9a3d2a423",
+        "primary_aperture_arcsec":25,"sensitivity_aperture_arcsec":30,
+        "flux_measured":False,"science_adopted":False,"covariance_calibrated":False,
+        "psf_spatial_representativity_validated":False,"psf_wings_validated":False,
+        "psf_attempts":{}}
+    matcher=read_native_tractor_gaia(root,release="dr11",region="north",
+        brick="0965p780",frame=frame,include_nonprimary=True)
+    if matcher.source_sha256!=pre["files"]["tractor"]["actual_sha256"]:
+        raise ValueError("Tractor evidence changed")
+    ny,nx=frame.shape
+    ox,oy,_,_=manifest["window_xyxy"]
+    exp=frame.nexp
+    cfg=PSF0Config(guessed_fwhm_pix=4.5,star_catalog_policy="gaia_strict")
+    review["core_recipe_guess"]="4.5 native px heuristic from CCD metadata range; not measured"
+    # The existing photometric far mask excludes catalogued stars themselves.
+    # For PSF training use only geometric guards, not the sky-source veto.
+    yy,xx=np.indices(frame.shape)
+    world=frame.wcs.pixel_to_world(xx,yy).icrs
+    star=frame.wcs.pixel_to_world(*manifest["source_xy"]).icrs
+    gal=SkyCoord(*manifest["anchor_icrs"],unit=u.deg,frame="icrs")
+    geom=(star.separation(world).arcsec>=130)&(gal.separation(world).arcsec>=90)&(
+        xx<nx-25/manifest["pixel_scale_arcsec"])
+    del world,xx,yy
+    seeds=[]
+    for i,row in enumerate(matcher.rows):
+        x,y=map(float,matcher.pixel_positions[i])
+        ix,iy=int(np.rint(x)),int(np.rint(y))
+        h=cfg.cutout_size_pix//2
+        if not(h<=ix<nx-h and h<=iy<ny-h):
+            continue
+        if row["ref_cat"]!="G3" or row["type"]!="PSF":
+            continue
+        identity,failure,trace=matcher.match(x,y,band="z",
+            neighbor_search_radius_pix=min(50.,cfg.min_neighbor_separation_pix),
+            require_gaia=True,return_audit=True)
+        sl=np.s_[iy-h:iy+h+1,ix-h:ix+h+1]
+        n=float(exp[iy,ix])
+        if n not in (1.,2.):
+            continue
+        uniform=bool(np.all(geom[sl]&frame.valid[sl]&(exp[sl]==n)))
+        seeds.append(dict(objid=row["objid"],x=x,y=y,nexp=int(n),
+            catalogue_accepted=identity is not None,
+            failure=failure,uniform_valid_cutout=uniform,
+            diagonal_snr=trace["tractor_band_snr_diagonal_only"]))
+    review["catalogue_seed_inventory"]=seeds
+    # These are separate diagnostic fits, not interchangeable PSFs. NEXP
+    # cannot establish the actual contributing exposure ID within a stratum.
+    for n in (1,2):
+        entry={"status":"RUNNING","nexp":n,
+            "strict_catalogue_uniform_seed_count":sum(
+                r["catalogue_accepted"] and r["uniform_valid_cutout"] and r["nexp"]==n
+                for r in seeds)}
+        review["psf_attempts"][str(n)]=entry
+        extra=~(geom&(exp==n))
+        hashes={k:r["sha256"] for k,r in stage["files"].items()}
+        hashes["maskbits"]=pre["files"]["maskbits"]["actual_sha256"]
+        child=NativeBandFrame(frame.image_nMgy,frame.invvar_nMgy2,exp,frame.maskbits,
+            frame.wcs,release="dr11",region="north",brick="0965p780",band="z",
+            extra_exclusion=extra,source_evidence={
+                "local_hashes":hashes,"hash_provenance":"LOCAL_SHA256_NOT_REMOTE_AUTHENTICITY"})
+        entry["training_frame_sha256"]=child.native_input_sha256
+        print("Attempting z core PSF, NEXP=",n,flush=True)
+        try:
+            psf=build_empirical_coadd_psf(child,target_icrs_deg=tuple(manifest["anchor_icrs"]),
+                target_protection_arcsec=90.,config=cfg,catalog_matcher=matcher,
+                extended_research_qa=False)
+            entry.update(status="EXPERIMENTAL_CORE_ONLY",report=psf.report(),kernel=psf.kernel)
+        except PSF0QualityError as exc:
+            entry.update(status="QUALITY_BLOCKED",reason=str(exc),diagnostics=exc.diagnostics)
+        except (ValueError,RuntimeError) as exc:
+            entry.update(status="BLOCKED",reason=str(exc))
+    # Actual native FITS, with independently chosen display-only stretches.
+    fig,ax=plt.subplots(2,3,figsize=(16,12),constrained_layout=True)
+    extent=(ox-.5,ox+nx-.5,oy-.5,oy+ny-.5)
+    def outline(a):
+        for limit,c in ((25,"#ffb000"),(30,"#52c7e9"),(50,"#e16b5a")):
+            a.contour(((ring>=0)&(ring<limit//5)).astype(float),
+                levels=[.5],colors=[c],linewidths=.55,origin="lower",extent=extent)
+    def raw(a,f,name,sample):
+        v=f.image_nMgy[sample&f.valid]
+        if len(v)<100:
+            raise ValueError("Insufficient display stretch background")
+        med=float(np.median(v)); mad=float(1.4826*np.median(np.abs(v-med)))
+        if not np.isfinite(mad) or mad<=0:
+            raise ValueError("Invalid display stretch")
+        a.imshow(np.where(f.valid,f.image_nMgy,np.nan),origin="lower",extent=extent,
+            cmap="gray",vmin=med-2*mad,vmax=med+4*mad,interpolation="nearest")
+        outline(a);a.set_title(name+" (display only)")
+    raw(ax[0,0],frames[0],"g raw",far)
+    raw(ax[0,1],frames[1],"r raw",far)
+    raw(ax[0,2],frame,"z raw",far)
+    ax[1,0].imshow(np.where(frame.valid,exp,0),origin="lower",extent=extent,
+        cmap=ListedColormap(["#333333","#a6bfcf","#426e95"]),
+        norm=BoundaryNorm([-.5,.5,1.5,2.5],3),interpolation="nearest")
+    outline(ax[1,0]);ax[1,0].set_title("Valid z NEXP (0/1/2)")
+    sigma=np.full(frame.shape,np.nan)
+    sigma[frame.valid]=1/np.sqrt(frame.invvar_nMgy2[frame.valid])
+    v=sigma[frame.valid]
+    im=ax[1,1].imshow(sigma,origin="lower",extent=extent,cmap="viridis",
+        vmin=np.percentile(v,2),vmax=np.percentile(v,98),interpolation="nearest")
+    fig.colorbar(im,ax=ax[1,1],label="formal sigma nMgy/pixel")
+    outline(ax[1,1]);ax[1,1].set_title("z formal IVAR noise")
+    codes=np.where(far,3,np.where((ring>=0)&~matched,1,np.where(matched,2,0)))
+    ax[1,2].imshow(codes,origin="lower",extent=extent,
+        cmap=ListedColormap(["#eeeeee","#ce765d","#6d94b7","#91b59b"]),
+        norm=BoundaryNorm([-.5,.5,1.5,2.5,3.5],4),interpolation="nearest")
+    for n,c in ((1,"#bb7a20"),(2,"#44378a")):
+        rows=[r for r in seeds if r["nexp"]==n and r["catalogue_accepted"] and r["uniform_valid_cutout"]]
+        ax[1,2].scatter([ox+r["x"] for r in rows],[oy+r["y"] for r in rows],
+            s=12,facecolors="none",edgecolors=c,label=f"NEXP {n} seeds")
+    ax[1,2].legend(loc="upper left",fontsize=7)
+    outline(ax[1,2]);ax[1,2].set_title("Matched support blue / lost red / far sky green")
+    for a in ax.flat:
+        a.set_aspect("equal");a.set_xlabel("native x");a.set_ylabel("native y")
+    fig.suptitle("NGC2146sat z review: 25 / 30 / 50 arcsec — NOT ADOPTED")
+    try:
+        with image_path.open("xb") as stream:
+            fig.savefig(stream,format="png",dpi=160)
+    finally:
+        plt.close(fig)
+    review.update(status="REVIEW_REQUIRED",image_path=str(image_path),
+        image_sha256=hashlib.sha256(image_path.read_bytes()).hexdigest())
 
 
 def run(args,report):
@@ -906,7 +1052,8 @@ def run(args,report):
         report["baseline_complete"]=True
         stage=stages["L_z_feasibility"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
-        run_z_feasibility(stage,args.data_root,m,pre,frames,rec2,a)
+        run_z_feasibility(stage,args.data_root,m,pre,frames,rec2,a,
+            review_report=args.z_feasibility_report,review_image=args.z_review_image)
         report["complete"]=True
     elif args.structural_comparison:
         report["baseline_complete"]=True
@@ -962,6 +1109,8 @@ def main():
         help="Verified exhaustive inventory; render its frozen control placement")
     p.add_argument("--review-image",type=Path,
         help="New PNG path for native FITS mask review")
+    p.add_argument("--z-feasibility-report",type=Path)
+    p.add_argument("--z-review-image",type=Path)
     p.add_argument("--z-feasibility",action="store_true",
         help="Check local z native support and IVAR against verified g/r; no new photometry")
     p.add_argument("--structural-comparison",action="store_true",
@@ -970,6 +1119,13 @@ def main():
         help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
+    if (args.z_feasibility_report is None)!=(args.z_review_image is None):
+        p.error("z review requires both reference and new PNG path")
+    if args.z_review_image is not None:
+        if (not args.z_feasibility or args.z_review_image.exists() or
+                args.z_review_image.suffix.lower()!=".png" or
+                args.z_review_image.resolve()==args.output.resolve()):
+            p.error("z review requires --z-feasibility and a distinct new PNG")
     if (args.review_exhaustive_report is None)!=(args.review_image is None):
         p.error("Review report and review image must be supplied together")
     if args.review_exhaustive_report is not None:
