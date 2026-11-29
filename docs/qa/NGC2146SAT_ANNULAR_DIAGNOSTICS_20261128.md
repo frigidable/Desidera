@@ -1592,3 +1592,96 @@ Outer template shape grid is exploratory, not a calibrated
 likelihood-ratio test; zero amplitude boundary, weak
 identifiability and model extrapolation must be reported.
 No science adoption. No model selection from uncalibrated p-values.
+
+
+### Native structural comparison: profile curvature and decomposition ambiguity
+
+Verified pixel-structural-comparison.json, 166100 bytes, SHA256
+ce8d0781166c30dfea3a385cc49989b15ba98cc71d4319790f040e302551013d.
+All A--G objects, original preflight, and reference manifest exactly
+equal the supplied distributed baseline; baseline file digest
+a27c94ab76f98d0409adb7c17f3c41a77ae22570e5db574f31bf611c0f21e68f.
+All twelve fits report success, full numerical Jacobian rank and
+identical record and covariance identities. Recomputed covariance
+digest fa02f8faff2fbb83488539bb2e2937d1fa1b0301c3e2457ca5e96d2b06e95726,
+minimum eigenvalue .01906000872920815. Recomputed residual quadratic
+forms using the training submatrices agree within 1e-13. This is
+a report-level check, not an independent FITS re-fit or proof of
+global optimizer convergence. CI 5e92fb7 both workflows success
+(46249643543,46249643631).
+
+Model | chi2/dof (5--45) | chi2/dof (5--50)
+---|---:|---:
+Sersic | 40.64460/10 | 57.06655/12
+Gaussian | 41.44288/12 | 60.01703/14
+Exponential | 186.63601/12 | 194.28576/14
+Sersic + exp 35 | 37.04493/8 | 47.35948/10
+Sersic + exp 50 | 33.43578/8 | 40.93799/10
+Sersic + exp 70 | 32.67295/8 | 43.44838/10
+
+Five of six two-component fits are boundary solutions, including
+both-band n=.35 for +35 at both limits and +50 at 50 arcsec.
+The +70 at 45 arcsec has effectively zero g outer amplitude.
+Only +70 at 50 arcsec is interior; its positive definite local
+parameter covariance is conditional, not a calibrated uncertainty.
+No formal predictive holdout for any two-component 45-arcsec fit.
+Raw 45--50 residuals g/r (nMgy) for Sersic, Gaussian,
+exponential, +35, +50, +70 respectively:
+(4.709,6.190), (5.861,4.701), (-8.026,-23.305),
+(4.890,8.717), (4.460,.818), (4.559,-2.671).
+Thus an improvement in training chi2 does not resolve the g
+outer-ring discrepancy. For the three interior single-component
+45-arcsec fits conditional predictive chi2=16.6799,18.6219,7.4466.
+The last value does not rescue the exponential's poor training
+fit; it conditions on the correlated training residuals.
+For descriptive comparison only, with fitted parameters frozen,
+the conditional noise-only Schur quadratic forms are
+17.9309,19.2059,8.1222,12.0290,19.9097,25.3326.
+These omit parameter uncertainty and are NOT predictive chi2
+or significance estimates for boundary fits.
+
+Outer light fractions g/r (%) at 45 and 50 arcsec, respectively:
++35 (57.934,46.489) -> (60.836,46.913);
++50 (11.934,67.357) -> (74.519,65.660);
++70 (~0,74.847) -> (70.150,65.212).
+These are untruncated MODEL fractions, not measured component
+fluxes, upper limits or detected stellar envelopes.
+At 50 arcsec, untruncated totals g/r nMgy:
+Sersic 224.967/328.152; Gaussian 192.869/331.996;
+exponential 413.811/751.256 (poor fit);
++35 230.931/330.630; +50 335.670/483.677;
++70 391.503/582.805. The observed-support model sums for
+Sersic/+50/+70 are 192.195/294.922, 196.474/304.647,
+195.186/309.724 respectively. Similar in-support sums can
+imply very different untruncated totals. The +70 observed-support
+prediction is only 49.9/53.1 percent of its intrinsic total;
+this ratio also includes mask and PSF effects, not solely outer tail.
+
+Actual signed 0--50 arcsec observed-support sums remain
+197.58851423597648/316.82392594064214 nMgy.
+Using previously frozen extinction Ag=.30534089167416095,
+Ar=.20568233679980039, first-order conditional propagation gives
+g0=16.45525487 +/- .06795838, r0=16.04227274 +/- .09369463,
+(g-r)0=.41298213 +/- .10737174. These are incomplete observed
+support, not full aperture totals or adopted photometry.
+Free-Sersic 50-arcsec fit yields n=.566836/.496464 and
+model half-light radii 27.80159/25.91282 arcsec.
+Extrapolated g0/r0/color=16.31436/16.00413/.31023.
+Two-component +50, +70 totals yield g0/r0
+15.8799/15.5829 and 15.7128/15.3805, respectively.
+Do not take the model range as a statistical error or infer
+a hidden component from extrapolated model fractions.
+
+Interpretation: on this frozen correction and covariance
+hypothesis the profile curvature is near Gaussian rather than
+a pure exponential. The extended component is not robustly
+identified, despite lower chi2. Core shape, outer template,
+and background remain degenerate. No model significance,
+upper limit, science adoption or galaxy-scale covariance
+calibration established. Stop adding model families on the
+same data by default; retain the one-component Sersic as a
+working descriptive reference, not an adequate calibrated fit.
+Prioritize measured-support photometry and explicit
+model-dependent extrapolation, and independently constrain
+background/halo before a physical decomposition. No new
+numerical experiment or raw data modification in this increment.
