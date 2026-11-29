@@ -2206,3 +2206,71 @@ paired response scaling, and control support/disjointness.
 Real execution and tests not yet observed at implementation time.
 Method references: https://doi.org/10.1051/0004-6361/202347559
 and https://academic.oup.com/mnras/article/527/2/1656/7326767.
+
+
+### r-band SBF pilot: measured spectrum and incomplete noise controls
+
+pixel-r-sbf-pilot.json, 278019 bytes, SHA256
+cf1841b180bb3930134d2b03315b01eff63d5543d280b4e53637cf2717245b1f.
+Compared with the actual distributed baseline file (digest as above):
+all A--G stages, original preflight and reference manifest exactly equal.
+All original bytes MATCH in preflight. Independent report-level
+recalculation of measured ring closure max abs 1.63425e-13 nMgy.
+No independent FITS rerun by reviewer. CI 7e2e660 both successful:
+Survey Explorer 46262806829, offline Qt 46262806845.
+
+Forecast P0=.0119296398291/.000931967156126 nMgy for 4.5/16.1 Mpc
+respectively; apparent mbar=27.30843167/30.07649848. Conditional
+population/color assumption, not a measurement. Aperture pixels
+14293 (5--25 compact veto), 15384 (5--25 original), 21704 (5--30
+compact veto). Primary extra veto removes 1091 pixels (7.09%).
+Primary observed power/white IVAR expectation across fixed .04--.20
+cycles/pixel bins = 2.1311--2.8885. At k=.49 observed/white=.01033.
+At k=.05 observed power .0126208576, white .0043693988,
+forecast near .001710902 and far .0001336591 nMgy, 13.556% and
+1.059% of observed power. White noise model not defensible on
+coadd without further validation. Excess not attributed to stars.
+
+All 384 aperture/amplitude/draw combinations have 64 draws per
+cell, same realization between scenarios, apertures and signs.
+Independent checks: max pair minus arithmetic mean of signs
+1.74e-17 nMgy; near/far pair ratio agrees with (16.1/4.5)^2
+within 2.8e-12. Paired recovery biases -2.2253/-2.7878/-2.3419%
+for primary/original/30 arcsec, same at both amplitudes by
+construction. Primary paired mean+/-sample SD near
+.0116641746+/-.0013347100 and far .0009112285+/-.0001042702.
+Primary single-plus near .0109371505+/-.0047881808 and
+far .0007080230+/-.0012944871. Empirical 2.5/50/97.5 percentiles
+near .00085814/.01126056/.02020370, far
+-.00197094/.00069277/.00306317; negative 1/64 vs 20/64.
+Both signs pooled negative 1/128 vs 33/128, paired dependent.
+For 5--30 veto single-plus SD near .0039287322, far .0011162414;
+negative 0/64 vs 13/64. These quantify conditional incremental
+response on ONE fixed residual, not detection probabilities or
+confidence intervals for true P0. No new independent noise draws.
+
+Held sky 48228 usable pixels. 32px: 13 target tiles, 6 matched,
+11 buffered control boxes, 4581/14293 (32.05%) target pixels.
+64px: 3 target tiles, 1 matched, 2 buffered boxes, 2801/14293
+(19.60%). Minimum pairwise L-infinity origin separation 64/128
+px respectively, meets buffer policy. Different sizes reuse sky.
+At 32px, arithmetic mean over eight fixed frequency bins then
+pixel-weighted across matched target tiles gives target/control
+.00890224/.00941769 nMgy (ratio .94527). Control spectra averaged
+per target before weighting. Per-tile ratios .7804,1.0028,.8925,
+.8697,1.1131,.9855. 64px single matched target .00866548 vs
+.01034526 nMgy (ratio .83763). Descriptive only: tile windows,
+normalization and coverage differ from full aperture; no calibrated
+P0 subtraction or exclusion of either distance. Some matched sky
+power exceeds target, demonstrating need to characterize noise.
+No absolute amplitude, calibrated uncertainty, distance, upper
+limit or scientific adoption. Next recommended experiment: obtain
+exposure-bound clean noise controls, ideally original r CCD
+85140066/CCD3 (with mask, calibration, PSF and resampling operator)
+or verified same-exposure full-brick patches; validate held-out
+2D PSD including directional structure, apply same target mask/
+normalizer/operator to independent or spatially disjoint noise
+realizations, run null and both injected amplitudes with actual
+estimator. Account for unresolved contaminants and refit sensitivity.
+Avoid tuning frequency range based on this outcome. Do not claim
+a calibrated limit from this conditional pilot. Documentation only.
