@@ -51,14 +51,23 @@ def parse_archive_response(payload, fields):
     names = {}
     for field in fields:
         keys = [k for k in (field, "file:" + field) if k in header]
-        if len(keys) != 1:
-            raise ValueError("Missing or ambiguous NOIRLab header field: " + field)
-        names[field] = keys[0]
+        if not keys:
+            raise ValueError("Missing NOIRLab header field: " + field)
+        if len(keys) == 2 and header[keys[0]] != header[keys[1]]:
+            raise ValueError("Conflicting NOIRLab header aliases: " + field)
+        names[field] = keys
     rows = []
     for row in payload[1:]:
-        if not isinstance(row, dict) or any(k not in row for k in names.values()):
+        if not isinstance(row, dict):
             raise ValueError("Malformed NOIRLab data row")
-        rows.append({field: row[key] for field, key in names.items()})
+        normalized = {}
+        for field, keys in names.items():
+            if any(k not in row for k in keys):
+                raise ValueError("Missing NOIRLab row field: " + field)
+            if len(keys) == 2 and row[keys[0]] != row[keys[1]]:
+                raise ValueError("Conflicting NOIRLab row aliases: " + field)
+            normalized[field] = row[keys[0]]
+        rows.append(normalized)
     return rows
 
 

@@ -2343,3 +2343,24 @@ Legacy example:
 https://datalab.noirlab.edu/help/index.php?qa=762
 No actual archive query or downloaded CCD yet. Offline response parser
 tests added; new tests and live execution not yet observed.
+
+
+### NOIRLab real response: exact ls9 products confirmed in metadata
+
+ccd-r-acquisition.json, 11267 bytes, SHA256
+90e401dd510b20be665b0e6a0c7bca824b76504587a15bc036c17faf919e9764.
+Both current REST calls HTTP 200. archive_filename contains STEM:
+7 rows (raw, three ls9 and three v1 instcal products); original_filename
+contains STEM: 0 rows (original basename d7787.0035.fits).
+All 35 pairs of requested plain/file-qualified values in the 7 rows
+equal. Both headers declare both aliases with equal types. Prior parser
+incorrectly rejects this documented response shape. New parser accepts
+dual aliases only if header declarations and row values agree, fails
+closed on missing or conflicting values. Exact ls9 archive names and
+MD5s: ooi 645532de30170099d17fad8c7afffd3b;
+oow bedc9639e8661dcb843daa24d8278db2;
+ood 97541fcc676104ac14d3aac7c1b4cd15.
+No download yet. No evidence of FITS content or CP/DR11 calibration
+closure. Retain prior JSON and use a distinct new output path.
+Two offline regression tests added using real response structure.
+No change to numerical photometry or acquisition integrity gates.
