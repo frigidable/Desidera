@@ -1685,3 +1685,143 @@ Prioritize measured-support photometry and explicit
 model-dependent extrapolation, and independently constrain
 background/halo before a physical decomposition. No new
 numerical experiment or raw data modification in this increment.
+
+
+## Consolidated photometric audit — 2026-11-29
+
+Decision proposal, not science adoption. The reference is the distributed
+native replay with edge25, macroblock8 and parity0. All seven supplied
+current reports (baseline, injection, aperture transfer, coarse inventory,
+exhaustive inventory, mask review and structural comparison) were reopened.
+Stages A--G, original preflight and reference manifest are exactly equal
+in every file. Original eight input hashes are reported as matched.
+This audit recalculates saved numerical products; it does not rerun FITS.
+
+### Tier 1: observed common-support photometry
+
+Use signed ring fluxes after the explicitly frozen compact-source and
+fitted sky/stellar-halo corrections. No filling missing area, no profile
+extrapolation. Ring order 0--5,...,45--50 arcsec, band order g then r.
+69928 observed pixels out of 73799 rasterized in-frame pixels;
+94.75467147% in-frame cumulative coverage, not verified full containment.
+Extinction values remain historical comparison calibration
+Ag=.30534089167416095, Ar=.20568233679980039.
+
+At a=50 arcsec the sums are 197.58851424/316.82392594 nMgy.
+Summed covariance [[152.95396125,49.60842373],[49.60842373,747.50944258]]
+nMgy^2, sigma 12.36745573/27.34061891, correlation .14671237.
+Magnitude covariance approximately
+[[.00461834,.00093417],[.00093417,.00877868]] mag^2.
+All magnitude errors are first-order conditional propagation with
+the cross-band terms retained. No calibration or model-family
+uncertainty is included in this covariance.
+
+a (arcsec) | g0 +/- conditional | r0 +/- conditional | (g-r)0 +/- conditional | in-frame coverage
+---|---|---|---|---:
+30 | 16.974903 +/- .038285 | 16.535135 +/- .055522 | .439768 +/- .062603 | .969428
+35 | 16.785848 +/- .044767 | 16.351697 +/- .064358 | .434152 +/- .072737 | .971059
+40 | 16.632182 +/- .052877 | 16.211249 +/- .074808 | .420933 +/- .084944 | .972648
+45 | 16.537662 +/- .061243 | 16.111635 +/- .084498 | .426027 +/- .096743 | .962375
+50 | 16.455255 +/- .067958 | 16.042273 +/- .093695 | .412982 +/- .107372 | .947547
+
+Ring-mean surface brightness, using nominal native pixel area
+(.262 arcsec)^2, observed pixel counts, no area fill, no deprojection:
+
+ring arcsec | pixels | g flux nMgy | r flux nMgy | mu_g,0 | mu_r,0 | ring color
+---|---:|---:|---:|---:|---:|---:
+0--5 | 643 | 5.27017 | 9.22078 | 24.5021 | 23.9944 | .5077
+5--10 | 1913 | 14.94328 | 23.56015 | 24.5543 | 24.1597 | .3947
+10--15 | 3099 | 20.94024 | 34.70517 | 24.7118 | 24.2629 | .4489
+15--20 | 4449 | 25.44065 | 42.36787 | 24.8930 | 24.4389 | .4541
+20--25 | 5923 | 28.74661 | 46.33488 | 25.0711 | 24.6524 | .4186
+25--30 | 7533 | 27.09315 | 45.03206 | 25.3964 | 24.9444 | .4520
+30--35 | 9289 | 23.28762 | 37.03760 | 25.7883 | 25.3841 | .4041
+35--40 | 11140 | 22.15513 | 32.90272 | 26.0397 | 25.7100 | .3297
+40--45 | 12360 | 15.26981 | 26.05536 | 26.5566 | 26.0761 | .4805
+45--50 | 13579 | 14.44185 | 19.60734 | 26.7193 | 26.4869 | .2323
+
+Last ring conditional flux sigma 2.28730/4.51651 nMgy;
+ring color .23233 +/- .28171 mag. It contributes 7.309/6.189
+percent of the measured 50-arcsec cumulative flux. Growth curve
+has not reached a demonstrated plateau. Cumulative color change
+50 minus 30 arcsec = -.026786 +/- .052172 mag conditional,
+using the FULL cross-aperture covariance. No established gradient
+from this statistic; not a test of every possible radial color trend.
+
+### Tier 2: explicitly model-dependent reference
+
+Free Sersic 5--50 arcsec fit, common support and PSF operator,
+first ring excluded from training: g0/r0=16.31436/16.00413,
+color .31023, conditional sigma .10136/.12155/.14773.
+Model half-light semi-major axes 27.80159 +/- 1.46257,
+25.91282 +/- 1.34785 arcsec; n=.56684 +/- .03514,
+.49646 +/- .03272. All uncertainties condition on geometry,
+PSF, sky/halo hypothesis and C. chi2/dof=57.06655/12;
+working descriptive reference, not a calibrated adequate model.
+The 5--45 fit gives different totals, and its g holdout residual
+is +3.57184 nMgy with conditional sigma .88803.
+Pure exponential is disfavored on this conditional metric.
+The tested extended templates do not identify a physical component.
+Five of six two-component solutions hit bounds; no empirical total
+light bound. Do not adopt the full-model magnitude as measured flux.
+
+### Tier 3: systematic limitations and prior experiments
+
+Same ring-index hash in the earlier unguarded and edge25 native
+replays. Their g0/r0/color are 16.460539/15.948107/.512432 and
+16.453406/16.027602/.425803. The distributed reference is
+16.455255/16.042273/.412982. Differences are sensitivity to
+the background protocol, not independent estimates or 1-sigma
+systematics. In particular the unguarded solution has a documented
+edge defect and is not an equally plausible alternative.
+The guarded vs distributed difference is small in g and ~.01467
+mag in r, but does not establish an upper bound on background error.
+
+The historical publication-candidate and error-budget archives
+use different support, corrections and covariance, with a 60-arcsec
+aperture. Their historical scenario maxima (compact membership,
+geometry, PSF width, halo, estimator and C) are not directly
+transferable to this 50-arcsec reference. Do not quadrature-add
+them as independent calibrated errors. No matched-estimator
+DR9/DR11 comparison has been completed. The old ccd_audit.csv is
+empty and calibration manifest records CCD_TABLE_NOT_LOCAL.
+NEXP=1 is not proof of a common exposure identity across positions
+or bands. Historical E(B-V)=.09500338882, coefficients 3.214/2.165;
+assumed (not measured) independent ZP .02 mag and shared 10%
+E(B-V) error would give .07714/.09799/.11148 mag for the
+50-arcsec measured g/r/color, still not a complete error budget.
+Keep this illustrative calibration scenario separate from the
+primary conditional covariance.
+
+Differential injection: twelve completed trials on one real
+noise realization. Main-body signal loss <.015% on observed
+support; very extended scale50 n1 loss 5.43--5.49% g and
+8.26--8.54% r; differential 50-arcsec model total bias about
+-26--28%. Neither is a correction to the real galaxy or an
+upper limit; upstream coadd sky loss not tested.
+Small-scale empirical validation: 196 held matched tiles,
+25 complete 2x2 groups; 3 successful 10-arcsec folds and 1
+20-arcsec fold. No full-scale measured control. The only
+full-brick candidate region was not visually approved.
+No calibrated galaxy-scale coverage or physical halo detection.
+No claim of complete systematic uncertainty, total luminosity,
+global half-light radius independent of model, or robust
+stellar mass from a secure total color.
+
+### Manuscript decision
+
+Primary table: observed common-support flux, dereddened aperture
+magnitudes and color, conditional errors and in-frame coverage.
+Secondary table: descriptive single-Sersic model with explicit
+extrapolation, training interval and fit statistic. Outer model
+tests are sensitivity analysis, not adopted components. Retain
+the distinction between nominal pixel area, coverage and full
+geometrical containment. Photometric methodology/results can
+be drafted now. Do not mix old 60-arcsec figures or DR9 values
+with new 50-arcsec tables; regenerate final figures from the
+current native reference. For a secure total or physical outer
+component, obtain independent wider/deeper constraints on sky,
+stellar halo and exposure calibration. No more same-brick grid
+or profile-family searches by default. Keep DIAGNOSTIC_NOT_ADOPTED,
+covariance_calibrated=false and science_adopted=false.
+Documentation-only increment, no new FITS experiment.
