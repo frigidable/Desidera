@@ -2576,3 +2576,41 @@ and ideal sensitivity refined; if proceeding, use fixed source-mask
 catalog and empirical PSF validation then end-to-end null/injection
 tests, not just differential response. No science adoption, distance,
 limit or photometric changes. Documentation only.
+
+
+### PARSEC/COLIBRI population feasibility pipeline (before real grid)
+
+CMD 3.9 access from reviewer failed (HTTP502 and container DNS failure);
+no actual models retrieved yet. Request unmodified isochrone tables and
+separate official LFs, PARSEC1.2S + combined COLIBRI S37/S35/PR16,
+Kroupa, Av=0, SDSS AB proxy only, logAge 7--10.1 by .1,
+MH -2.2--0 by .2, 384 expected grid points. Official CMD help 3.8
+documents int_IMF differences as counts per initial solar mass and
+LF counts per bin per initial solar mass.
+https://stev.oapd.inaf.it/cmd_3.8/help.html
+https://stev.oapd.inaf.it/cmd_3.8/photsys.html
+No confirmed BASS filter option, no passband correction yet.
+New headless script reads original CMD isochrones, preserves input hash,
+rejects changed headers, noncontiguous SSPs, nonmonotonic IMF, invalid
+magnitudes and off-grid groups. Header token check not full parameter
+provenance; user should preserve submission settings. Counts from
+adjacent int_IMF differences, no invented endpoint mass contributions.
+Integrate L and L^2 analytically with magnitude linear in int_IMF;
+compare trapezoid and derived binned LF (.05/.025 mag, -15..20).
+Record omitted counts, errors, phase contribution and cross-phase
+intervals separately. Write derived .05 mag g/r LF NPZ plus JSON.
+No independent official LF comparison until original LF received.
+Compare to verified 25 arcsec gr color using full annular covariance,
+2sigma screen only (not calibrated inference). Quantitative SCORPIO-2
+age/MH/SFH constraints not available; no spectral prior or hard age cut.
+Explore young (<1 Gyr) + old (>=1 Gyr) mixtures with fixed initial mass
+fractions .001/.003/.01/.03/.1/.3/.5, combine moments before ratios.
+Recompute homogeneous Gaussian Fisher forecast with fitted constant
+white noise, frozen reports and actual CCD PSF, fixed and two labeled
+exploratory low-frequency ranges. Not a detection limit.
+Previous report-derived forecast: in fixed band P0 sqrt(F)=3
+requires Mbar_r <= -3.08453/-5.85259 for 4.5/16.1 Mpc;
+exploratory .02 coadd-equivalent lower cut -2.21426/-4.98232;
+all low frequencies except DC -1.86304/-4.63110, optimistic.
+No model results or distance adopted. Synthetic tests added, not yet
+run in user's environment. No changes to frozen photometry.
