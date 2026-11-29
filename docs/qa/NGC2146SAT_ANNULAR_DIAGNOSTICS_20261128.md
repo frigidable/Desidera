@@ -1989,3 +1989,56 @@ Fix via keys() and indexing; add targeted --catalogues-only and
 50MGC. Real mirror retry remains untested. PS1 deferred at user
 request. Next local inventory for existing Legacy z image, invvar,
 nexp and maskbits before deciding new downloads. No new science adoption.
+
+
+### External catalogues retry and z availability
+
+external-catalogues.zip, 77331 bytes, SHA256
+134b47ce4e2563f6bf50502d1b4bf4143925bb7d9ee36705f3ea1a28677fe904.
+ZIP CRC and each of five returned ECSV file hashes verified.
+Eight queries, no errors, five returned rows (LV 1, 50MGC 1,
+Gaia 77, AllWISE 138, 2MASS PSC 36); SGA, UDG, 2MASS XSC
+no returned rows, not proof of absence.
+2018MNRAS.479.4136K tablea1 row N2146sat: D=4.5 Mpc,
+T=-1, logMstar=7.42, logSFR_FUV=-4.37, logSFR_Halpha<-4.73,
+SB_B=25.7, theta1=-.48, thetaj=-1.96, no HI mass.
+2024AJ....167...31O tablea1 N2146sat: no PGC or NSA ID;
+FlLVG=1, FlLEDA=0, FlSGA=0, FlNSA=0, T=-1, early,
+Diam25=.754 arcmin, Ab=.353, E(B-V)=.0812, MB=-11.119,
+BLum=4.2e6, HRV/Vcmb=0.0 (not usable as verified measured
+velocity), no mass/color. zindD=4.5, error=.27, indicator=txt;
+bestDist=4.5, error=.265, method=Karachentsev. Same distance
+lineage, not independent confirmation. Texture distance
+is not a calibrated SBF measurement or a reliable 6% prior.
+Preserve both 4.5 and 16.1 Mpc scenarios, no adopted D.
+Current reported own spectroscopy Vh=929+/-30 km/s versus
+host NED 899 km/s motivates revisiting the historical distance;
+not a distance measurement by itself.
+Distance ratio squared 12.8005, DM difference 2.76795 mag.
+Forecast mbar_r ~27.21 versus 29.98 for current color.
+Both distances must be in SBF injection-recovery design.
+E(B-V) difference .0138034 from frozen .0950034; check
+SFD vs recalibrated reddening convention before changing
+coefficients. 50MGC Ab/EBV is not a direct independent dust
+measurement. No replacement of baseline extinction.
+Gaia DR3 1140666558459542272 (96.059514,77.952745), G=10.871017,
+parallax .4758+/-.0103 mas, PM=2.173 mas/yr, RUWE=.948,
+BP-RP=1.680020, aligns with the frozen bright-star anchor
+within a fraction of an arcsecond. Supports foreground nature;
+not a PSF or halo calibration. Nearest Gaia source
+1140666588522310400 at 12.846 arcsec, G=20.617239,
+parallax .2171+/-.7851 mas, no reliable foreground classification
+by parallax alone. 2MASS PSC nearest 54.63 arcsec, no XSC
+row. AllWISE J062415.56+775807.1 qph=AUUU, ccf=hh00,
+SNR W1/W2=12.3/1.8, ex=0. Direct halo contamination flags
+in both W1/W2; do not adopt point-source or aperture WISE flux
+as stellar SED. Official AllWISE documentation
+https://irsa.ipac.caltech.edu/data/WISE/docs/release/AllWISE/expsup/sec2_1a.html.
+User local inventory confirms z image/IVAR/NEXP and MASKBITS
+exist, no local CCD table shown (available in earlier archive).
+New opt-in L stage --z-feasibility preserves and verifies A--G;
+local z hashes and native WCS, per-ring retention/NEXP/flags
+and formal variances, preliminary far coverage only. No z
+flux, PSF, sky/halo fit or color. Threshold .9 is an exploratory
+coverage screen, not science acceptance. No downloads or
+modification of FITS. Real z execution/CI not yet confirmed.

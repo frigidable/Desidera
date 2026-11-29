@@ -605,6 +605,85 @@ def run_structural_comparison(stage, records, cov, initial, bounds, baseline):
     stage["all_models_executed"]=all(r.get("success") for rows in stage["models"].values() for r in rows.values())
 
 
+def run_z_feasibility(stage, root, manifest, pre, frames, records, archived):
+    """Check new z data against the exact current g/r support, without flux adoption."""
+    from lsbpipe.photometry.native_annular_diagnostic import numeric_sha256
+    from lsbpipe.survey import LEGACY_BITS, maskbits_to_uint
+    stage.update(status="RUNNING",scope="Z_COVERAGE_AND_FORMAL_IVAR_ONLY",
+                 science_adopted=False,covariance_calibrated=False,
+                 flux_measured=False,files={})
+    ring=np.asarray(records[0]["ring_index"])
+    np.testing.assert_array_equal(ring,records[1]["ring_index"])
+    use=ring>=0
+    n=np.bincount(ring[use],minlength=10)
+    if n.sum()!=69928 or np.any(n<=0):
+        raise ValueError("Unexpected current target support")
+    base=root/"dr11/north/coadd/096/0965p780"
+    arrays={}
+    for kind in ("image","invvar","nexp"):
+        path=base/f"legacysurvey-0965p780-{kind}-z.fits.fz"
+        h=hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda:stream.read(1024*1024),b""):
+                h.update(block)
+        img,wcs,unit=read_window(path,manifest["window_xyxy"],kind=kind)
+        diff=max_wcs_difference(wcs,frames[0].wcs,ring.shape)
+        if img.shape!=ring.shape or not np.isfinite(diff) or diff>1e-5:
+            raise ValueError("z grid does not match verified g/r: "+kind)
+        stage["files"][kind]=dict(path=str(path),sha256=h.hexdigest(),
+            bytes=path.stat().st_size,BUNIT=unit,wcs_max_separation_arcsec=diff,
+            identity="LOCALLY_HASHED_NOT_HISTORICALLY_VERIFIED")
+        arrays[kind]=img
+    frame=NativeBandFrame(arrays["image"],arrays["invvar"],arrays["nexp"],
+        frames[0].maskbits,frames[0].wcs,release="dr11",region="north",
+        brick="0965p780",band="z",source_evidence={
+            "local_sha256":{k:r["sha256"] for k,r in stage["files"].items()}})
+    bits=maskbits_to_uint(frame.maskbits)
+    failures={"nonfinite_image":~np.isfinite(arrays["image"]),
+              "bad_ivar":~np.isfinite(arrays["invvar"])|(arrays["invvar"]<=0),
+              "no_exposure":~np.isfinite(arrays["nexp"])|(arrays["nexp"]<=0)}
+    for name in ("NPRIMARY","SATUR_Z","ALLMASK_Z","BRIGHT","MEDIUM","BAILOUT"):
+        failures[name]=(bits & (1<<LEGACY_BITS[name]))!=0
+    valid=frame.valid & ~failures["no_exposure"] & ~failures["NPRIMARY"]
+    matched=use & valid
+    kept=np.bincount(ring[matched],minlength=10)
+    frac=kept/n
+    exp=arrays["nexp"]
+    def census(mask):
+        v,c=np.unique(exp[mask&np.isfinite(exp)],return_counts=True)
+        return {str(float(i)):int(j) for i,j in zip(v,c)}
+    common_sky=np.asarray(archived["g_sky_safe"],bool)&np.asarray(archived["r_sky_safe"],bool)
+    # Existing g/r veto is a conservative preliminary screen, not a z sky fit.
+    sky=frames[0].wcs.pixel_to_world(*manifest["source_xy"]).icrs
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    galaxy=SkyCoord(*manifest["anchor_icrs"],unit=u.deg,frame="icrs")
+    y,x=np.indices(ring.shape)
+    world=frame.wcs.pixel_to_world(x,y).icrs
+    far=common_sky & valid & (sky.separation(world).arcsec>=130) & (
+        galaxy.separation(world).arcsec>=90) & (
+        x<ring.shape[1]-25/manifest["pixel_scale_arcsec"])
+    stage.update(status="MEASURED",target_ring_counts=n,
+        grz_candidate_ring_counts=kept,ring_retention=frac,
+        total_retention=float(kept.sum()/n.sum()),
+        candidate_support_sha256=numeric_sha256(np.where(matched,ring,-1)),
+        gr_reference_support_sha256=numeric_sha256(ring),
+        z_native_input_sha256=frame.native_input_sha256,
+        target_nexp_census=census(use),matched_nexp_census=census(matched),
+        per_ring_nexp_census=[census(use&(ring==i)) for i in range(10)],
+        target_flag_counts={k:np.bincount(ring[use&v],minlength=10)
+                            for k,v in failures.items()},
+        z_formal_ring_variances_nMgy2=np.bincount(ring[matched],
+            weights=1/arrays["invvar"][matched].astype(float),minlength=10),
+        far_candidate_pixels=int(far.sum()),far_candidate_nexp_census=census(far),
+        minimum_ring_gate=.9,
+        coverage_gate="GEOMETRY_REVIEW_REQUIRED" if np.all(frac>=.9)
+                      else "INSUFFICIENT_MATCHED_SUPPORT",
+        z_psf_reviewed=False,z_compact_model_reviewed=False,
+        z_sky_halo_reviewed=False,
+        note="Existing g/r support only; no z correction, no model fill, no colors.")
+
+
 def run(args,report):
     stages=report["stages"]
     print("Checking original files and exact archived reference...",flush=True)
@@ -823,7 +902,13 @@ def run(args,report):
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
-    if args.structural_comparison:
+    if args.z_feasibility:
+        report["baseline_complete"]=True
+        stage=stages["L_z_feasibility"]={"status":"RUNNING"}
+        stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
+        run_z_feasibility(stage,args.data_root,m,pre,frames,rec2,a)
+        report["complete"]=True
+    elif args.structural_comparison:
         report["baseline_complete"]=True
         stage=stages["K_structural_comparison"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
@@ -877,6 +962,8 @@ def main():
         help="Verified exhaustive inventory; render its frozen control placement")
     p.add_argument("--review-image",type=Path,
         help="New PNG path for native FITS mask review")
+    p.add_argument("--z-feasibility",action="store_true",
+        help="Check local z native support and IVAR against verified g/r; no new photometry")
     p.add_argument("--structural-comparison",action="store_true",
         help="Compare fixed-index and extended-template hypotheses under the frozen conditional C")
     p.add_argument("--baseline-report",type=Path,
@@ -894,9 +981,9 @@ def main():
             p.error("Review PNG and JSON must use different paths")
     if args.inventory_report is not None and not args.full_brick_inventory:
         p.error("Inventory report requires --full-brick-inventory")
-    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory,args.structural_comparison))>1:
+    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory,args.structural_comparison,args.z_feasibility))>1:
         p.error("Choose one experiment per report")
-    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory or args.structural_comparison:
+    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory or args.structural_comparison or args.z_feasibility:
         if (args.baseline_report is None or args.background_right_edge_arcsec!=25.
                 or args.calibration_macroblock_tiles!=8 or args.calibration_parity!=0):
             p.error("Experiment requires the verified baseline, edge25, macroblock8, parity0")
@@ -907,6 +994,7 @@ def main():
     report={"status":STATUS,"scope":("REAL_NATIVE_DIFFERENTIAL_INJECTION"
             if args.differential_injection else "REAL_NATIVE_APERTURE_TRANSFER" if args.aperture_transfer
             else "REAL_NATIVE_FULL_BRICK_INVENTORY" if args.full_brick_inventory
+            else "REAL_NATIVE_Z_FEASIBILITY" if args.z_feasibility
             else "REAL_NATIVE_STRUCTURAL_COMPARISON" if args.structural_comparison
             else "REAL_NATIVE_FITS_STAGED_COMPARISON"),
             "complete":False,"covariance_calibrated":False,"science_adopted":False,"stages":{}}
