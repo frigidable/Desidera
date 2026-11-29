@@ -184,7 +184,7 @@ def prepare_native_annuli(frame, scene, geometry, *, anchor_icrs, ring_edges,
 
 def fit_common_support_sersic(records, covariance, *, band_order,
                               covariance_source, train_rings, test_rings,
-                              initial, bounds):
+                              initial, bounds, fixed_index=None, outer_scale_arcsec=None):
     """Joint conditional fit on explicitly common support, never science adoption.
 
     Records are ordered by band_order, which also specifies covariance block
@@ -224,11 +224,49 @@ def fit_common_support_sersic(records, covariance, *, band_order,
     if p.shape!=(3*len(bands),):
         raise ValueError("Three log parameters per ordered band required")
     d=np.concatenate([rec["observed_flux_nMgy"] for rec in records])
+    # The historical free-Sersic parameter order is preserved exactly.
+    # Fixed-index alternatives use two log parameters per band.
+    # Outer-template alternatives append a linear nonnegative I0 per band
+    # in units of the initial core I0 (fixed for the entire fit).
+    alternative=fixed_index is not None or outer_scale_arcsec is not None
+    if fixed_index is not None and outer_scale_arcsec is not None:
+        raise ValueError("Choose a fixed-index or outer-template alternative")
+    if alternative:
+        lo,hi=map(lambda v:np.asarray(v,dtype=float),bounds)
+        if lo.shape!=p.shape or hi.shape!=p.shape:
+            raise ValueError("Expected explicit per-parameter bounds")
+    nband=len(bands)
+    amp_unit=None
+    if fixed_index is not None:
+        if not np.isfinite(fixed_index) or fixed_index<=0:
+            raise ValueError("Positive fixed index required")
+        idx=np.arange(nband)*3+2
+        if np.any(np.log(fixed_index)<lo[idx]) or np.any(np.log(fixed_index)>hi[idx]):
+            raise ValueError("Fixed index outside original bounds")
+        keep=np.ones(p.size,dtype=bool); keep[idx]=False
+        p=p[keep]; bounds=(lo[keep],hi[keep])
+    if outer_scale_arcsec is not None:
+        if not np.isfinite(outer_scale_arcsec) or outer_scale_arcsec<=0:
+            raise ValueError("Positive outer template scale required")
+        amp_unit=np.exp(p[::3])
+        cap=np.exp(hi[::3])/amp_unit
+        p=np.r_[p,np.minimum(.01,cap/2)]
+        bounds=(np.r_[lo,np.zeros(nband)],np.r_[hi,cap])
+    def components(z,i):
+        if fixed_index is not None:
+            amp,re=np.exp(z[2*i:2*i+2])
+            return amp,re,float(fixed_index),0.
+        amp,re,idx=np.exp(z[3*i:3*i+3])
+        ext=0. if amp_unit is None else float(z[3*nband+i]*amp_unit[i])
+        return amp,re,idx,ext
     def predictor(z):
         result=[]
         for i,rec in enumerate(records):
-            amp,re,idx=np.exp(z[3*i:3*i+3])
-            profile=sersic_intensity(rec["radial_nodes_arcsec"],amp,re,idx)
+            amp,re,idx,ext=components(z,i)
+            radius=rec["radial_nodes_arcsec"]
+            profile=sersic_intensity(radius,amp,re,idx)
+            if amp_unit is not None:
+                profile=profile+ext*sersic_intensity(radius,1.,outer_scale_arcsec,1.)
             result.append(rec["operator"]@profile)
         return np.concatenate(result)
     train=np.tile(tr,len(bands))
@@ -243,6 +281,17 @@ def fit_common_support_sersic(records, covariance, *, band_order,
     result["model_extrapolations"]=None
     result["holdout"]=None
     result["full_geometry_containment_verified"]=False
+    if alternative:
+        result["fixed_index"]=fixed_index
+        result["outer_scale_arcsec"]=outer_scale_arcsec
+        result["outer_index"]=1. if amp_unit is not None else None
+        result["outer_amplitude_unit_nMgy_per_pixel"]=amp_unit
+        result["parameter_order"]=(
+            [f"{b}_{q}" for b in bands for q in ("log_I0","log_scale")]
+            if fixed_index is not None else
+            [f"{b}_{q}" for b in bands for q in ("log_I0","log_scale","log_n")]
+            +[f"{b}_outer_I0_in_fixed_units" for b in bands])
+        result["raw_holdout_residual_nMgy"]=(d-result["prediction"])[test]
     if not result["success"]:
         return result
     z=result["parameters"]
@@ -251,9 +300,20 @@ def fit_common_support_sersic(records, covariance, *, band_order,
                            geo["transition_start"],geo["transition_end"])
     models={}
     for i,(rec,b) in enumerate(zip(records,bands)):
-        amp,re,idx=np.exp(z[3*i:3*i+3])
+        amp,re,idx,ext=components(z,i)
         models[b]=sersic_model_total(geometry,amp/rec["pixel_area_arcsec2"],re,idx)
         models[b]["index"]=float(idx)
+        if amp_unit is not None:
+            core=models[b]
+            outer=None if ext<=0 else sersic_model_total(
+                geometry,ext/rec["pixel_area_arcsec2"],outer_scale_arcsec,1.)
+            outer_total=0. if outer is None else outer["model_total"]
+            total=core["model_total"]+outer_total
+            models[b]={"status":STATUS,"kind":"UNTRUNCATED_TWO_TEMPLATE_EXTRAPOLATION",
+                       "model_total":total,"core":core,"outer":outer,
+                       "outer_total_fraction":outer_total/total,
+                       "outer_I0_nMgy_per_pixel":ext,
+                       "outer_scale_larger_than_core":bool(outer_scale_arcsec>re)}
     result["model_extrapolations"]=models
     if test.any() and result["conditional_parameter_covariance"] is not None:
         eps=1e-5
@@ -321,7 +381,8 @@ def common_native_validity(frames, scenes):
 
 
 def fit_native_covariance_sersic(records, covariance_result, *, train_rings,
-                                 test_rings, initial, bounds):
+                                 test_rings, initial, bounds,
+                                 fixed_index=None, outer_scale_arcsec=None):
     """Fit only the records bound to a native conditional covariance result."""
     records=tuple(records)
     if (covariance_result.get("status")!=STATUS
@@ -332,7 +393,8 @@ def fit_native_covariance_sersic(records, covariance_result, *, train_rings,
     result=fit_common_support_sersic(records,covariance_result["covariance"],
         band_order=covariance_result["band_order"],
         covariance_source="ADDITIVE_COHERENT_TILE_AND_INDEPENDENT_IVAR",
-        train_rings=train_rings,test_rings=test_rings,initial=initial,bounds=bounds)
+        train_rings=train_rings,test_rings=test_rings,initial=initial,bounds=bounds,
+        fixed_index=fixed_index,outer_scale_arcsec=outer_scale_arcsec)
     result["covariance_hypothesis"]={
         "model":covariance_result["covariance_model"],
         "length_arcsec":covariance_result["length_arcsec"],

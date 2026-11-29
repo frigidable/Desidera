@@ -554,6 +554,57 @@ def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes, *, i
             raise
 
 
+def run_structural_comparison(stage, records, cov, initial, bounds, baseline):
+    """Predeclared model hypotheses on identical observed support and C."""
+    stage.update(status="RUNNING",covariance_calibrated=False,science_adopted=False,
+                 comparison="CONDITIONAL_GLS_SAME_SUPPORT",
+                 outer_scale_convention="SERSIC_SCALE_RADIUS_NOT_EXPONENTIAL_EFOLDING",
+                 outer_scales_arcsec=[35.,50.,70.],outer_index=1.,
+                 calibrated_model_significance=False,models={})
+    specs=[("sersic",{}),("gaussian",{"fixed_index":.5}),
+           ("exponential",{"fixed_index":1.})]+[
+           (f"sersic_plus_exp_{int(scale)}",{"outer_scale_arcsec":scale})
+           for scale in (35.,50.,70.)]
+    for limit in (45,50):
+        rows=stage["models"][str(limit)]={}
+        tr=(np.arange(1,11)*5<=limit)&(np.arange(10)>0)
+        te=np.arange(1,11)*5>limit
+        data=np.concatenate([r["observed_flux_nMgy"] for r in records])
+        for name,kwargs in specs:
+            try:
+                fit=fit_native_covariance_sersic(records,cov,train_rings=tr,test_rings=te,
+                         initial=initial,bounds=bounds,**kwargs)
+                row={k:fit[k] for k in ("success","boundary","rank","chi2","dof","parameters",
+                    "prediction","conditional_parameter_covariance","model_extrapolations","holdout",
+                    "record_sha256","covariance_sha256")}
+                row.update(hypothesis=kwargs,n_parameters=len(fit["parameters"]),
+                           residual_nMgy=(data-fit["prediction"]).reshape(2,10),
+                           raw_holdout_residual_nMgy=(data-fit["prediction"])[np.tile(te,2)])
+                for key in ("parameter_order","outer_amplitude_unit_nMgy_per_pixel"):
+                    if key in fit:
+                        row[key]=fit[key]
+                rows[name]=row
+                if name=="sersic":
+                    prior=baseline[str(limit)]
+                    np.testing.assert_allclose(fit["parameters"],prior["parameters"],rtol=1e-10,atol=1e-12)
+                    np.testing.assert_allclose(fit["chi2"],prior["chi2"],rtol=1e-10,atol=1e-12)
+                if not fit["success"]:
+                    row["fit_status"]="FAILED"
+                elif fit["boundary"] or fit["conditional_parameter_covariance"] is None:
+                    row["fit_status"]="BOUNDARY_OR_RANK_LIMIT"
+                else:
+                    row["fit_status"]="INTERIOR_CONDITIONAL"
+            except Exception as exc:
+                if name=="sersic":
+                    raise
+                rows[name]={"fit_status":"BLOCKED","reason":str(exc),"hypothesis":kwargs}
+        for name,row in rows.items():
+            if row.get("success"):
+                row["delta_chi2_sersic_minus_model"]=rows["sersic"]["chi2"]-row["chi2"]
+    stage["status"]="CONDITIONAL"
+    stage["all_models_executed"]=all(r.get("success") for rows in stage["models"].values() for r in rows.values())
+
+
 def run(args,report):
     stages=report["stages"]
     print("Checking original files and exact archived reference...",flush=True)
@@ -772,7 +823,13 @@ def run(args,report):
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
-    if args.full_brick_inventory:
+    if args.structural_comparison:
+        report["baseline_complete"]=True
+        stage=stages["K_structural_comparison"]={"status":"RUNNING"}
+        stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
+        run_structural_comparison(stage,rec2,cov,initial,bounds,stages["G_new_gls"])
+        report["complete"]=stage["all_models_executed"]
+    elif args.full_brick_inventory:
         report["baseline_complete"]=True
         stage=stages["J_full_brick_inventory"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
@@ -820,6 +877,8 @@ def main():
         help="Verified exhaustive inventory; render its frozen control placement")
     p.add_argument("--review-image",type=Path,
         help="New PNG path for native FITS mask review")
+    p.add_argument("--structural-comparison",action="store_true",
+        help="Compare fixed-index and extended-template hypotheses under the frozen conditional C")
     p.add_argument("--baseline-report",type=Path,
         help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
@@ -835,9 +894,9 @@ def main():
             p.error("Review PNG and JSON must use different paths")
     if args.inventory_report is not None and not args.full_brick_inventory:
         p.error("Inventory report requires --full-brick-inventory")
-    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory))>1:
+    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory,args.structural_comparison))>1:
         p.error("Choose one experiment per report")
-    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory:
+    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory or args.structural_comparison:
         if (args.baseline_report is None or args.background_right_edge_arcsec!=25.
                 or args.calibration_macroblock_tiles!=8 or args.calibration_parity!=0):
             p.error("Experiment requires the verified baseline, edge25, macroblock8, parity0")
@@ -848,6 +907,7 @@ def main():
     report={"status":STATUS,"scope":("REAL_NATIVE_DIFFERENTIAL_INJECTION"
             if args.differential_injection else "REAL_NATIVE_APERTURE_TRANSFER" if args.aperture_transfer
             else "REAL_NATIVE_FULL_BRICK_INVENTORY" if args.full_brick_inventory
+            else "REAL_NATIVE_STRUCTURAL_COMPARISON" if args.structural_comparison
             else "REAL_NATIVE_FITS_STAGED_COMPARISON"),
             "complete":False,"covariance_calibrated":False,"science_adopted":False,"stages":{}}
     try:

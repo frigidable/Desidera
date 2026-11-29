@@ -1555,3 +1555,40 @@ If visually acceptable, a single control can be measured as an
 explicitly limited transfer test; further independent sky
 coverage is needed for larger-sample calibration. Target sky/halo
 uncertainty remains separate. No adjacent bricks downloaded.
+
+
+### Native control mask review: clean aperture not approved
+
+Review JSON SHA256 4d5e4d83483c19db0d01559ac3c0c5d5d1b5e205cda2ce0545f6703824faca49.
+All original inputs MATCH; A--G identical to the exhaustive
+reference, and J without mask_review equals J of the exhaustive
+report without integer_translation_inventory. Counts, IVAR and
+normalized ratios exactly match best_position; independent ratio
+recalculation agrees. Retained 65100/69928; minimum .907739280499.
+Only 58 further lost pixels allowed in 25--30 arcsec ring.
+Crop [1271,1574,1987,2266], bbox midpoint ICRS
+(96.5730427666055,78.00873275067839).
+Support SHA256 9391954fc64dfbf0f2c2d3f2261c87de02b63c634168031610537b992e6d1045.
+Original PNG hash recorded as 8d4baefe215ea8ff4bf366e13b9712516a8dbd1500b243d4a133310561953d0b.
+Uploaded display PNG 2048x1280 hash 98b7c0f9beb2bfc98bc83b46605deb74ca8301c84e04c591a52e73ae4c8a4745,
+not byte-identical; likely upload conversion, not proven.
+Visual review of supplied display shows faint horizontal structures
+especially in deep g, and nearby bright sources / possible wings.
+Nature and amplitude of these structures not quantified. Not
+approved as a clean control, not a claim that every one of 89
+overlapping translations fails a new quantitative mask.
+No control flux measured; no automatic extra masking or
+position tuning. Full-brick catalogue inventory complete,
+galaxy-scale empirical calibration remains blocked.
+CI 9877ae7 both workflows success (46206677067,46206676985).
+Stop same-brick search for now; no adjacent data download.
+Proceed with conditional structural comparison on verified target
+support and unchanged C: free Sersic, fixed n=.5, fixed n=1, and
+free Sersic plus nonnegative exponential templates with fixed
+Sersic scale radii 35/50/70 arcsec (not e-folding lengths).
+Fit separately per band within the joint g/r covariance, 5--45
+and 5--50 arcsec training. Same PSF operator, no area fill.
+Outer template shape grid is exploratory, not a calibrated
+likelihood-ratio test; zero amplitude boundary, weak
+identifiability and model extrapolation must be reported.
+No science adoption. No model selection from uncalibrated p-values.

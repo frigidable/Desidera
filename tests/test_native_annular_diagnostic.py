@@ -71,6 +71,25 @@ def test_native_joint_workflow_on_synthetic_frames(tmp_path):
     assert fit["holdout"]["chi2"]<.001
     assert fit["model_extrapolations"]["g"]["kind"]=="UNTRUNCATED_MODEL_EXTRAPOLATION"
     assert not fit["covariance_calibrated"]
+    options=dict(band_order=("g","r"),covariance_source="synthetic conditional covariance",
+                 train_rings=train,test_rings=~train,initial=np.log([.05,4.,.7,.08,5.,.6]),
+                 bounds=(np.log([.001,1.,.3]*2),np.log([1.,20.,2.]*2)))
+    for n in (.5,1.):
+        fixed=fit_common_support_sersic(records,np.eye(12)*.0004,**options,fixed_index=n)
+        assert fixed["success"] and fixed["parameters"].shape==(4,)
+        assert fixed["dof"]==6 and fixed["chi2"]>=fit["chi2"]-1e-8
+        assert fixed["model_extrapolations"]["g"]["index"]==n
+        assert not fixed["covariance_calibrated"]
+    ext=fit_common_support_sersic(records,np.eye(12)*.0004,**options,outer_scale_arcsec=12.)
+    assert ext["success"] and ext["parameters"].shape==(8,)
+    assert ext["dof"]==2 and ext["chi2"]<=fit["chi2"]+1e-6
+    assert np.all(ext["parameters"][-2:]>=0)
+    for i,b in enumerate(("g","r")):
+        row=ext["model_extrapolations"][b]
+        amp,re,idx=np.exp(ext["parameters"][3*i:3*i+3])
+        profile=sersic_intensity(records[i]["radial_nodes_arcsec"],amp,re,idx)
+        profile+=row["outer_I0_nMgy_per_pixel"]*sersic_intensity(records[i]["radial_nodes_arcsec"],1.,12.,1.)
+        np.testing.assert_allclose(ext["prediction"][i*6:(i+1)*6],records[i]["operator"]@profile)
     from lsbpipe.photometry.asymptotic_diagnostic import asymptotic_flux_diagnostic
     asym=asymptotic_flux_diagnostic(records,np.eye(12)*.0004,fit,
         aperture_count=6,plateau_inner_count=5,
