@@ -33,11 +33,9 @@ def codes(dq):
 
 
 def cal_candidates(kind):
-    directory, merged = {"psfex":("psfex","psfex-merged"),
-                         "sky":("sky","splinesky-merged")}[kind]
-    name = "90prime-"+EXP+".fits"
-    return [ROOT+directory+"/90prime/"+prefix+EXP[:5]+"/"+name
-            for prefix in ("",merged+"/")]
+    suffix = {"psfex":"psfex","sky":"splinesky"}[kind]
+    return [ROOT+kind+"/90prime/CP/V2.3/CP20170202/"
+            +"ksb_170203_024901_ooi_r_ls9-"+suffix+".fits"]
 
 
 def inspect_calibration(raw):
@@ -61,6 +59,25 @@ def inspect_calibration(raw):
                             v=t[names[k]][j]
                             if np.ndim(v)==0:
                                 meta[k]=str(v).strip()
+                    # Report the actual table schema and selected row payload
+                    # summaries without assuming a PSFEx/SplineSky layout.
+                    scalars={}
+                    arrays={}
+                    for name in t.names:
+                        v=np.asarray(t[name][j])
+                        if v.ndim==0:
+                            scalars[name]=str(v.item()).strip()
+                        else:
+                            summary={"shape":list(v.shape),"dtype":str(v.dtype)}
+                            if v.dtype.kind in "iuf":
+                                finite=np.isfinite(v)
+                                summary["finite_count"]=int(finite.sum())
+                                if finite.any():
+                                    summary.update(min=float(v[finite].min()),
+                                                   max=float(v[finite].max()))
+                            arrays[name]=summary
+                    meta.update(row_index=int(j),scalar_columns=scalars,
+                                array_columns=arrays)
                     entry["matches"].append(meta)
             tables.append(entry)
     return tables
@@ -166,13 +183,35 @@ def main():
     p.add_argument("--output",required=True,type=Path)
     p.add_argument("--fetch-calibrations",action="store_true",
                    help="Probe and save only uniquely matching calibration table files")
+    p.add_argument("--calibrations-only",action="store_true",
+                   help="Verify original input hashes and fetch calibrations without recomputing CCD statistics")
     args=p.parse_args()
+    if args.calibrations_only and not args.fetch_calibrations:
+        p.error("--calibrations-only requires --fetch-calibrations")
     if args.output.exists() or not args.output.parent.is_dir():
         p.error("Use a new output in an existing directory")
     raw=args.acquisition.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=ACQ_SHA:
         raise ValueError("Acquisition reference digest mismatch")
     acq=json.loads(raw)
+    if args.calibrations_only:
+        for kind,name in NAMES.items():
+            path=args.data_root/name
+            ref=acq["products"][kind]
+            if digest(path)!=ref["inspection"]["sha256"] or digest(path,"md5")!=ref["md5"]:
+                raise ValueError("CCD product digest mismatch: "+kind)
+        out=dict(schema="desidera.ngc2146sat-ccd-calibration-acquisition/1",
+                 status="REVIEW_REQUIRED",science_adopted=False,
+                 distance_measured=False,covariance_calibrated=False,
+                 acquisition_sha256=ACQ_SHA,ccd=acq["ccd"],
+                 original_ccd_hashes_match=True,
+                 calibration_versions_validated=False,
+                 calibration_models_evaluated=False,
+                 calibrations=probe_calibrations(args.data_root,True))
+        with args.output.open("x",encoding="utf-8") as f:
+            json.dump(out,f,indent=2,ensure_ascii=False,allow_nan=False)
+        print(args.output)
+        return
     arrays={}; headers={}; wcs_strings={}
     for kind,name in NAMES.items():
         path=args.data_root/name

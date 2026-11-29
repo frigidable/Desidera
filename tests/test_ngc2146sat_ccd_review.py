@@ -7,10 +7,11 @@ from review_ngc2146sat_ccd import codes,quantiles,cal_candidates,tile_diagnostic
 
 
 def test_candidate_paths_are_explicit():
-    for kind in ("psfex","sky"):
-        urls=cal_candidates(kind)
-        assert len(set(urls))==2
-        assert all(u.endswith("/77870/90prime-77870035.fits") for u in urls)
+    base="https://portal.nersc.gov/cfs/cosmo/data/legacysurvey/dr11/calib/"
+    for kind,suffix in (("psfex","psfex"),("sky","splinesky")):
+        assert cal_candidates(kind)==[
+            base+kind+"/90prime/CP/V2.3/CP20170202/"
+            +"ksb_170203_024901_ooi_r_ls9-"+suffix+".fits"]
 
 
 def test_codes_and_empty_quantiles():
@@ -30,3 +31,25 @@ def test_tile_inventory_uses_dq_and_guards():
     assert .9<rows[0]["normalized_mad"]<1.1
     dq[100,100]=1
     assert tile_diagnostics(im,iv,dq,center,center,.45)==[]
+
+
+def test_calibration_table_inventory():
+    import io
+    from astropy.io import fits
+    from review_ngc2146sat_ccd import inspect_calibration
+    cols=[
+        fits.Column(name="expnum",format="K",array=[77870035,77870035,1]),
+        fits.Column(name="ccdname",format="8A",array=["ccd2"," CCD3","CCD3"]),
+        fits.Column(name="version",format="16A",array=["v","v","v"]),
+        fits.Column(name="model",format="3E",array=[[1,2,3],[4,5,6],[7,8,9]])
+    ]
+    buf=io.BytesIO()
+    fits.HDUList([fits.PrimaryHDU(),fits.BinTableHDU.from_columns(cols)]).writeto(buf)
+    tables=inspect_calibration(buf.getvalue())
+    assert len(tables)==1
+    assert len(tables[0]["matches"])==1
+    row=tables[0]["matches"][0]
+    assert row["row_index"]==1
+    assert row["array_columns"]["model"]["shape"]==[3]
+    assert row["array_columns"]["model"]["min"]==4
+    assert row["array_columns"]["model"]["max"]==6

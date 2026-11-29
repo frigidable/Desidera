@@ -2458,3 +2458,20 @@ resampling if independently calibrated PSF, sky, source mask,
 noise and signal-transfer model are validated. Same photons as
 coadd; no independent observation. No distance or limit adopted.
 Documentation only.
+
+
+### Confirmed calibration directory entries
+
+User's NERSC directory listing confirmed both exact filenames under
+calib/{psfex,sky}/90prime/CP/V2.3/CP20170202/:
+ksb_170203_024901_ooi_r_ls9-psfex.fits and
+ksb_170203_024901_ooi_r_ls9-splinesky.fits, respectively.
+Previous exposure-number candidates replaced with these observed paths.
+New --calibrations-only option requires --fetch-calibrations; checks
+original CCD SHA256 and MD5 against frozen acquisition report without
+rerunning tile inventory. Existing unique CCD-row and no-overwrite
+gates retained. Report scalar columns and array shape, dtype and finite
+range of selected row to guide later model evaluation. No assumption
+that filename or row identity establishes calibration version closure.
+No local calibration bytes received or evaluated yet.
+New tests not yet run. No changes to frozen numerical photometry.
