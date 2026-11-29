@@ -605,7 +605,7 @@ def run_structural_comparison(stage, records, cov, initial, bounds, baseline):
     stage["all_models_executed"]=all(r.get("success") for rows in stage["models"].values() for r in rows.values())
 
 
-def run_z_feasibility(stage, root, manifest, pre, frames, records, archived, *, review_report=None, review_image=None):
+def run_z_feasibility(stage, root, manifest, pre, frames, records, archived, *, review_report=None, review_image=None, rescue_report=None):
     """Check new z data against the exact current g/r support, without flux adoption."""
     from lsbpipe.photometry.native_annular_diagnostic import numeric_sha256
     from lsbpipe.survey import LEGACY_BITS, maskbits_to_uint
@@ -690,6 +690,153 @@ def run_z_feasibility(stage, root, manifest, pre, frames, records, archived, *, 
         if not old["complete"] or serialize(stage)!=old["stages"]["L_z_feasibility"]:
             raise ValueError("Reconstructed z feasibility differs from verified reference")
         run_z_review(stage,root,manifest,pre,frame,ring,matched,far,frames,review_image)
+
+    if rescue_report is not None:
+        raw=rescue_report.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!="4192d4ef878b52f989f83e9f8782cdf2dcb98f504890e279011e49dc81b46f2a":
+            raise ValueError("z review reference digest mismatch")
+        old=json.loads(raw)
+        old_l=dict(old["stages"]["L_z_feasibility"])
+        review=old_l.pop("z_review")
+        if not old["complete"] or serialize(stage)!=old_l:
+            raise ValueError("z coverage changed since reviewed experiment")
+        run_z_psf_rescue(stage,root,manifest,pre,frame,review)
+
+
+def run_z_psf_rescue(stage,root,manifest,pre,frame,review):
+    """One alternative PSF model; full-brick candidate inventory, no flux fit."""
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
+    from lsbpipe.photometry.psf_empirical import (
+        PSF0Config,PSF0QualityError,build_empirical_coadd_psf)
+    from lsbpipe.photometry.contracts import NativeBandFrame
+    from lsbpipe.survey import LEGACY_BITS,maskbits_to_uint
+    out=stage["z_psf_rescue"]={"status":"RUNNING",
+        "reference_review_sha256":"4192d4ef878b52f989f83e9f8782cdf2dcb98f504890e279011e49dc81b46f2a",
+        "science_adopted":False,"covariance_calibrated":False,
+        "flux_measured":False,"psf_wings_validated":False,
+        "spatial_transfer_validated":False,
+        "model_selection_holdouts_previously_examined":True}
+    anchor=tuple(manifest["anchor_icrs"])
+    gal=SkyCoord(*anchor,unit=u.deg,frame="icrs")
+    star=frame.wcs.pixel_to_world(*manifest["source_xy"]).icrs
+    scale=manifest["pixel_scale_arcsec"]
+    hashes={k:r["sha256"] for k,r in stage["files"].items()}
+    hashes["maskbits"]=pre["files"]["maskbits"]["actual_sha256"]
+    evidence={"local_hashes":hashes,
+              "hash_provenance":"LOCAL_SHA256_NOT_REMOTE_AUTHENTICITY"}
+    def matcher_for(f):
+        m=read_native_tractor_gaia(root,release="dr11",region="north",
+            brick="0965p780",frame=f,include_nonprimary=True)
+        if m.source_sha256!=pre["files"]["tractor"]["actual_sha256"]:
+            raise ValueError("Tractor reference changed")
+        return m
+    # Reproduce the previous NEXP=2 stellar training frame exactly.
+    yy,xx=np.indices(frame.shape)
+    world=frame.wcs.pixel_to_world(xx,yy).icrs
+    geom=(star.separation(world).arcsec>=130)&(gal.separation(world).arcsec>=90)&(
+        xx<frame.shape[1]-25/scale)
+    del world,xx,yy
+    child=NativeBandFrame(frame.image_nMgy,frame.invvar_nMgy2,frame.nexp,
+        frame.maskbits,frame.wcs,release="dr11",region="north",brick="0965p780",
+        band="z",extra_exclusion=~(geom&(frame.nexp==2)),source_evidence=evidence)
+    prior=review["psf_attempts"]["2"]
+    if child.native_input_sha256!=prior["training_frame_sha256"]:
+        raise ValueError("NEXP=2 stellar input differs from prior experiment")
+    cfg=PSF0Config(**dict(prior["diagnostics"]["psf_recipe"],
+        excluded_training_star_ids=tuple(prior["diagnostics"]["psf_recipe"]["excluded_training_star_ids"]),
+        reconstruction="moffat_m1"))
+    entry=out["moffat_nexp2"]={"status":"RUNNING","recipe":"M1 only; no hyperparameter search"}
+    def cohort(rows):
+        return sorted((str(s["star_id"]),str(s["gaia_source_id"])) for s in rows)
+    def compare(r):
+        return all(cohort(r[k])==cohort(prior["diagnostics"][k])
+                   for k in ("training","holdout"))
+    print("Testing Moffat M1 on original NEXP=2 selection",flush=True)
+    try:
+        psf=build_empirical_coadd_psf(child,target_icrs_deg=anchor,
+            target_protection_arcsec=90.,config=cfg,catalog_matcher=matcher_for(child),
+            extended_research_qa=False)
+        result=psf.report()
+        same=compare(result)
+        entry.update(status="EXPERIMENTAL_CORE_ONLY" if same else "UNMATCHED_COHORT",
+            same_star_identities_and_roles=same,report=result,kernel=psf.kernel)
+    except PSF0QualityError as exc:
+        entry.update(status="QUALITY_BLOCKED",reason=str(exc),diagnostics=exc.diagnostics)
+        if all(k in exc.diagnostics for k in ("training","holdout")):
+            entry["same_star_identities_and_roles"]=compare(exc.diagnostics)
+    except (ValueError,RuntimeError) as exc:
+        entry.update(status="BLOCKED",reason=str(exc))
+    del child,geom
+    # Whole original brick inventory. Do not fit a global PSF or equate NEXP
+    # with exposure identity. Check catalogue-centred cutout geometry only.
+    print("Inventorying full native z brick (no PSF fit)",flush=True)
+    arrays={};wref=None
+    for kind in ("image","invvar","nexp","maskbits"):
+        path=Path(stage["files"][kind]["path"] if kind!="maskbits"
+                  else pre["files"]["maskbits"]["path"])
+        arr,w,unit=read_window(path,(0,0,3600,3600),kind=kind)
+        if wref is None:
+            wref=w
+        if max_wcs_difference(w,wref,arr.shape)>1e-5:
+            raise ValueError("Full z brick WCS mismatch")
+        x0,y0,x1,y1=manifest["window_xyxy"]
+        original={"image":frame.image_nMgy,"invvar":frame.invvar_nMgy2,
+                  "nexp":frame.nexp,"maskbits":frame.maskbits}[kind]
+        if not np.array_equal(arr[y0:y1,x0:x1],original,equal_nan=True):
+            raise ValueError("Full brick does not reproduce verified z window: "+kind)
+        arrays[kind]=arr
+    if max_wcs_difference(wref.slice((slice(y0,y1),slice(x0,x1))),frame.wcs,
+                          frame.shape)>1e-5:
+        raise ValueError("Full brick does not reproduce verified z WCS")
+    full=NativeBandFrame(arrays["image"],arrays["invvar"],arrays["nexp"],
+        arrays["maskbits"],wref,release="dr11",region="north",brick="0965p780",band="z",
+        source_evidence=evidence)
+    del arrays
+    m=matcher_for(full)
+    valid=full.valid & ((maskbits_to_uint(full.maskbits)&(1<<LEGACY_BITS["NPRIMARY"]))==0)
+    exp=full.nexp
+    h=cfg.cutout_size_pix//2
+    margin=(h+1)*np.sqrt(2)*scale
+    seeds=[]
+    for i,row in enumerate(m.rows):
+        if row["ref_cat"]!="G3" or row["type"]!="PSF":
+            continue
+        x,y=map(float,m.pixel_positions[i])
+        ix,iy=int(np.rint(x)),int(np.rint(y))
+        if not(h<=ix<3600-h and h<=iy<3600-h):
+            continue
+        n=float(exp[iy,ix])
+        if n not in (1.,2.):
+            continue
+        c=SkyCoord(row["ra_deg"],row["dec_deg"],unit=u.deg,frame="icrs")
+        dg=float(c.separation(gal).arcsec);ds=float(c.separation(star).arcsec)
+        geometry=bool(dg>=90+margin and ds>=130+margin and
+            min(ix-h,iy-h,3599-ix-h,3599-iy-h)>=25/scale)
+        sl=np.s_[iy-h:iy+h+1,ix-h:ix+h+1]
+        uniform=bool(np.all(valid[sl]&(exp[sl]==n)))
+        identity,failure,trace=m.match(x,y,band="z",
+            neighbor_search_radius_pix=32.,require_gaia=True,return_audit=True)
+        seeds.append(dict(objid=row["objid"],gaia_source_id=row["ref_id"],
+            native_xy=[x,y],nexp=int(n),galaxy_distance_arcsec=dg,
+            star_distance_arcsec=ds,geometry_safe=geometry,
+            uniform_valid_cutout=uniform,catalogue_accepted=identity is not None,
+            failure=failure,diagonal_snr=trace["tractor_band_snr_diagonal_only"],
+            inside_previous_window=bool(x0<=x<x1 and y0<=y<y1)))
+    out["full_brick_inventory"]={"status":"INVENTORY_ONLY","seeds":seeds,
+        "geometry_policy":"25 arcsec all native edges; 90 galaxy and 130 star guards plus cutout margin",
+        "cutout_size_pix":cfg.cutout_size_pix,"per_nexp":{}}
+    for n in (1,2):
+        rows=[r for r in seeds if r["nexp"]==n]
+        good=[r for r in rows if r["geometry_safe"] and r["uniform_valid_cutout"]
+              and r["catalogue_accepted"]]
+        out["full_brick_inventory"]["per_nexp"][str(n)]=dict(
+            n_catalogue_seeds=len(rows),n_strict_uniform_candidates=len(good),
+            n_outside_previous_window=sum(not r["inside_previous_window"] for r in good),
+            nearest_candidate_arcsec=min((r["galaxy_distance_arcsec"] for r in good),default=None))
+    out.update(status="REVIEW_REQUIRED",
+        note="No science adoption. NEXP counts are not exposure identities; full-brick candidates need native image and local exposure review. M1 uses previously inspected holdouts, not a fresh validation.")
 
 
 def run_z_review(stage,root,manifest,pre,frame,ring,matched,far,frames,image_path):
@@ -1053,7 +1200,8 @@ def run(args,report):
         stage=stages["L_z_feasibility"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
         run_z_feasibility(stage,args.data_root,m,pre,frames,rec2,a,
-            review_report=args.z_feasibility_report,review_image=args.z_review_image)
+            review_report=args.z_feasibility_report,review_image=args.z_review_image,
+            rescue_report=args.z_psf_rescue_report)
         report["complete"]=True
     elif args.structural_comparison:
         report["baseline_complete"]=True
@@ -1109,6 +1257,8 @@ def main():
         help="Verified exhaustive inventory; render its frozen control placement")
     p.add_argument("--review-image",type=Path,
         help="New PNG path for native FITS mask review")
+    p.add_argument("--z-psf-rescue-report",type=Path,
+        help="Reviewed z JSON; test M1 and inventory full-brick stars without fitting flux")
     p.add_argument("--z-feasibility-report",type=Path)
     p.add_argument("--z-review-image",type=Path)
     p.add_argument("--z-feasibility",action="store_true",
@@ -1119,6 +1269,9 @@ def main():
         help="Verified distributed JSON; required for opt-in experiments")
     p.add_argument("--output",type=Path,required=True)
     args=p.parse_args()
+    if args.z_psf_rescue_report is not None and (not args.z_feasibility or
+            args.z_feasibility_report is not None or args.z_review_image is not None):
+        p.error("z PSF rescue requires --z-feasibility and is separate from PNG review")
     if (args.z_feasibility_report is None)!=(args.z_review_image is None):
         p.error("z review requires both reference and new PNG path")
     if args.z_review_image is not None:

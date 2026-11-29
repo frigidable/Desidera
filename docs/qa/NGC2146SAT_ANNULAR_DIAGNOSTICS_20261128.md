@@ -2084,3 +2084,37 @@ measurement. NEXP classes do not prove common exposure
 identity. Core-only, no spatial or wing validation, no compact
 model or background subtraction yet. Real execution not tested.
 No new data download or raw file changes.
+
+
+### z native review: empirical PSF blocked in both strata
+
+pixel-z-review.json 641001 bytes SHA256
+4192d4ef878b52f989f83e9f8782cdf2dcb98f504890e279011e49dc81b46f2a.
+All A--G and original L except new z_review exactly equal saved
+feasibility JSON; no photometric change. Uploaded PNG 2048x1536,
+SHA256 1220e29a66e7e79a8ddd39adfad27492aeaffc774b2eaee3f55c7572cd9c8124
+differs from recorded e850d64eec79278ddeeb0629e2fe9b53db2c5c2122603eb4d2d5352918c1b420
+(original intended 2560x1920); likely upload resizing, cannot establish
+exact PNG byte provenance. Visually consistent NEXP edge through
+outer target; narrow NEXP1 strip, horizontal star/CCD artifacts.
+NEXP1 catalog seeds 4, accepted 3, zero uniform clean cutouts;
+insufficient DAO detections for holdout. NEXP2 seeds 35, catalogue
+accepted 20, strict uniform 10; DAO 62, 13 accepted for split,
+10 training/3 holdout (different centroid/quality rules). Reject
+31 not Gaia, 6 isolation, 6 no match, 3 nonstellar, 2 quality,
+1 ambiguous. Photutils 2.0.2, convergence not reported. Signed
+31x31 kernel sum .992901537754832, negative absolute fraction
+.03429026920612865 vs .025 screen, independently reproduced;
+99.7955% of negative absolute mass outside 2 guessed FWHM.
+Holdout median absolute residual/peak .01296387/.01007094/.00921708
+core/intermediate/outer, all 3 scored; core-normalized growth
+median residual at 2 guessed FWHM -.00673547. Nearest train/holdout
+to target ~99/118 arcsec (native planar approximation). No spatial
+transfer or wing validation. No clipping of negatives or gate relaxation.
+New opt-in rescue tests existing Moffat M1 using same NEXP2 frame,
+same recipe apart from reconstruction, checks train/holdout IDs,
+and counts strict catalogue-centred uniform-cutout candidates across
+original full brick, no global fit. M1 is post-review exploratory
+model comparison, old holdouts no longer untouched selection evidence.
+Full-brick candidates need exposure-identity verification; no new
+downloads, no flux measurements. Real run not yet validated.
