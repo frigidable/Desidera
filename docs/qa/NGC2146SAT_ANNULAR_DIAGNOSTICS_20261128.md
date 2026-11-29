@@ -2411,3 +2411,50 @@ Version match and evaluation not yet established; no science
 adoption. If paths fail, need actual directory listing from user.
 No modification to input CCD or frozen gr baseline.
 Real execution and new tests not yet observed.
+
+
+### Native r CCD preflight result
+
+ccd-r-review.json 317919 bytes SHA256
+a70ee6bf9e4fe067625f3d9a1a75101f83713f7792c0ad6293406410f69e8e7c.
+Actual report read and numerical summaries recomputed; original CCD
+bytes remain on user's machine. Report generated after input SHA256
+and MD5 checks. Candidate scale 15.618035433741218; median CP weight
+sigma .01871354691684246 nMgy versus table sig1 .01871301792562008,
+relative +2.826862e-5. Near-exact agreement supports weight units;
+not an independent flux calibration or noise covariance test.
+Median image 18.4343948364 ADU/s (1.1803273795 nMgy); sky remains
+despite inherited SKYMODE header. No sky model subtracted here.
+DQ codes 0/1/2/3/4/5/8 counts 15944724/272126/23491/129953/
+109913/2230/32635, sum 16515072, all nonzero DQ have positive
+weights. All circular apertures through 50 arcsec have zero DQ
+and valid weights, 38451 pixels at 50, 9623 at 25; local median
+sigma .0191968120635 at 25, +2.5853% from table sig1.
+Not a science source mask. Nominal CP WCS only.
+525 disjoint 128x128 tiles, 8601600 pixels (52.0833% CCD);
+16/50/84 percentile standardized MAD .94942752/.98881431/1.29513651,
+std 1.04101346/1.97664593/8.51300260, low band
+1.87396372/16.2687124/398.750633, high band
+.85261846/.89291079/1.03262072. No catalogue source mask.
+10 tiles have no positive >5 deviations under existing statistic:
+median std .95184049, low/high .94500056/.88986851, lag1 x/y
+.00575250/.01161456. Only one of those lies within 450 arcsec
+of target. This is a post-hoc residual-selected illustrative subset,
+not independent noise validation; no use as subtraction template.
+20 tiles low power <=1.1, 3 within 450 arcsec; 93 <=2, 11 within
+450 arcsec. Nearest low-power <=1.1 tile origin [2240,3520],
+center separation 168.71 arcsec using nominal linear scale.
+Need independent source masks and spatial holdout before noise
+transfer. Native CCD and coadd frequencies are not directly
+comparable: .04--.20 cycles/coadd pixel corresponds approximately
+.0692--.3460 cycles/CCD pixel for the same angular scales.
+Four attempted calibration URLs HTTP404. No calibration download.
+Published generic legacypipe path conventions not equal to verified
+public DR11 archive layout. Public calib root lists psfex/sky/
+sky_pattern; deeper 90prime index unavailable to reviewer.
+Next obtain actual index listing from user rather than guess
+additional FITS URLs. Native CCD SBF route can bypass exact coadd
+resampling if independently calibrated PSF, sky, source mask,
+noise and signal-transfer model are validated. Same photons as
+coadd; no independent observation. No distance or limit adopted.
+Documentation only.
