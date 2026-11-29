@@ -325,7 +325,11 @@ def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes):
         raise ValueError("Full brick WCS does not close to archived cutout")
     bitmask=sum(1<<LEGACY_BITS[k] for k in
                 ("NPRIMARY","SATUR_G","SATUR_R","ALLMASK_G","ALLMASK_R"))
-    valid=(maskbits_to_uint(bits)&bitmask)==0
+    native_bits=maskbits_to_uint(bits)
+    for frame in frames:
+        np.testing.assert_array_equal(native_bits[sl],frame.maskbits)
+    valid=(native_bits&bitmask)==0
+    del native_bits
     del bits
     ivars=[]
     ring=np.asarray(records[0]["ring_index"])
@@ -383,7 +387,7 @@ def run_full_brick_inventory(stage, pre, manifest, records, frames, scenes):
             xx>=margin)&(xx<shape[1]-margin)&(yy>=margin)&(yy<shape[0]-margin)
     safe=valid&source_clean&geo
     # Preserve the reviewed-window vetoes in addition to catalogue masking.
-    inside=common_native_validity(frames,scenes)
+    inside=common_native_validity(frames,scenes).copy()
     for s in scenes:
         for layer in s.layers:
             if layer.kind in (LayerKind.TARGET_PROTECT,LayerKind.BACKGROUND_EXCLUDE):
