@@ -2364,3 +2364,50 @@ No download yet. No evidence of FITS content or CP/DR11 calibration
 closure. Retain prior JSON and use a distinct new output path.
 Two offline regression tests added using real response structure.
 No change to numerical photometry or acquisition integrity gates.
+
+
+### Native r CCD acquisition completed; detector-level preflight
+
+ccd-r-acquisition-v2.json 37587 bytes SHA256
+21793b4678a3418aff5cd166c340b8650b6d98e234342d8d0bd767cd4ede1948.
+Both searches HTTP200 returned 7/0 rows, no limit. All three exact
+ls9 files FITS_RECEIVED_NOT_SCIENCE_VALIDATED after archive MD5
+check on user's machine. ooi 42140160 bytes SHA256
+dde13b20163e5f359f7ecba2217ca7311d437f3977c4f781e45773009ee801ea;
+oow 111386880 bytes SHA256
+7c5fccd33f2b1e3fe7bc01065c429dac05a74675579e7a171ded2f51a0e7c011;
+ood 1105920 bytes SHA256
+7ad440d4b9d919b03c2918a9cbd6dfaf5c5144eabc49c31ae0b9c92e383e0bda.
+Total 154632960 bytes. Reviewer read JSON, not local FITS bytes.
+All 4096x4032 CCD3, exact serialized WCS equality, target raw CP
+zero-based xy 2325.030787184003,3211.838587812935; primary PLVER
+V2.3 and PLPROCID 9572048 match archived CCD row, EXPTIME 250.4,
+FILTER bokr, date 2017-02-03T02:49:01.973000. All finite; positive
+oow fraction 1, ood fraction .0345349993, ooi .9998456561.
+Primary BUNIT counts/s vs CCD ADU for all three; official DR11
+documentation explicitly says 90prime ooi ADU/s and ccdzpt
+for one count per second, oow units 1/skyrms^2. Candidate scaling
+10**(.4*(ccdzpt-22.5)), do not divide by exposure time again.
+Compare candidate IVAR sigma to sig1; CP weights not equivalent
+to final legacypipe remapped IVAR. Source
+https://www.legacysurvey.org/dr11/files/ and
+https://d.legacysurvey.org/rawdata/.
+CI e68cf0e both succeeded (46266091245,46266091185).
+New review script verifies local bytes against frozen report,
+records complete FITS headers, DQ code census, candidate IVAR
+sigma quantiles, circular raw CP WCS coverage (not science
+elliptical support), fixed disjoint 128 px tile inventory on
+DQ=0, finite positive IVAR away from target and bright star,
+plane subtraction, IVAR-standardized MAD/std/lag and PSD bands.
+No source catalogue mask, tiles NOT clean-sky controls.
+Nominal TPV WCS, no legacypipe astrometric offset applied yet.
+Calibration root and psfex/90prime category confirmed from NERSC
+directory listing; deeper listing not accessible to web reviewer.
+Explicit candidate file paths derived from published merged file
+convention, not verified existence. Opt-in fetch bounded to two
+candidates per kind, checks unique matching expnum/ccdname table
+row, retains metadata/response status and hash, no overwrite.
+Version match and evaluation not yet established; no science
+adoption. If paths fail, need actual directory listing from user.
+No modification to input CCD or frozen gr baseline.
+Real execution and new tests not yet observed.
