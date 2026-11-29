@@ -1825,3 +1825,66 @@ stellar halo and exposure calibration. No more same-brick grid
 or profile-family searches by default. Keep DIAGNOSTIC_NOT_ADOPTED,
 covariance_calibrated=false and science_adopted=false.
 Documentation-only increment, no new FITS experiment.
+
+
+## External verification and population/SBF feasibility (2026-11-29)
+
+External evidence collection is not yet complete. SIMBAD discovery name
+[KKK2015] NGC2146sat; PGC 5479042 is a candidate requiring primary
+confirmation. Do not assign host distance to satellite. The original
+LV catalogue J/MNRAS/479/4136, original LV SAO records and NED/EDD
+photometry/distances need row-level verification. SIMBAD literature
+coordinate and current photometric center differ by about 17 arcsec.
+Check morphology and identity, not nearest-neighbour automatic adoption.
+DR11 North is a reprocessing of DR9 North imaging (official DR11
+description), not independent photons. PS1 has independent images but
+potential shared calibration lineage. Compare matched support, PSF and
+natural passbands, not catalogue 7-arcsec optical apertures versus total
+galaxy light. Recover original release-specific CCD tables; NEXP=1 is
+not an exposure identifier. Check z coverage and PS1 grizy, SDSS,
+GALEX, WISE, 2MASS, Gaia, MAST HST/JWST coverage; do not convert
+non-detection or failed query into zero flux. SGA/UDG catalogues using
+Legacy images are external reductions, not independent imaging.
+Official DR11 documentation: https://www.legacysurvey.org/dr11/
+and https://www.legacysurvey.org/dr11/catalogs/
+PS1 discovery: https://ps1images.stsci.edu/cgi-bin/ps1filenames.py
+Collector scripts/collect_ngc2146sat_external.py records tables, raw
+CCD metadata and per-query errors in one ZIP, no match adoption or
+pixel changes. Real network responses and CI remain unverified at
+implementation time. No PS1 imaging retrieval yet.
+
+Historical DR9 g0/r0/color 16.33/15.89/.44 are not matched to the
+current observed 50-arcsec support (16.45525/16.04227/.41298).
+Historical D=16.1 Mpc is a scenario only; its method and applicability
+to the satellite need independent evidence. Historical extinction
+coefficients agree with published Legacy convention, not independent
+dust-map verification.
+
+Padova CMD: https://stev.oapd.inaf.it/cgi-bin/cmd
+Plan PARSEC+COLIBRI SSP/mixtures, log age 8--10.13 and [M/H] -2.2--0
+as initial exploration, one declared IMF, actual filter response
+curves, extinction and initial vs surviving mass conventions.
+Use integrated luminosities and luminosity function weights; not
+unweighted isochrone rows. First and second luminosity moments
+must be internally consistent. Only one measured color currently,
+so no unique age, metallicity, SFH, stellar mass or population-based
+distance. Synthetic CMD is not a resolved observed CMD. A resolved
+TRGB at D=16.1 Mpc would be around I=27 before extinction and
+requires suitable depth, completeness and membership tests.
+
+SBF feasibility forecast only: Carlsten et al. 2021 ApJ 908,109
+equation 5, Mbar_r=4.21*(g-r)-3, gives -1.26135 mag if our
+observed color .412982 is assumed in the calibration system.
+Color-only conditional sigma=.45204 mag, excluding intrinsic
+calibration scatter, filter transformation, other systematics.
+At D=16.1 Mpc, DM=31.03413, mbar_r0=29.77278 and extincted
+mbar_r=29.97847, fluctuation flux .00102003 nMgy. This is NOT
+a measurement of SBF amplitude or distance. Do not treat BASS
+color as a validated transformation to the empirical passbands.
+Actual SBF needs normalized residual images, local PSF and
+mask-convolved transfer function, independent noise PSD,
+unresolved-source and foreground-star treatment, stochastic
+population injection/recovery and external distance calibrators.
+Annular covariance is not a pixel power spectrum. DR9 and DR11
+are not independent exposure halves. No SBF detection, upper
+limit, distance or scientific adoption established by this step.
