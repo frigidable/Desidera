@@ -50,3 +50,24 @@ def test_parser_original_columns(tmp_path):
     assert len(groups)==1
     assert len(groups[(.001,-1.,9.)])==2
     assert meta["header_provenance_tokens_only"]
+
+
+def test_small_tp_agb_reversal_and_faint_rows_retained():
+    a=np.array([[.1,0,1,2,1],[2.,1.,8,2,1],
+                [2.-2e-7,1.-3e-9,8,60,55],[3.,2.,8,3,2]])
+    r,lf=mod.ssp((.001,-1.,8.2),a)
+    assert r["number_represented_per_initial_Msun"]==pytest.approx(2)
+    assert r["tp_agb_rounding_policy"]["backwards_intervals"]==1
+    assert r["tp_agb_rounding_policy"]["extreme_faint_rows"]==1
+    a[2,2]=1
+    with pytest.raises(ValueError):
+        mod.ssp((.001,-1.,8.2),a)
+
+
+def test_label9_gap_sensitivity_not_adopted():
+    a=np.array([[.1,0,1,2,1],[.2,1,8,0,-1],
+                [.3,1.1,9,35,35],[.4,2,8,1,0]])
+    r,lf=mod.ssp((.001,-1.,9.),a)
+    assert r["label9_adjacent_interval_count"]==2
+    assert r["label9_adjacent_imf_weight"]==pytest.approx(1)
+    assert r["r"]["label9_omission_sensitivity"]["L1"]<r["r"]["L1"]

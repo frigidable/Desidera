@@ -72,7 +72,7 @@ def read_isochrones(path):
     if not groups:
         raise ValueError("No CMD rows")
     evidence="\n".join(comments).lower()
-    for token in ("parsec","colibri","kroupa","sdss","ab"):
+    for token in ("parsec","colibri","kroupa","sdss"):
         if token not in evidence:
             raise ValueError("Missing model provenance token: "+token)
     # The original submission parameters remain user-supplied; header tokens
@@ -121,18 +121,41 @@ def ssp(key,rows):
     z,mh,age=key
     a=np.asarray(rows,float)
     mass,imf,phase,g,r=a.T
-    if len(a)<2 or np.any(np.diff(mass)<0) or np.any(np.diff(imf)<0):
-        raise ValueError("Nonmonotonic Mini/int_IMF or insufficient points")
-    if np.any(abs(g)>50) or np.any(abs(r)>50) or np.any(imf<0):
-        raise ValueError("Possible missing magnitude sentinel or invalid IMF")
-    w=np.diff(imf)
+    if len(a)<2 or not np.isfinite(a).all() or np.any(imf<0):
+        raise ValueError("Invalid isochrone values")
+    # Measured CMD rounding-scale inversions in the supplied grid are all
+    # internal to TP-AGB. Do not sort, delete rows, or silently repair other
+    # phases or larger excursions.
+    dm,di=np.diff(mass),np.diff(imf)
+    backwards=(dm<0)|(di<0)
+    tp=(phase[:-1]==8)&(phase[1:]==8)
+    fixed=np.maximum.accumulate(imf)
+    correction=fixed-imf
+    if (np.any(backwards&~tp) or np.any(dm < -5e-7) or
+            np.any(di < -5e-9) or np.any(correction>5e-9)):
+        raise ValueError("Nonmonotonic Mini/int_IMF beyond observed TP-AGB tolerance")
+    faint=(g>50)|(r>50)
+    # Do not interpret extremely faint TP-AGB values as verified stellar
+    # photometry. Retain them in this diagnostic and audit their presence.
+    if np.any((g < -50)|(r < -50)) or np.any(faint&(phase!=8)):
+        raise ValueError("Unexpected extreme magnitude outside TP-AGB")
+    if np.any(g>150) or np.any(r>150):
+        raise ValueError("Extreme faint magnitude outside reviewed range")
+    w=np.diff(fixed)
+    marker=(phase[:-1]==9)|(phase[1:]==9)
     if w.sum()<=0:
         raise ValueError("No positive IMF interval")
     result={"Zini":z,"MH":mh,"logAge":age,"rows":len(a),
             "initial_mass_range_Msun":[float(mass[0]),float(mass[-1])],
             "number_represented_per_initial_Msun":float(w.sum()),
             "int_IMF_endpoints":[float(imf[0]),float(imf[-1])],
-            "zero_weight_intervals":int(np.sum(w==0))}
+            "zero_weight_intervals":int(np.sum(w==0)),
+            "tp_agb_rounding_policy":{"backwards_intervals":int(backwards.sum()),
+                "max_imf_adjustment":float(correction.max()),
+                "sum_imf_adjustment":float(correction.sum()),
+                "extreme_faint_rows":int(faint.sum())},
+            "label9_adjacent_interval_count":int(marker.sum()),
+            "label9_adjacent_imf_weight":float(w[marker].sum())}
     lf={}
     for band,mag in (("g",g),("r",r)):
         l1=segment_moments(mag,w,1); l2=segment_moments(mag,w,2)
@@ -145,6 +168,12 @@ def ssp(key,rows):
                           (w*(10**(-.8*mag[:-1])+10**(-.8*mag[1:]))/2).sum()/
                           (w*(10**(-.4*mag[:-1])+10**(-.4*mag[1:]))/2).sum())),
                       "lf_convergence":{}}
+        # Deliberately omit all label-9-adjacent light as a sensitivity
+        # variant, not a replacement prescription for official CMD LFs.
+        v1,v2=float(l1[~marker].sum()),float(l2[~marker].sum())
+        result[band]["label9_omission_sensitivity"]={
+            "L1":v1,"L2":v2,
+            "Mbar":float(-2.5*np.log10(v2/v1)) if min(v1,v2)>0 else None}
         for step in (.05,.025):
             centers,c=luminosity_function(mag,w,step)
             b1=float(c@10**(-.4*centers)); b2=float(c@10**(-.8*centers))
@@ -160,6 +189,9 @@ def ssp(key,rows):
             for p in np.unique(phase) if p==int(p)}
         result[band]["L2_fraction_cross_phase"]=float(l2[phase[:-1]!=phase[1:]].sum()/two)
     result["gr"]=float(-2.5*np.log10(result["g"]["L1"]/result["r"]["L1"]))
+    a1=result["g"]["label9_omission_sensitivity"]["L1"]
+    b1=result["r"]["label9_omission_sensitivity"]["L1"]
+    result["gr_label9_omission_sensitivity"]=float(-2.5*np.log10(a1/b1)) if min(a1,b1)>0 else None
     return result,lf
 
 
@@ -237,6 +269,9 @@ def mixture_scan(rows,obs,templates,thresholds):
         color=-2.5*np.log10(M[:,:,0]/M[:,:,1])
         mbar=-2.5*np.log10(M[:,:,2]/M[:,:,1])
         sel=abs(color-obs["gr"])<=2*obs["sigma_gr"]
+        ya=np.array([r["logAge"] for r in young])[:,None]
+        ym=np.array([r["MH"] for r in young])[:,None]
+        om=np.array([r["MH"] for r in old])[None,:]
         entry={"young_initial_mass_fraction":f,"pairs_tested":int(sel.size),
                "proxy_color_compatible":int(sel.sum())}
         if sel.any():
@@ -254,6 +289,18 @@ def mixture_scan(rows,obs,templates,thresholds):
                 int(np.sum(mb<=q["Mbar_max"][str(d)])) for d in DISTANCES}
                 for n,q in ts.items() if q is not None}
                 for band,ts in thresholds.items()}
+        entry["conditional_subsets"]={}
+        for name,mask in (("young_at_least_100Myr",sel&(ya>=8)),
+                          ("equal_metallicity",sel&(ym==om)),
+                          ("young_at_least_100Myr_equal_metallicity",sel&(ya>=8)&(ym==om)),
+                          ("young_r_light_at_most_10percent",sel&(f*Y[:,None,1]/M[:,:,1]<=.1))):
+            sub={"count":int(mask.sum())}
+            if mask.any():
+                sub["brightest_Mbar_r"]=float(mbar[mask].min())
+                q=thresholds["fixed"]["3"]
+                if q is not None:
+                    sub["fixed_snr_ge_3_counts"]={str(d):int(np.sum(mask&(mbar<=q["Mbar_max"][str(d)]))) for d in DISTANCES}
+            entry["conditional_subsets"][name]=sub
         out.append(entry)
     return {"status":"COLOR_PROXY_ONLY","rows":out}
 
@@ -289,7 +336,7 @@ def main():
         except ValueError as exc:
             failures.append({"key":key,"error":str(exc)})
     compatible=[r for r in rows if r["color_proxy_compatible_2sigma"]]
-    out=dict(schema="desidera.ngc2146sat-padova-ssp/1",
+    out=dict(schema="desidera.ngc2146sat-padova-ssp/2",
         status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,distance_measured=False,
         covariance_calibrated=False,photometric_system="SDSS_AB_PROXY_NOT_BASS",
         spectroscopic_population_constraint_applied=False,
@@ -304,7 +351,8 @@ def main():
         limitations=["CMD submission settings not independently verified from header tokens.",
             "LF derived from isochrones; separate official CMD LF not compared yet.",
             "Only represented adjacent IMF intervals; no invented endpoint stars/remnants.",
-            "Linear magnitude interpolation; no stochastic rare-phase sampling.",
+            "Linear magnitude interpolation; label-9-adjacent omission is sensitivity only; no stochastic rare-phase sampling.",
+            "Small TP-AGB IMF reversals corrected by cumulative maximum; extreme faint values retained conditionally, not independently validated.",
             "Color screen is not a likelihood or age/metallicity measurement.",
             "No filter transformation or internal extinction fit; no quantitative spectroscopy constraints.",
             "Forecast homogeneous Gaussian and approximate mask area; not a sensitivity limit."])

@@ -2614,3 +2614,63 @@ exploratory .02 coadd-equivalent lower cut -2.21426/-4.98232;
 all low frequencies except DC -1.86304/-4.63110, optimistic.
 No model results or distance adopted. Synthetic tests added, not yet
 run in user's environment. No changes to frozen photometry.
+
+
+### First real CMD 3.9 population grid: completeness and sensitivity audit
+
+padova-isochrones.dat 32825932 bytes SHA256
+c71d58e9ee82f8e3860079bc267d0417f33289fa5817965edd6fe75b9379ae4a;
+padova-population-sbf.json 1195624 bytes SHA256
+431c61fb647f6b440858319d1d9049bcc117a9b920b69c0b69376128b4ba304f.
+117499 rows; 341 groups (31 ages 7.0--10.00001, 11 metallicities
+-2.19174-- -0.2), upper age 10.1 and MH=0 not returned; 43 missing
+from server. Actual header PARSEC1.2S + COLIBRI S37/S35/PR16, thermal
+pulses included, Reimers .2, SDSS ugriz, YBC, O-rich dpmod60alox40,
+C-rich AMCSIC15, Kroupa canonical binary-corrected. AB confirmed
+from CMD photometric-system documentation, not substring "ab" in
+header (could match "tables"). Av and thermal pulse resolution not
+independently recorded. All four frozen report digests verified.
+297 successful groups; 35 rejected for small reversals, 9 for extreme
+magnitudes. All 35 have one TP-AGB internal reversal; max negative
+Mini -4.769e-7 Msun, int_IMF -4.4e-9. 180 faint (>50mag) rows
+in 14 groups all label8, range max g136.544 r105; no automatic
+physical interpretation. Independent re-integration with cumulative
+maximum int_IMF (max correction 4.4e-9), original order, no row
+deletion, accepts all 341 conditionally. Prior 297 colors and r Mbar
+agree to <9e-16 mag; moments relative differences <5e-16.
+51 compatible SSP unchanged; logAge9.1--10.00001, Mbar_r
+min/p16/median/p84/max -1.790258/-1.227909/-1.098217/-.933202/
+-.076634. Brightest logAge9.2 MH-1.4 gr.347411, TP-AGB L2
+fraction .533742; fixed SNR 1.255862/.118082 near/far; exploratory
+all low 2.885801/.390654. No 3-sigma forecast SSP in any range.
+Not a measured lower age limit. Corrected 220 young/121 older SSP,
+186340 pairs across seven fractions, 45693 color compatible,
+4916 near/61 far fixed forecast SNR>=3. Counts are grid occupancy
+not probability. At f=.001/.003/.01/.03/.1/.3/.5 compatible
+11487/11565/10374/7351/3388/1103/425; near counts
+262/1084/1932/965/633/35/5, far 0/14/13/34/0/0/0.
+Brightest mixture Mbar -6.728582 (10 Myr MH-.2 and logAge9.80001
+MH-1, f=.03, gr .340321, young r light .530349), near/far
+fixed SNR 10.668999/4.689206. All far SNR>=3 require young
+component <100 Myr. With young >=100 Myr near 34 and far 0;
+add equal metallicity no near or far. Equal metallicity alone near
+499/far6. These are exploratory conditional restrictions, not
+spectroscopic constraints. For 297 prior SSPs max .025mag LF
+vs linear-magnitude direct Mbar difference .006364 mag, but
+endpoint trapezoid vs direct max 1.51658 mag (r compatible max
+.99819). 232 label9 logL=-9.999 markers in original file;
+CMD FAQ confirms intentional dark points at TP-AGB ends and gaps.
+Independent omission of all label9-adjacent intervals (sensitivity
+only) yields 57 compatible SSP, Mbar range -1.790069 to -.076634,
+51393 compatible mixtures, near/far 5068/31, maximum individual
+Mbar change 1.4179 mag. Endpoint trapezoid variant gives 50 SSP,
+43292 mixtures, near/far 4814/59. No adoption until official LF
+cross-check, age/MH/SFH constraints, filter transform and stochastic
+sampling. No full CMD LF supplied. New script restricts small
+reversals to observed TP-AGB tolerance, retains faint points only
+in observed phase/range, records audit and marker-omission sensitivity,
+adds conditional mixture subset counts. No changes to prior data.
+New tests not yet observed. Source:
+https://stev.oapd.inaf.it/cmd_3.9/help.html
+https://stev.oapd.inaf.it/cmd_3.9/faq.html
+https://stev.oapd.inaf.it/cmd/photsys.html
