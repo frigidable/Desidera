@@ -2165,3 +2165,44 @@ Ag=.30534089, Ar=.20568234). At 15/20/30 arcsec gr colors
 or full covariance calibration; no resolved CMD.
 CI 01670fb Survey Explorer 46261333800 and offline Qt
 46261333746 both successful.
+
+
+### r-band SBF pilot protocol (pre-execution)
+
+Preserve A--G and verified distributed baseline. New opt-in M stage,
+no raw FITS changes, no new survey download or GUI change. Construct
+finite PSF-convolved smooth model from the existing 50-arcsec GLS
+r profile and current native geometry, linearly interpolate the
+operator nodes. Verify ring prediction against exact adjoint and
+corrected flux against stage E. Fixed subtraction and normalization
+by sqrt(convolved model), binary mask, mean projection, power
+|FFT|^2/Nvalid in nMgy. Frequencies in cycles/native pixel.
+5--25 arcsec primary with frozen compact-model veto >0.1 formal
+pixel sigma and 2-pixel dilation; same aperture without extra veto,
+and 5--30 with veto as sensitivity. Not a fully reviewed SBF mask.
+Fixed radial bins 0.02 cycles/pixel to Nyquist; projection .04--.20,
+not optimized on observed power. Analytic white-noise expectation
+for heteroscedastic masked mean-projected field, not actual coadd PSD.
+32 Gaussian second-moment unit-transfer realizations, then 64
+different draws with paired +/- perturbations on original residual.
+Intrinsic variance P0 * intrinsic model, convolved with finite
+frozen PSF then normalized by convolved smooth light. Same draw for
+both amplitudes and apertures; pair cancels cross term exactly,
+single-sign retains cross term. No refitting, no added photon noise,
+no population LF sampling or independent real noise. No inference
+from paired recovery alone. Color .43626764, Ar .2056823368,
+Mbar=4.21*color-3 empirical scenario without passband conversion,
+D=4.5/16.1 Mpc. Held sky uses intersection of both baseline far
+validation block footprints and original pixel-safe mask; no roles
+overlap. Fixed 32/64 px tiles, >=50% target support, exact translated
+mask; at most two disjoint buffered control boxes per target tile,
+IVAR ratio per pixel .5--2 and median .8--1.25, match diagonal
+noise by sqrt(IVARsky/IVARtarget). No flux-based selection, no
+full-aperture PSD subtraction from these tiles; record coverage
+and unmatched tiles. Different sizes reuse area. No absolute
+amplitude, calibrated significance, distance or science adoption.
+Synthetic tests cover Parseval, mask and mean, exact white expectation,
+paired response scaling, and control support/disjointness.
+Real execution and tests not yet observed at implementation time.
+Method references: https://doi.org/10.1051/0004-6361/202347559
+and https://academic.oup.com/mnras/article/527/2/1656/7326767.
