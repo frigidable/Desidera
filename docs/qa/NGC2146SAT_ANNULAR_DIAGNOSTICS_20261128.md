@@ -2274,3 +2274,53 @@ realizations, run null and both injected amplitudes with actual
 estimator. Account for unresolved contaminants and refit sensitivity.
 Avoid tuning frequency range based on this outcome. Do not claim
 a calibrated limit from this conditional pilot. Documentation only.
+
+
+### Original r CCD acquisition gate and population-grid preparation
+
+Reopened actual external-evidence-v2.zip CCD table (SHA256
+461f78b3f1251689e0131ed508379dc14243d1816b6986955634eee35dd10345).
+Unique target r row: 90prime 77870035 CCD3, image_hdu=3,
+90prime/CP/V2.3/CP20170202/ksb_170203_024901_ooi_r_ls9.fits.fz,
+4032x4096 detector, exptime 250.399994 s, MJD 57787.1173839048,
+airmass 1.51, fwhm 4.45 CCD px, ccdzpt 25.484066, ccdphrms
+.014280739 mag, sig1 .018713018, plprocid 9572048, procdate
+2019-08-29T06:06:22, skyver DR10.9.1, psfver dr9c2-35-gd97c723b.
+CCD determinant scale .45318 arcsec/px. Three r rows in brick;
+other two 85000158 CCD3/4 have brick_x1 1272/1189, outside
+original window x>=2408. Metadata rectangles only, not exact
+mask or exposure identity. DR11 coadd Lanczos-3 per official files
+documentation. CP calibrated images are not raw detector data,
+nor the complete legacypipe sky/PSF calibrated state.
+New opt-in script queries NOIRLab by archive and original filename,
+retains all metadata, refuses ambiguous exact-name MD5 selection,
+optional download into existing data root, verifies MD5, FITS shape,
+HDU EXTNAME and nominal WCS containment. No silent substitution.
+Exact oow/ood filenames are candidates derived from ooi convention,
+not confirmed archive holdings. No actual archive responses or
+downloads yet. DR11 sky/PSF calibration products still unresolved;
+official root lists calib/psfex and calib/sky, exact paths not verified.
+No CCD flux conversion, DQ remapping, native noise estimate or
+coadd reconstruction before review. Source:
+https://www.legacysurvey.org/dr11/files/
+https://d.legacysurvey.org/rawdata/
+https://docs.astropy.org/projects/astroquery/en/latest/noirlab/noirlab.html
+
+Parallel CMD pilot: acquire PARSEC 1.2S + COLIBRI luminosity
+functions, Kroupa IMF, Av=0, logage 7.0--10.1 step .1,
+[M/H] -2.2--0 step .2 (initial exploratory grid), LF bins
+.05 mag from -15 to +20; repeat finer bins and check faint-end
+and bright-end convergence. Preserve exact output and settings.
+BASS is natural 90Prime AB (DR11 description); no verified
+native BASS option in CMD. SDSS AB is only an explicitly
+labelled proxy, not a direct calibration; require synthetic
+passband correction before inference. CMD LF counts per bin
+per solar mass initially formed, not per magnitude unless
+actual output documentation indicates otherwise. Mbar=-2.5 log10
+(sum N L^2 / sum N L), integrated color from first moments.
+Mixtures combine moments with initial-mass weights before ratios.
+Compare to observed 25-arcsec gr conditional color .43626764
++/- .05613236, preserve extinction and model uncertainties.
+No age estimate, mass estimate, theoretical SBF prediction or
+distance inferred until actual LF grid is obtained and reviewed.
+No new branch, GUI, or changes to frozen replay.
