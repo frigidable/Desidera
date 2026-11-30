@@ -25,7 +25,7 @@ from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
 from lsbpipe.photometry.sky_masks import native_boolean_mask_sha256
 from lsbpipe.photometry.radial_models import sersic_intensity
 from lsbpipe.photometry.annular_inference import (
-    adjoint_annular_operator, fit_conditional_gls, conditional_holdout)
+    adjoint_annular_operator, fit_conditional_gls, conditional_holdout, annular_support)
 from lsbpipe.photometry.block_covariance import (
     paired_control_statistics, split_control_block_noise, conditional_block_covariance)
 from lsbpipe.surveys.legacy import BrickHit, product_for
@@ -96,7 +96,7 @@ def main():
         control_split="Fixed 2x2 macroblock parity; calibration and validation tiles disjoint, spatial correlations remain.",
         covariance_policy="Robust matched control scatter minus median formal IVAR mean variance; reject unresolved/non-PSD coherent component. Independent formal ring variance plus coherent tile covariance; sky constants fixed per trial, not fitted here. Length and mix hypotheses not inferred.",
         fit_policy="Fixed geometry, fixed masks and finite Moffat response; training to 75 arcsec with outer holdout and full 110 arcsec conditional fit; no automatic choice. Model totals include unobserved light by extrapolation, never reconstructed pixels.",
-        trials={})
+        trials={},blocked_trials={})
     if out["git_dirty"]:
         raise ValueError("Clean checkout required")
     x0,y0,x1,y1=ann["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
@@ -203,8 +203,6 @@ def main():
             for label,valid in masks.items():
                 print(name,label,flush=True)
                 m=g["masks"][label]
-                if not all(m["coverage"]["eligible"]):
-                    raise ValueError("Contiguous coverage gate failed")
                 support=(rings>=0)&valid
                 if native_boolean_mask_sha256(support)!=m["support_sha256"]:
                     raise ValueError("Ring support differs from prior receipt")
@@ -212,6 +210,24 @@ def main():
                 count=np.bincount(rr,minlength=N)
                 if not np.array_equal(count,m["observed_pixels"]):
                     raise ValueError("Ring count differs from prior receipt")
+                coverage=annular_support(rings,sector,valid,n_rings=N,n_sectors=NS,
+                    **ann["coverage_thresholds"])
+                eligible=np.asarray(coverage["eligible"],dtype=bool)
+                for field in ("eligible","ring_fraction","cumulative_fraction","sector_fraction"):
+                    if not np.array_equal(coverage[field],m["coverage"][field]):
+                        raise ValueError("Coverage receipt replay failed: "+field)
+                if not eligible.all():
+                    first=int(np.flatnonzero(~eligible)[0])
+                    key=f"{name}/{label}"
+                    out["blocked_trials"][key]=dict(status="BLOCKED_COVERAGE",
+                        reason="Contiguous coverage gate failed",
+                        first_ineligible_ring_arcsec=[float(EDGES[first]),float(EDGES[first+1])],
+                        eligible_prefix_outer_arcsec=float(EDGES[first]),
+                        coverage=coverage,thresholds=ann["coverage_thresholds"],
+                        support_sha256=m["support_sha256"],observed_pixels=count,
+                        skipped_fit_count=len(COV_CASES)*2*2)
+                    print(f"{key}: BLOCKED_COVERAGE at {EDGES[first]:g}–{EDGES[first+1]:g} arcsec; no fits attempted",flush=True)
+                    continue
                 pixkeys=np.column_stack((xx[support]//TILE,yy[support]//TILE))
                 keys,inv=np.unique(pixkeys,axis=0,return_inverse=True)
                 nt=len(keys)
@@ -265,6 +281,18 @@ def main():
                                     fit["conditional_parameter_covariance"],train=train,test=~train)
                             t["fits"][f"{bg}_{limit}"]=fit
                             print(f"{covname} {bg} {limit}: success={fit['success']} boundary={fit['boundary']}",flush=True)
+    attempted=[f for t in out["trials"].values() for f in t["fits"].values()]
+    skipped=sum(t["skipped_fit_count"] for t in out["blocked_trials"].values())
+    planned=2*len(masks)*len(COV_CASES)*2*2
+    out["fit_accounting"]=dict(planned=planned,attempted=len(attempted),
+        converged=sum(bool(f["success"]) for f in attempted),
+        interior_full_rank=sum(bool(f["success"] and not f["boundary"] and
+            f["conditional_parameter_covariance"] is not None) for f in attempted),
+        blocked_coverage=skipped,blocked_noise=planned if noise is None else 0)
+    if noise is not None and len(attempted)+skipped!=planned:
+        raise RuntimeError("Incomplete fit accounting")
+    out["run_completion"]=("BLOCKED_NOISE" if noise is None else
+        "COMPLETE_WITH_COVERAGE_BLOCKS" if skipped else "COMPLETE")
     h=BrickHit(RELEASE,REGION,BRICK,0.,0.,0.,0.,{b:1 for b in ("g","r","z")})
     for key,digest in expected.items():
         kind,band=key.split(":")
@@ -280,7 +308,7 @@ def main():
     finally:
         tmp.unlink(missing_ok=True)
     print(f"Report: {dest}",flush=True)
-    return 0 if noise is not None else 2
+    return 0 if noise is not None and attempted and all(f["success"] for f in attempted) else 2
 
 
 if __name__=="__main__":
