@@ -112,15 +112,19 @@ def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area):
     f=min(fits,key=lambda a:a.cost)
     p=np.exp(f.x[:6].reshape(2,3));gal,comp=prediction(f.x);res=data-gal-comp
     # Unpenalized standardized forward Jacobian; independent from robust transform.
-    from scipy.optimize._numdiff import approx_derivative
-    j=approx_derivative(lambda z:raw(z).ravel(),f.x,bounds=(lower,upper))
+    j=np.empty((data.size,len(f.x)))
+    for i in range(len(f.x)):
+        h=1e-5*max(1.,abs(f.x[i]))
+        a=f.x.copy();b=f.x.copy()
+        a[i]=max(lower[i],a[i]-h);b[i]=min(upper[i],b[i]+h)
+        j[:,i]=((raw(b)-raw(a))/(b[i]-a[i])).ravel()
     norm=np.linalg.norm(j,axis=0)
     singular=np.linalg.svd(j/np.where(norm>0,norm,1.),compute_uv=False)
     rank=int(np.linalg.matrix_rank(j));rank_scaled=int(np.linalg.matrix_rank(j/np.where(norm>0,norm,1.)))
     close=np.minimum(f.x-lower,upper-f.x)<1e-5
     boundary=close|(f.active_mask!=0)
     flux=np.array([total(*v,node[2],area) for v in p])
-    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank_scaled==len(f.x) and not boundary[:6].any() else "BLOCKED_FIT",
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank_scaled==len(f.x) and not boundary[:6].any() and not (has and np.any(100-f.x[6:]<1e-5)) else "BLOCKED_FIT",
         success=bool(f.success),nfev=f.nfev,parameters=p,compact_flux_nMgy=f.x[6:] if has else [0.,0.],
         galaxy_total_nMgy=flux,galaxy_AB=22.5-2.5*np.log10(flux),
         objective=float(2*f.cost),all_start_objectives=[float(2*a.cost) for a in fits],
@@ -292,6 +296,7 @@ def main():
                 q=fit_scene(truth_data,sig,response,nodes,template,start,counts,core,node,area)
                 case[name+":"+policy]=q
                 if truth==name:
+                    if q["status"]!="DIAGNOSTIC_NOT_ADOPTED":raise RuntimeError("Synthetic closure fit blocked")
                     np.testing.assert_allclose(q["parameters"],start,rtol=1e-5,atol=1e-8)
                     np.testing.assert_allclose(q["compact_flux_nMgy"],truth_flux if tt is not None else [0.,0.],rtol=1e-5,atol=1e-7)
         print("synthetic",truth,flush=True)
