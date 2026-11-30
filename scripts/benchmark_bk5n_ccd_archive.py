@@ -44,11 +44,19 @@ def parse_response(result, fields=FIELDS):
     columns={}
     for field in fields:
         matches=[name for name in header if name.casefold() in (field,"file:"+field)]
-        if len(matches)!=1:
-            raise ValueError("Missing or ambiguous archive field: "+field+
+        if not matches or any(header[k]!=header[matches[0]] for k in matches):
+            raise ValueError("Missing or conflicting archive field: "+field+
                              "; actual HEADER keys="+repr(list(header)))
-        columns[field]=matches[0]
-    rows=[{field:r[name] for field,name in columns.items()} for r in result[1:]]
+        columns[field]=matches
+    rows=[]
+    for r in result[1:]:
+        row={}
+        for field,names in columns.items():
+            value=r[names[0]]
+            if any(r[k]!=value for k in names):
+                raise ValueError("Conflicting archive aliases: "+field)
+            row[field]=value
+        rows.append(row)
     if any(not isinstance(r.get("md5sum"),str) or not re.fullmatch(r"[a-fA-F0-9]{32}",r["md5sum"]) for r in rows):
         raise ValueError("Invalid archive record identity")
     return rows
@@ -70,6 +78,18 @@ def self_test():
             else:
                 raise AssertionError("Invalid response accepted")
     assert parse_response([{"HEADER":{"file:md5sum":"str"}},{"file:md5sum":"a"*32}],["md5sum"])==[{"md5sum":"a"*32}]
+    dual={**row,**{"file:"+k:v for k,v in row.items()}}
+    header={"HEADER":{k:"str" for k in dual}}
+    assert parse_response([header,dual])==[row]
+    assert parse_response([header])==[]
+    conflict=dict(dual);conflict["file:md5sum"]="b"*32
+    try:
+        parse_response([header,conflict])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Conflicting aliases accepted")
+
 
 def query(field=None,prefix=None):
     control=field is None
