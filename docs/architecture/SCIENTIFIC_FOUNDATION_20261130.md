@@ -494,3 +494,31 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_segment_photometry.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --controls-report "$root\benchmark-bk5n-detection-controls-20261130T195515613610Z.zip"
 ```
 Return benchmark-bk5n-segment-photometry-*.zip or traceback.
+
+
+## 27. T07c execution — target partition sensitivity
+
+Receipt benchmark-bk5n-segment-photometry-20261130T200044386809Z.zip, SHA-256 05a2b746508e746df472feed8e90511abb4f345718bca2b5117d11f93d6e7504, 175002 bytes, CRC clean. Reported clean execution fbe7685a6f99c37b89fa184fb7740ce07bfdce69. All seven parent hashes matched mounted files. Original FITS unchanged per local receipt, not directly accessed here. Independently verified exact equality of all six frozen P4 reference a75 fits (entire fit dictionaries), same support hash, 285 tile recombination comparisons for five partitions against P5.2, count closure exact, max blank mean / signal mean / formal variance discrepancy 8.67362e-19 / 1.73472e-18 / 5.29396e-23. All 36 fits interior full rank; no calibrated accuracy.
+
+| partition | pixels of 171884 in stratum | blocks | frozen reference g/r mag | Re g/r arcsec | n g/r |
+|---|---:|---:|---|---|---|
+| P5.2 | 0 | 57 | 16.970869/16.335750 | 27.054986/26.591832 | .679047/.680622 |
+| P5.3 | 56479 | 107 | 16.976870/16.344276 | 26.597159/26.151150 | .706108/.696877 |
+| gr islands | 66833 | 99 | 17.005755/16.371906 | 26.112545/25.599938 | .599482/.588587 |
+| gr dilated | 77679 | 98 | 17.001241/16.365067 | 26.238620/25.777272 | .609817/.604561 |
+| grz islands | 60385 | 100 | 17.012782/16.378397 | 25.962474/25.459034 | .594253/.583403 |
+| grz dilated | 70904 | 100 | 17.007941/16.371462 | 26.086851/25.634334 | .603154/.596970 |
+
+Full crop gr/grz 108/108 connected seeded islands each; original anchor inside both, so target signal can enter the source stratum. Jaccard on fit support gr vs grz islands .887956, dilated .889696; P5.3 vs gr islands .403330. At matched weights/sky grz minus gr island mags absolute <=.007513 in both bands; no evidence here of large gr photometry sensitivity specifically to adding z (fixed support and detector; not an upstream transfer test). All 36 extrema g 16.959249–17.071845, r 16.298410–16.413418, color .632594–.665171, Re g 24.986767–27.253973, r 24.818647–27.179721 arcsec, n g .559756–.731785, r .561524–.737273. Scenario range is not CI or validated accuracy. Reference frozen residual flux / observed support g/r: P5.2 3.503/2.420%, P5.3 4.084/3.142%, gr islands 5.569/4.609%, gr dilated 5.284/4.149%, grz islands 6.104/5.117%, grz dilated 5.777/4.628%. Greater residual may reflect rejecting contamination or suppressing target light; no true target parameters. T07c COMPLETE / STRUCTURAL SENSITIVITY CONFIRMED / NO ADOPTION.
+
+## 28. T07d redetected segmentation recovery — READY NOT RUN
+
+New scripts/benchmark_bk5n_segment_recovery.py commit 7bd4a6c28ef75d9e5da4377874eea56090325657. Exact frozen P5 driver and original estimator checks, six P5 parent receipts plus P5 and T07c receipts, all 22 original hashes before/after. Preserve 18 positions, nine eligible, four truths, known geometry, finite Moffat response, original sky fits, fixed IVAR and support. Require all 216 original fits replay, original support/sky/partition hashes, exact block counts/keys and numerical block means, same local sky offsets/tile IDs, no new positions. Add gr-only score islands using original T07c sigma4 threshold5, 8-connectivity, radius3px dilation. Detection uses common grz hard+primary support, r<=90 native-pixel circle; median reference from original common-valid 95–105 arcsec annulus held fixed before/after injection to isolate re-detection, no catalog used in score. Crop matches P5, not exact T07b score replay. No z signal injected or imputed. Compare six partitions: P5.2, P5.3, blank islands, redetected islands, blank dilated, redetected dilated. All preserve same observed support and fit same injected data. Two conditional weight schemes frozen and white-only, both robust; two background modes zero and local constant; 864 real-background fits plus 216 signal-only closures, 1080 planned. For each truth record changed stratum pixel counts, overlap and fraction of known injected flux in each stratum, not membership; compare paired absolute and signed recovery errors and joint flags, retain blocked outcomes. Signal-only uses real-image partitions, not a pure blind recovery test. No completeness, source photon noise, independent generator, z recovery, segmentation deblend or sky recalibration claim. Full script not compiled/run here; synthetic segmentation test embedded, not executed in this turn. No new data, no frozen numerical changes, no new branch/directory. Next step after receipt: evaluate whether redetection itself biases recovery and proceed to explicit scene modeling, including central DEV candidate stress. No scientific adoption or calibrated covariance.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_segment_recovery.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --injection-report "$root\benchmark-bk5n-spatial-injection-20261130T172516745034Z.zip" --segment-report "$root\benchmark-bk5n-segment-photometry-20261130T200044386809Z.zip"
+```
+Return benchmark-bk5n-segment-recovery-*.zip or traceback.
