@@ -86,3 +86,85 @@ Below, signed median recovered-minus-true magnitudes and fractional Re errors am
 Median retained injected flux between 110 and 180 arcsec (g; r agrees to rounding): baseline Gaia 98.33% for both truths; outer 3 FWHM 72.02/72.22%; outer 6 FWHM 33.36/34.63%. Calculated over all 16 scene footprints relative to direct unmasked finite-core signal. All 64 outer-mask 180 arcsec fits blocked by coverage. No total flux recovery claimed from these masks.
 
 Decision: preserve DB01 as development failure for current asymptotic accuracy. Do not apply a median injection bias correction to the galaxy, tune on Subaru radius, adopt a hard 140 arcsec truncation, or add King/second Sersic components merely to absorb scene contamination. Do not loosen coverage. Next development priority: source-aware forward modeling or robust spatial estimation on fixed native support, with synthetic response evaluated under the identical estimator and independent spatial tests. Rerun a frozen comparator and assess bias and failures on new prespecified controls, not just improve the already inspected sample. Independent integrated-light CFHT/HSC comparison remains outstanding. Resolved-star radii are a different tracer, not exact integrated-light truth. Existing conditional PSF/covariance and shared coadd exposures limit the interpretation of injection success; no upstream CCD reduction, PSF recovery, geometry inference or source shot noise in injections. NGC2146sat regression and untouched object-level holdout remain outstanding. No scientific adoption.
+
+## 2026-11-30 checkpoint — freeze source-stratified spatial candidate
+
+Evidence: `benchmark-stratified-injection-20261130T145226428896Z.zip`,
+SHA256 `281b64bfbe994582865e38ff0284a3533c3901a004bb002c6d4843bdc4dbf953`,
+member `stratified-injection.json`. Clean commit
+`baa05c39c8816fc5fc8a52760ab8814415339482`; originals unchanged according to receipt.
+P5.2 frozen comparator: spatial-injection parent from commit f229443;
+both comparator and candidate recipes available in the stratified receipt.
+
+Replay cohort: 20 planned positions, 4 blocked by target guard, 16 scene footprints evaluated.
+Eight truth/radius configurations blocked by coverage, 56 eligible. For each of the
+112 eligible real-background trial/mode combinations (both truths, both radii,
+zero and local constant), successful interior full-rank and joint-engineering-pass
+counts respectively:
+
+| Estimator | Interior / attempted | Joint pass / attempted |
+|---|---:|---:|
+| Annular GLS (previous checkpoint) | 88/112 | 5/112 |
+| Spatial linear | 95/112 | 11/112 |
+| Spatial joint soft-L1 | 110/112 | 30/112 |
+| Source-stratified spatial linear | 93/112 | 11/112 |
+| Source-stratified spatial joint soft-L1 | 110/112 | 48/112 |
+
+Paired spatial robust vs stratified robust: 110 trials interior in both; 105/110
+have lower mean absolute g/r magnitude error with stratification. Median of this
+per-trial mean absolute error changes from 0.126666 to 0.093221 mag.
+Joint-pass transitions across 112 attempted: 28 both, 20 new-only, 2 old-only,
+62 neither. No uncertainty intervals inferred by treating repeated truths/modes
+as independent.
+
+| Truth | Radius | Sky | P5.3 median dm g,r | P5.3 joint pass |
+|---|---:|---|---|---:|
+| extended | 110 | zero | -.0400, -.0471 | 13/14 |
+| extended | 110 | local | -.0712, -.0412 | 10/14 |
+| extended | 180 | zero | -.0766, -.0901 | 8/14 |
+| extended | 180 | local | -.1236, -.0965 | 4/14 |
+| Subaru-shape | 110 | zero | -.0922, -.1141 | 5/14 |
+| Subaru-shape | 110 | local | -.1325, -.0917 | 4/14 |
+| Subaru-shape | 180 | zero | -.1020, -.1277 | 2/14 |
+| Subaru-shape | 180 | local | -.1479, -.1466 | 2/14 |
+
+Additional-center cohort: five planned positions, one target-guard block, four
+scene footprints evaluated; only one position (1498p685, 1800,1800) passes
+coverage for the four truth/radius configurations. P5.3 robust joint pass 2/8
+versus P5.2 3/8. Both 110 arcsec zero-sky truths pass P5.3. Insufficient independent
+evidence. All 120 signal-only P5.3 fits (two estimators, 60 eligible truth/radius
+configurations across both cohorts) pass; max abs(dm) 4.910e-6 mag.
+Conditional numerical closure, not independent science accuracy.
+
+Freeze P5.3 candidate and P5.2 comparator at baa05c3: 64-pixel native tiles,
+partition by union of ordinary local catalog disks max(3 reference FWHM, 3 shape_r)
+capped at 30 arcsec, all original observed support retained, joint gr soft-L1
+c=2, fixed diagonal scales and area-fraction weighting as implemented,
+no retuning on new fields. No science adoption, no generalization claim.
+Within-tile cross-stratum covariance and correlated coadd noise are not calibrated.
+No correction of real target totals based on median injection bias.
+
+### P5.4 — predeclared external-field transfer test (NOT_RUN)
+
+Before any data inspection, nominate four DR11 North control coordinates (ICRS deg):
+(144.261250,68.591667), (154.261250,68.591667),
+(149.261250,66.591667), (149.261250,70.591667).
+These deterministic offsets are sky-position controls, not known empty fields or
+independent object-level holdouts. Discover intersecting native bricks via
+benchmark_preflight.py with width 0.1 arcmin, gr, target radius 140, sky 160–210,
+explicit download to existing DB01 data root. Preserve all receipts and candidate
+bricks; no replacement based on image brightness or recovery. Exclude overlaps
+with development brick IDs, deduplicate identical control brick IDs before
+fitting. Record actual WCS separation, coverage, exposure lineage where available.
+Freeze four native centers (810,810), (2790,810), (810,2790), (2790,2790)
+per unique control brick; same 210 arcsec crop half-width, original geometric
+coverage gates, same two truths and both fit radii/sky modes; all failures reported.
+Use the same synthetic core and reference scale hypotheses for direct transfer
+comparison; do not claim local empirical PSF or covariance calibration.
+No parameter changes or location replacement after results are seen.
+Compare P5.2 and P5.3 with paired errors and joint pass counts by field, retaining
+blocked-position denominators separately. Different sky areas do not guarantee
+independent exposures or calibrated uncertainties. External-field measurement
+driver remains to be implemented after the input receipts are available.
+Science HOLD until scene, covariance, PSF and independent integrated-light
+validation requirements are satisfied.
