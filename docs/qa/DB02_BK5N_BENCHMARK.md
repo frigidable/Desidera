@@ -115,3 +115,28 @@ foreach ($recipe in @('seeing-scaled','moffat-baseline')) {
     Write-Host "$recipe exit code: $LASTEXITCODE"
 }
 ```
+
+## 2026-11-30 — P1.1 execution (COMPLETE WITH EMPIRICAL g BLOCK; SCIENCE HOLD)
+
+Both receipts CRC-clean, all five new NPY arrays finite, nonnegative, unit sums and matching outer report hashes. All three PSF receipts have identical original hashes and frozen P0 lineage; P1.1 execution 2555faf06a515be9ad45456a019ff4ca57bb93c1, clean; local 11 originals unchanged, adjacent not yet checked. No measured shell exit code. See evidence ledger.
+
+| Recipe/band | Train/holdout | Negative mass fraction | Core FWHM arcsec | Median holdout absolute core residual / peak (core <= 1 guessed FWHM) |
+|---|---:|---:|---:|---:|
+| seeing-scaled g | not split; 6 eligible vs min 13 | — | — | — |
+| seeing-scaled r | 31/8 | .00905155 | 1.257246 | .01297414 |
+| seeing-scaled z | 52/13 | .01456047 | 1.003791 | .00759467 |
+| Moffat g | 75/20 | 0 by construction | 1.561950 | .01295819 |
+| Moffat r | 75/22 | 0 by construction | 1.193133 | .01571199 |
+| Moffat z | 75/21 | 0 by construction | 1.017735 | .01433522 |
+
+Moffat beta g/r/z 3.679644/3.763232/3.249866; 31x31 finite kernels, not validated infinite wings. Gaia ID sets exactly same per role in baseline and Moffat all bands; within each run no train/holdout overlap. Baseline g signed QA core median .01023095 versus Moffat .01295819; baseline r/z final .01400450/.01349314. Moffat not selected for lower residual; common positive conditional finite-kernel hypothesis available in all bands. Seeing-scaled r/z train/train intersections with baseline 24/40, holdout/holdout 2/4, new train/old holdout 5/11, new holdout/old train 6/9. Across recipes holdouts therefore not a common independent test; no ranked accuracy inference. g underflow before reconstruction (1900 screened, 6 accepted, min 10 train + 3 holdout); hypothesis of sky-induced ringing remains unresolved. No threshold lowered, no automatic PSF adoption. Seeing-scaled r/z retained for sensitivity. Core FWHM measures finite native kernel peak-axis intercept, not Tractor PSFSIZE equivalence.
+
+## P2.0 — native scene and residual sky, PREPARED NOT RUN
+
+Driver scripts/benchmark_bk5n_scene_sky.py introduced at a1b18fb0cbcb01524bc2f56aff1464b0fc97d7b5. All 22 inputs rehash before/after; exact P0 and Moffat receipt hashes. Use Moffat finite core widths for diagnostic catalogue disks only, including heuristic width transfer to adjacent brick. Native sky tiles pooled in a shared approximate east/north tangent coordinate system using original WCS pixel centres; no resampling, no averaging overlap. Native NPRIMARY=0 intersected with disjoint P0 primary RA/Dec bounds, report ownership discrepancies; no claim of pixel-level mosaic closure. Approximate common coordinates use delta RA cos(target Dec), delta Dec, no flux transformation; compare native tile means in nMgy/pixel. Exclude native BRIGHT/MEDIUM/GALAXY/CLUSTER for sky only, all inclusive catalogue rows from both bricks for uncapped max(k FWHM,3 SHAPE_R) sky veto. No environmental mask relaxation. Guards 120/150 arcsec, outer 210 arcsec; 64px tiles with >=50% support and no safe-pixel quadrant crossing, robust equal tile weight constant and plane using existing candidate/hull and quadrant holdouts; required hull 100 arcsec. Empty aperture calibration deliberately deferred, not passed. No source subtraction/photometry. Main brick occupancy in 0–25–50–75–100 arcsec rings and total 0–100: primary rows from both bricks; capped 30 arcsec disks max(3 FWHM,3 SHAPE_R); compare all and excluding L* references as sensitivity, neither is adopted ordinary-source mask; identify explicit object/environment exclusions after reviewing inventory. Counts/multiplicity diagnostic only, duplicate primary physical identities not resolved. Missing sizes use floor; count recorded. Outputs report and native previews. No regression or execution tested in chat; local compile/run pending. If support blocked retain the result, do not relax masks automatically. No final PSF or sky adoption.
+
+```powershell
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_scene_sky.py --directory "$root" --preflight "$root\benchmark-preflight-20261130T162209744976Z.json" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip"
+```
+Return benchmark-bk5n-scene-sky-*.zip, or traceback if no receipt.
