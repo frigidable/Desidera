@@ -46,9 +46,10 @@ def artifact(url,product,kind):
         return None
     # CADC direct-data URL must explicitly identify the archive.
     path=unquote(parsed.path).split("/")
-    if "CFHTMEGAPIPE" not in path:
+    archives=[v for v in ("CFHTMEGAPIPE","CFHTSG") if v in path]
+    if len(archives)!=1:
         return None
-    return "cadc:CFHTMEGAPIPE/"+name
+    return "cadc:"+archives[0]+"/"+name
 
 
 def inspect(path):
@@ -64,11 +65,11 @@ def inspect(path):
         if len(candidates)!=1:
             raise ValueError("Expected exactly one celestial image HDU")
         i,hdu,w=candidates[0]
+        # Check dimensions before decompressing pixels.
+        if max(hdu.header["NAXIS1"],hdu.header["NAXIS2"])>8500:
+            raise ValueError("Unexpected full mosaic or oversized cutout")
         arr=np.asarray(hdu.data)
         ny,nx=arr.shape
-        # Reject unexpectedly large full-stack products even if compressed.
-        if max(nx,ny)>8500:
-            raise ValueError("Unexpected full mosaic or oversized cutout")
         x,y=map(float,w.world_to_pixel(TARGET))
         if not (0<=x<nx and 0<=y<ny):
             raise ValueError("Target outside cutout")
@@ -135,7 +136,7 @@ def align(image,weight):
     delta=np.hypot(x2-xx,y2-yy)
     err=float(np.max(delta))
     same=image["inspection"]["shape"]==weight["inspection"]["shape"] and np.isfinite(err) and err<1e-4
-    return dict(sampled_grid_max_error_pix=err,same_shape=image["inspection"]["shape"]==weight["inspection"]["shape"],
+    return dict(sampled_grid_max_error_pix=err if np.isfinite(err) else None,same_shape=image["inspection"]["shape"]==weight["inspection"]["shape"],
                 status="SAMPLED_GRID_MATCH" if same else "BLOCKED_GRID_MISMATCH")
 
 
