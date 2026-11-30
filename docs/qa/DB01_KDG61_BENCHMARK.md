@@ -294,3 +294,91 @@ flag non-comparable parameters, discrepancies and missing uncertainties.
 P6.3 becomes literature reference audit; P6.4 comparison; P6.5 DESIDERA-only
 uncertainty assessment; P7 benchmark report. No further external FITS downloads
 required. Existing frozen estimator, evidence, z HOLD and science HOLD unchanged.
+
+## P6.3 — literature reference audit, 2026-11-30 (PARTIAL_COMPLETE)
+
+No additional external images or reductions. Search aliases KDG61, KDG 061,
+K61, KK81 and LEDA 29231. Keep original published photometric quantities and
+do not count literature compilations as independent observations. Direct rows
+from the following sources were inspected as available in accessible article
+text / preprints. Older ground-based rows below were transcribed from the
+discussion in Karachentsev et al. (2000), not independently retrieved from all
+original papers. Missing individual uncertainties remain missing.
+
+| Reference and provenance | Tracer / convention | Native published values |
+|---|---|---|
+| Karachentseva et al. 1984, as cited in Karachentsev et al. 2000, A&A 363, 117, pp. 121–122 | photographic Tautenburg | B_T=14.9, V_T=14.3, mu_B(0)=24.4, h=33 arcsec |
+| Karachentseva et al. 1987, same secondary source | photographic BTA | B_T=15.6, mu_B(0)=24.4 |
+| Johnson et al. 1997, same secondary source | isophotal CCD, limits 26–26.5 mag arcsec^-2 | V=15.68, R=15.10, I=14.64; NOT asymptotic |
+| Bremnes, Binggeli & Prugniel 1998, A&AS 129, 313; values cited in Karachentsev et al. 2000 | OHP CCD B/R | B_T=15.25, R_T=13.69, mu_B(0)=24.7, h=32 arcsec |
+| Karachentsev et al. 2000, A&A 363, 117, Table 1 | HST/WFPC2, circular aperture photometry, field-size caveat | V_T=14.2, (V-I)_T=1.4, mu_V(0)=23.5, h=32 arcsec, A_V=.23, DM_0=27.78; Table 3 M_V=-13.8 |
+| Sharina et al. 2008, MNRAS 384, 1544, Table 1, HST | Johnson–Cousins V/I; finite Dlim=2.69 arcmin | V_L=14.98, I_L=13.92, Re=48 arcsec, h=29 arcsec, mu_V(0)=24.00+/-.06, mu_I(0)=22.96+/-.09, effective (V-I)=1.04, A_V=.24 |
+| Sharina et al. 2008, Table 2, SDSS | g/r observations transformed to Johnson–Cousins B/R, finite Dlim=2.69 arcmin | B_L=15.66, R_L=14.50, Re=49 arcsec, h=29 arcsec, mu_B(0)=24.81+/-.07, mu_R(0)=23.44+/-.06, effective B-R=1.18 |
+| Makarova et al. 2010, MNRAS 406, 1152, Table 1 | compiled total B/R from Bremnes, mu_V and V-I from Sharina; q from Karachentsev 2004 | B_T,0=14.93, (B-R)_T,0=1.44, (V-I)_e,0=.94, mu_V(0)=23.76, q=.58, E(B-V)=.072; independent TRGB DM_0=27.77+/-.04, D=3.58+/-.07 Mpc |
+| Carlsten et al. 2019, ApJ 879, 13; arXiv:1901.07575v1 Table 1, section 3.1 | CFHT integrated Sersic, g shape then i normalization, AB extinction-corrected | D=3.66 Mpc, Re=35.3 arcsec (axis convention not explicit in inspected text), mu_i(0)=23.9+/-.1, g-i=.39+/-.10, Mi=-12.6+/-.1; derived g0=15.6074 and i0=15.2174 at DM=27.8174 |
+| Okamoto et al. 2019, ApJ 884, 128; arXiv:1909.12997 Tables 2–3 | completeness-corrected resolved RGB density, luminosity reconstructed from stars | Rh=81.6+/-.6 arcsec, n=.40+/-.01, h_exp=44.4+/-2.4 arcsec, King Rc=66+/-12, Rt=318+/-24 arcsec, q=.72, PA=53.1 deg; D=3.60+/-.43 Mpc, MV0=-13.38+/-.52, (V-I)0=1.36+/-.22 |
+
+Sources:
+- https://cdsarc.u-strasbg.fr/vizier/ftp/vizier/aa/papers/0363001/2300117.pdf
+- https://academic.oup.com/mnras/article/384/4/1544/959646
+- https://adsabs.harvard.edu/pdf/2008MNRAS.384.1544S
+- https://academic.oup.com/mnras/article/406/2/1152/1001553
+- https://arxiv.org/pdf/1901.07575 (served draft v1; journal table not retrieved)
+- https://arxiv.org/pdf/1909.12997
+- https://doi.org/10.3847/1538-4357/ab44a7
+
+Sharina et al. section 2.2 uses both circular and elliptical isophotes;
+the exact KDG61 radius-axis convention requires confirmation. Integrated
+V/I magnitudes are finite-aperture values, not total flux. Their large-galaxy
+radius/scale uncertainties can reach ~30%; quoted central-SB fit errors are
+not full systematic uncertainties. SDSS B/R values are not raw Sloan g/r.
+Makarova's background galaxy near the center and projected HII knot are
+physically relevant contaminants (HII coordinates J2000 09:57:07.48 +68:35:53.9);
+the central GC is a different object, not automatically a foreground star.
+
+Potential additional references not yet numerically audited: Cook et al.
+2014 MNRAS 445, 881 (VizieR J/MNRAS/445/881, tables 2–4, optical R25 / IR /
+UV matched apertures; AB ugriz where available); Carlsten et al. 2021 ApJ
+922, 267 (J/ApJ/922/267), 2022 ApJ 933, 47 (J/ApJ/933/47), inspect
+actual rows and photometry origin before using. Direct CDS row retrieval
+failed in this session. Carlsten et al. 2021 ApJ 908, 109 explicitly reuses
+Okamoto et al. for KDG61, MV=-13.4; not an independent luminosity.
+Kim & Lee 2021 ApJ 923, 152 is SBF-region photometry, not necessarily
+global colors. Chiboucas et al. 2013, AJ 146, 126 also warrants checking
+row provenance. No additional unverified numbers adopted. Some PDF
+screenshot requests failed; textual table extraction available, visual
+cross-check and Carlsten journal-version row still pending.
+
+### P6.4 — conditional comparison from existing target receipt (PARTIAL_COMPLETE)
+
+Input: benchmark-spatial-target-20261130T152209793543Z.zip,
+SHA256 effc2e7991d6ae0dc4e663c493ec82806cfd508c00c1a3167389c9de80f0c12a.
+Frozen median_free / gaia_astrometric / P5.3 / zero, no extinction:
+m_g=14.9618293, m_r=14.2608763, g-r=.700953,
+a_e=65.60318/65.11234 arcsec, n=1.118189/1.115244,
+q=.56149498, PA=49.077789 deg. Pixel area=.068644 arcsec^2.
+Derived circularized radius a_e sqrt(q)=49.15841/48.79061 arcsec.
+Derived intrinsic model SB (g/r, AB mag arcsec^-2):
+mu0=24.08826/23.37611, mu(Re)=26.16562/25.44711,
+mean within Re=25.41527/24.69801.
+Definitions: mu0=22.5-2.5log10(I0/pixel_area),
+mu(Re)=mu0+(2.5/ln10)*b_n, mean=m_tot+2.5log10(2*pi*q*a_e^2).
+These are model-derived diagnostics, not calibrated observational central SB.
+
+Circularized radii numerically close to Sharina's 48 and 49 arcsec;
+do not infer exact agreement absent matching axis, passband, aperture
+and estimator definitions. Major-axis Re is below Okamoto's RGB Rh
+by ~20%, but tracer mismatch prevents an accuracy verdict.
+PA difference from Okamoto ~4 degrees, q difference from catalogue
+Makarova ~.019. Carlsten reconstructed g0=15.6074 differs from uncorrected
+DESIDERA g by -.6456 mag; positive extinction correction to DESIDERA makes
+that difference more negative. Filter transformation and catalogued source
+membership not controlled; not a calibrated residual. No z/i comparison.
+No tuning to literature, no adopted asymptotic magnitude, science HOLD.
+
+Next minimal step: obtain published catalogue rows for Cook/LVL and ELVES
+where accessible, then matched aperture comparison on existing DESI images
+only when actual external apertures and passbands are known; no new
+third-party images. Assess DESIDERA uncertainty using existing injections,
+geometry/sky/source stress; do not treat sensitivity ranges as confidence
+intervals or repeated overlapping trials as independent.
