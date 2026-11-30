@@ -155,7 +155,7 @@ def main():
         segmentation[name]=dict(n_components=int(nlab),n_seeded_components=len(seedids),
             n_island_pixels=int(seg.sum()),n_dilated_pixels=int(expanded.sum()),
             island_sha256=native_boolean_mask_sha256(seg),dilated_sha256=native_boolean_mask_sha256(expanded),
-            target_candidate_inside=bool(seg[int(round(cy))-y0,int(round(cx))-x0]))
+            original_anchor_inside=bool(seg[int(round(cy))-y0,int(round(cx))-x0]))
     skies={k:np.array([ap["bands"][b]["sky_coefficients_nMgy_pix"][k][0] for b in FIT_BANDS]) for k in SKIES}
     noise=np.array(geo["trials"][REFERENCE]["result"]["block_scales"],float)
     out=dict(status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,geometry_adopted=False,
@@ -166,11 +166,11 @@ def main():
         pixel_area_arcsec2=area,partition_sha256=ap["partition_mask_sha256"],
         primary_sha256=native_boolean_mask_sha256(primary),coverage_thresholds=THRESHOLDS,
         skies_nMgy_pix=skies,coherent_scale_hypothesis=noise,
-        scale_policy="P3 inherited median 64px quadrant RMS; area-scaled diagonal plus formal variance, not calibrated covariance.",
+        scale_policy="Frozen area-scaled diagonal hypothesis versus white-only formal mean variance. Both conditional, robust threshold also changes; no calibrated covariance.",
         fit_policy="Unchanged DB01 P5.2/P5.3 estimator with original numerical starts and bounds, not a physical prior; same observed support and joint soft-L1 c=2.",
         geometry_policy="P3 reference only, fixed a75 native support; no geometry refit.",
         segment_policy="8-connected score >=5 islands with peak seeds at sigma4; plus radius3px dilation. No membership or pixel removal; target light may be inside islands. Not a calibrated segmentation.",
-        support_policy="P2.1 common grz valid and significant Gaia mask; full main vs primary ownership stress; complete ellipses a=60/75 arcsec; 5arcsec rings, eight sectors.",
+        support_policy="Exact P4 reference a=75 native support; common grz validity and significant Gaia mask; 5arcsec rings, eight sectors. No additional removed pixels.",
         covariance_calibrated=False,masked_flux_reconstructed=False,profiles={})
     backgrounds=[images[b] for b in FIT_BANDS]
     for label,key in (("reference",REFERENCE),):
@@ -214,6 +214,7 @@ def main():
                 old=p4["profiles"]["reference"]["domains"]["75:native"]
                 if mr["support_sha256"]!=old["support_sha256"] or n!=old["observed_pixels"]:
                     raise ValueError("P4 support replay differs")
+                mr["partition_pair_counts"]={a+":"+b:dict(intersection=int((use&pa&pb).sum()),union=int((use&(pa|pb)).sum())) for a,pa in partitions.items() if pa is not None for b,pb in partitions.items() if pb is not None and a<b}
                 comparator=None
                 for estimator,part in partitions.items():
                     blocks=block_system(rad,nodes,use,backgrounds,synthetic,[ivars[b] for b in FIT_BANDS],
