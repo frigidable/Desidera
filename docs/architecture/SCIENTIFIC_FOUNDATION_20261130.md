@@ -331,3 +331,36 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_psf_joint_radius.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --baseline-report "$root\benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip" --factorial-report "$root\benchmark-bk5n-psf-factorial-20261130T191834544349Z.zip"
 ```
 Return benchmark-bk5n-psf-joint-radius-*.zip or complete traceback.
+
+
+## 17. T03b execution — joint Moffat/sky radius sensitivity
+
+Receipt benchmark-bk5n-psf-joint-radius-20261130T192418554948Z.zip, SHA-256 4ebb21eca6476fab265088c995062e4b3b45d071f89d8fa5a44628fa1f5d3c4b, 201619 bytes, CRC clean. Clean reported execution 6eec4c4bcd13ec83ab1245a98d30b69c86c5b4d4; all five parent hashes independently matched mounted files. Original 22 FITS unchanged and synthetic nuisance test passed per local report; no direct FITS access here. Independently checked eligible train/holdout IDs, all ring pixel counts against saved support and normalized residual arithmetic (exact zero discrepancy). All six training fits terminate with ftol status 2, no active bounds, all 144 predictions successful. No claim of global optimum, calibrated residual likelihood or true infinite encircled energy.
+
+| Band | attempted | train / holdout eligible | mask-blocked train / holdout |
+|---|---:|---:|---:|
+| g | 95 | 46 / 15 | 29 / 5 |
+| r | 97 | 62 / 16 | 13 / 6 |
+| z | 96 | 61 / 17 | 14 / 4 |
+
+For each holdout define E=sum over three disjoint 1–2,2–3,3–4 prior-FWHM rings of abs(F_observed-sky - F_model)/F_model_core. This is observed masked-support diagnostic, not absolute PSF photometric error. All comparisons paired over eligible stars; nuisance flux and plane differ by model and are fit on core and disjoint outer ring. No independent sky truth.
+
+| Band | median E frozen / 15px / 4FWHM | 4FWHM better than frozen | median signed combined 1–4 residual frozen / 4FWHM |
+|---|---|---|---|
+| g | .06635320 / .06874167 / .05376085 | 12/15 | .04252995 / .02892732 |
+| r | .08968355 / .09327799 / .08599353 | 10/16 | .04585825 / .03815495 |
+| z | .09275815 / .08577060 / .08412552 | 12/17 | .08520779 / .07758994 |
+
+4FWHM median relative reduction 18.98/4.11/9.31%; total 34/48 band-specific holdouts, not independent samples. z positive combined residual 14/17 in all three models; 4FWHM signed median .07758994. May reflect imperfect wing shape, sky, neighbors, centering or spatial transfer; no identification as physical scattered light or relation to z diffuse loss. 4FWHM median signed individual ring g .024383/.010753/-.005087; r .025787/.012270/-.005958; z .009619/.024158/.027018. Model beta frozen/15px/4FWHM g 3.679644/3.689370/3.208939; r 3.763232/3.856999/3.572359; z 3.249866/3.212549/3.149645. Continuous geometric-mean axis FWHM in arcsec (15px vs 4FWHM) g 1.532453/1.511803, r 1.154583/1.146062, z .985417/.983581; not native pixel-integrated kernel width. The 4FWHM refers to prior width, fit radius 8.620/5.787/5.121 arcsec. Approximate eligible stellar counts within 300 arcsec of original target center (native scalar scale): train/holdout g 13/4, r 18/3, z 18/2; no local transfer validation. T03b COMPLETE / MODERATE PREDICTIVE IMPROVEMENT / PSF ADOPTION HOLD. No selected production shape or tail.
+
+## 18. T04a wide-wing/sky feasibility — READY NOT RUN
+
+New driver scripts/benchmark_bk5n_psf_wings.py commit a864ba1cb7407e80b23d8df36dfd6c6a4d41bc57. Reuses unchanged P16C, P16D, P17, P18, P20, with exact source blob checks, all six receipts, all 22 original input hashes before/after, exact prior star IDs/order and dependencies. Anchor to *frozen P1.1 Moffat* finite measured FWHM (not a selected T03b shape) to avoid changing sample/radial definition based on latest residual. Exclude all original P1 training and holdout identities, including stars blocked in T03b. P16C catalog-only fixed top16 eligible new Gaia IDs; P16D same cohort two neighbor masks and sky hypotheses; P17 prefix-preserved expansion to48, if enough candidates; P18 morphology-dependent mask and sky/octant sensitivity; P20 conditional common outer profile plus per-star sky offsets, blank controls and quadrant prediction. Retain all incomplete/cohort/support statuses and no replacement. Radius bands 4–22 measured FWHM, outer sky 22–26 and 26–30 measured FWHM, no claim of truly wing-free sky, no core-wing stitching or absolute flux calibration. Same-brick catalogue only, overlap and exposure dependence persist. No new data, no frozen numerical changes. Complete driver not run/compiled in chat; source interfaces checked. T02b remains blocked, z HOLD. After T04a review, prioritize T05/T07 signed diffuse transfer and independent gr scene diagnostics rather than indefinite core tuning.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_psf_wings.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --baseline-report "$root\benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip" --factorial-report "$root\benchmark-bk5n-psf-factorial-20261130T191834544349Z.zip" --joint-report "$root\benchmark-bk5n-psf-joint-radius-20261130T192418554948Z.zip"
+```
+Return benchmark-bk5n-psf-wings-*.zip or traceback.
