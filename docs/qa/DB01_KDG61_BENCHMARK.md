@@ -1,6 +1,6 @@
 # DB01 — KDG 61: native Legacy photometry benchmark
 
-Status: **NOT_RUN / DIAGNOSTIC_NOT_ADOPTED / SCIENCE HOLD**.
+Status: **DEVELOPMENT DIAGNOSTICS RUN / INJECTION ACCURACY NOT PASSED / SCIENCE HOLD**.
 Development sample, field group M81. Protocol initialized 2026-11-29.
 Source baseline: science/ngc2146sat at 01670fbee0eb46cd7f0a9f643e1f8ba88a3f4c97 (main at 14efa460a47fd8186d142d8ce628889e8d5a39e6).
 No changes to numerical code or NGC2146sat products.
@@ -54,3 +54,35 @@ Run predeclared sky, mask, PSF and radius sensitivity cases; reserve spatial hol
 - Scientific adoption: HOLD
 
 Keep shared algorithm fixes small, tested and separately reviewed before propagation to subsequent galaxy branches. Keep DB01-specific settings and evidence separate from generic defaults; never merge main automatically. DB02 and later branches are not created yet.
+
+## 2026-11-30 checkpoint — widefield injection recovery
+
+Evidence: `benchmark-wide-injection-20261130T142905353469Z.zip`,
+SHA256 `34dbf39f7ede55ac7dfcf0b1d6854b9420ad755273723e3b35bb3a6b387cdac1`;
+member `wide-injection.json`. Executed on clean commit
+`083ed72fa67147720b7c8aa72943460ff604c47f`; receipt records originals unchanged.
+The archive is local to the benchmark data root, not committed to Git.
+This checkpoint supersedes initialization NOT_RUN statuses only for the diagnostics actually executed.
+
+- P0: DR11 North five-brick gr widefield data, 40 original product fingerprints verified by run. DR9/DR11 North are not independent; z remains on diffuse-profile anomaly hold.
+- P1/P2 diagnostic work: finite Moffat core hypotheses, spatial sky holdouts, environment-aware M81 mask stress, frozen geometry, native signed annuli through 300 arcsec. No adopted PSF, calibrated noise covariance, physical source membership or total magnitude. Outer catalogue masks flatten the observed growth but remove substantial area; this is not evidence of an asymptote.
+- P5: 20 frozen positions, 4 blocked by target guard, 16 scene footprints evaluated; two blocked by coverage even with baseline Gaia masks. 128 truth/mask/radius configurations among the 16 positions: 72 coverage blocked (64 outer masks, 8 baseline), 56 evaluated. Three fit modes per evaluated configuration: 56/56 signal-only interior full rank, 88/112 real-background interior full rank, 24/112 blocked. No replacement positions.
+- Signal-only maximum absolute magnitude error 4.925e-6 mag; same synthetic core and known geometry in generation and recovery. Numerical closure, not independent validation.
+
+Truth cases: extended (Re=57 arcsec, n=1, q~0.5615), Subaru-shape (Re=81.6 arcsec, n=.4, q=.72); both g=15.05, r=14.36.
+Below, signed median recovered-minus-true magnitudes and fractional Re errors among interior full-rank real-background results only. Joint pass uses the previously proposed engineering targets: abs(delta m) <= .10 in both bands, abs(delta color) <= .05, abs(relative Re error) <= .10 in both, abs(delta n) <= .15 in both. Denominator 14 includes failed fits, excludes positions blocked by coverage; these are exploratory development targets, not calibrated acceptance gates.
+
+| Truth | Radius | Sky | Interior / attempted | Median dm g,r | Median relative Re g,r | Joint pass / attempted |
+|---|---:|---|---:|---|---|---:|
+| extended | 110 | zero | 14/14 | -.1221, -.1494 | .0780, .1015 | 2/14 |
+| extended | 110 | local | 14/14 | -.1388, -.1432 | .1090, .1207 | 1/14 |
+| extended | 180 | zero | 13/14 | -.1872, -.2347 | .1623, .1666 | 1/14 |
+| extended | 180 | local | 13/14 | -.2198, -.2112 | .1725, .1697 | 0/14 |
+| Subaru-shape | 110 | zero | 8/14 | -.1698, -.2025 | .0377, .0689 | 0/14 |
+| Subaru-shape | 110 | local | 7/14 | -.1815, -.2096 | .0285, .0437 | 1/14 |
+| Subaru-shape | 180 | zero | 10/14 | -.2476, -.2843 | .1316, .1508 | 0/14 |
+| Subaru-shape | 180 | local | 9/14 | -.2563, -.2558 | .1346, .1523 | 0/14 |
+
+Median retained injected flux between 110 and 180 arcsec (g; r agrees to rounding): baseline Gaia 98.33% for both truths; outer 3 FWHM 72.02/72.22%; outer 6 FWHM 33.36/34.63%. Calculated over all 16 scene footprints relative to direct unmasked finite-core signal. All 64 outer-mask 180 arcsec fits blocked by coverage. No total flux recovery claimed from these masks.
+
+Decision: preserve DB01 as development failure for current asymptotic accuracy. Do not apply a median injection bias correction to the galaxy, tune on Subaru radius, adopt a hard 140 arcsec truncation, or add King/second Sersic components merely to absorb scene contamination. Do not loosen coverage. Next development priority: source-aware forward modeling or robust spatial estimation on fixed native support, with synthetic response evaluated under the identical estimator and independent spatial tests. Rerun a frozen comparator and assess bias and failures on new prespecified controls, not just improve the already inspected sample. Independent integrated-light CFHT/HSC comparison remains outstanding. Resolved-star radii are a different tracer, not exact integrated-light truth. Existing conditional PSF/covariance and shared coadd exposures limit the interpretation of injection success; no upstream CCD reduction, PSF recovery, geometry inference or source shot noise in injections. NGC2146sat regression and untouched object-level holdout remain outstanding. No scientific adoption.
