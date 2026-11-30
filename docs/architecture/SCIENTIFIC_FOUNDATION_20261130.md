@@ -303,3 +303,31 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_psf_factorial.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --baseline-report "$root\benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip"
 ```
 Return benchmark-bk5n-psf-factorial-*.zip or full traceback. P6 remains paused; T02b, T05/T07, science adoption HOLD.
+
+
+## 15. T03a execution — fixed-cohort sky/smoothing factorial
+
+Receipt benchmark-bk5n-psf-factorial-20261130T191834544349Z.zip, SHA-256 36ed756871797f8b55ce2841cb3a745ed78a1414404946c2d77260601f490242, 636574 bytes, CRC clean. Clean reported execution 3145e360a4eb203cdc23dbbb866d387a26f4c5ce. All four parent hashes independently matched mounted files. Original 22 FITS unchanged per local report; no direct FITS access here. Independently compared exact saved star records to P1.0, Gaia IDs/order to Moffat; independently recomputed negative absolute mass for all 18 finite 31x31 signed arrays (agreement within 1e-14). All 18 reconstructed, all three reference replays pass per driver, all reference and matching-sky signed holdout inventories complete (75 train per band, 20/22/21 holdouts), no star replacement. Photutils 2.0.2 reports no explicit convergence Boolean for any of the 18: UNKNOWN, not passed.
+
+| inner radius px / smoothing | g negative mass | r | z |
+|---|---:|---:|---:|
+| 8 quartic | .040708323 | .028952659 | .030280296 |
+| 8 quadratic | .040953635 | .024176039 | .024621928 |
+| 10 quartic | .030474462 | .017696406 | .015069280 |
+| 10 quadratic | .027712797 | .015473827 | .011287448 |
+| 12 quartic | .017027865 | .007755251 | .007556606 |
+| 12 quadratic | .014201146 | .006811602 | .005148127 |
+
+12/18 pass unchanged sign screen (2/5/5); all six 12px models pass. 10 to 12 quartic reduction 44.12/56.18/49.85%. Median absolute signed core residual / observed peak on original baseline-sky holdouts: reference quartic .010230954/.014004501/.013493143; 12 quartic .010080609/.013443948/.014039486; 12 quadratic .010812622/.013785055/.016323379; frozen nonnegative Moffat .012958192/.015711995/.014335216. Smaller negative mass does not uniquely predict better shape. g 1.5 prior-FWHM growth median absolute mismatch .00681288 (baseline) to .01196862 (12 quartic), .01090816 (12 quadratic); same 20 complete disks. r 2FWHM .01474795 to .01524697/.01460094 (22); z 3FWHM .02695198 to .03270581/.02838358 (8). No complete 4FWHM disk anywhere. These are ratios to observed/model core flux, not total encircled energy. All negative mass outside 1 prior FWHM. Median b0 shifts 8 minus 10 px +.00072957/+.00087345/+.00134796 nMgy/pix; 12 minus 10 -.00053682/-.00058104/-.00079277; negative shifts in 92/95,84/97,86/96 stars. Fixed cohort demonstrates sensitivity of signed reconstruction to sky annulus and smoothing, consistent with (not proof of) wing absorption. T03a COMPLETE / SIGN SCREEN IMPROVED / PSF ADOPTION HOLD. No calibrated convergence, wide wings, spatial transfer, or adopted PSF, no inference on diffuse z integrity.
+
+## 16. T03b joint radius comparison — READY NOT RUN
+
+New scripts/benchmark_bk5n_psf_joint_radius.py commit cd4903a927cbce7a53f67431bc10d14908ac0c7b, blob 2add0e1b71c9c962b8ada33e81ee2874f1578f1a. Five exact receipts, clean checkout, frozen source checks M1 and empirical; all 22 originals before/after. Reuse unchanged pixel-integrated M1 fitting on raw pixels and free per-star sky plane, flux and centroid. All original 288 stars attempted on native 81x81 stamps; do not extend/replenish original cohort. Mask all other same-brick catalog sources including nonprimary with uncapped max(2 prior FWHM,3 shape_r/local scale); missing shape has only the minimum radius hypothesis. No complete-star isolation gate; core must be fully usable, outer rings >=50% with >=4 occupied octants (engineering only), target guard and hard quality masks preserved. Common eligibility for both radius fits and frozen-shape control, record reasons/coverage/hashes, require 10 training and 3 holdout stars. Compare 15px and 4 prior-FWHM radius on same 81px stamp and same cohort, with frozen P1.1 analytic Moffat shape on that cohort as descriptive control (not exact training replay). Holdout shape fixed, DAO center fixed, solve flux/plane on r<1 FWHM and 4.25–4.75 FWHM, evaluate disjoint 1–2,2–3,3–4 FWHM rings on identical observed support. Sky nuisance differs by model; not independent sky truth; raw shape/plane degeneracy and residual neighbors remain. Record fit bounds, condition, signed and absolute residual and normalized ring sums. Synthetic same-family nuisance closure self-test is embedded and required on user machine; not executed here. Source inspected but full driver not compiled or run in chat. No accepted kernel export. This is a joint core/intermediate-wing feasibility experiment, not P20 far-wing calibration. P20 native bright-star/blank controls and spatial transfer follow after interpreting results. T02b remains blocked at galaxy scale, z HOLD, P6 paused, no new data or frozen algorithm changes.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_psf_joint_radius.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --baseline-report "$root\benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip" --factorial-report "$root\benchmark-bk5n-psf-factorial-20261130T191834544349Z.zip"
+```
+Return benchmark-bk5n-psf-joint-radius-*.zip or complete traceback.
