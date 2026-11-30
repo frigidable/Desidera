@@ -40,6 +40,10 @@ The complete scientific/UI implementation from PRs #39–#43 is now in `main`. T
 
 For exact merge SHAs, QA scope, CI evidence and classification of historical remote branches, read the [2026-11-09 integration checkpoint](docs/validation/REPOSITORY_CHECKPOINT_2026-11-09.md). The detailed [PSF core/wings audit](docs/qa/PSF_CORE_WINGS_VALIDATION.md) remains the scientific source of truth.
 
+### Observational benchmark programme — branch checkpoint
+
+See the [24-object benchmark programme](docs/qa/BENCHMARK_PROGRAM.md), [DB01 KDG 61 closeout](docs/qa/DB01_KDG61_FINAL_REPORT.md), [chronological protocol](docs/qa/DB01_KDG61_BENCHMARK.md) and [evidence ledger](docs/qa/DB01_KDG61_EVIDENCE.csv). On `science/kdg61`, DB01 development is **COMPLETE_WITH_LIMITATIONS**: relative recovery improvement observed, absolute accuracy not passed, uncertainty calibration and science adoption **HOLD**. This branch evidence is not a merged feature or certified science result. DB02 BK5N is next; 11 holdout objects remain reserved.
+
 ### Network and data safety
 
 Creating or reopening a project must not redownload its science FITS. Archive downloads require the documented download actions. A display-only RGB preview **may be requested automatically for the selected galaxy** when it is absent from cache; disable this with `DESIDERA_DISABLE_AUTOMATIC_RGB=1`. Remote Viewer tiles and RGB previews are not calibrated science inputs.
