@@ -182,7 +182,7 @@ def main():
     if verified_dq is None:raise ValueError("77275 replay required")
     # Matched coadd center intersection; native radii enforced at angular boundaries.
     # Include 77275 DQ=0 in every group containing it, other exposures remain weight-only.
-    groups=[("central",CENTRAL)]+[(exp,(exp,)) for exp in EXP_IDS]
+    groups=[("central",CENTRAL)]+[("77275_vs_"+exp,("77275",exp)) for exp in EXP_IDS[1:]]+[(exp,(exp,)) for exp in EXP_IDS]
     out={}
     dr=np.hypot(east-PEAK[0],north-PEAK[1])
     for name,exps in groups:
@@ -237,7 +237,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
     result=dict(status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,git_commit=commit,git_dirty=False,
         parent_sha256=dict(ccd=CCD_SHA,lineage=LINEAGE_SHA,download=DOWNLOAD_SHA,scene=SCENE_SHA,spatial=SPATIAL_SHA),
-        policy="Exact verified archive OOI/OOW only; 77275 DQ=0, others positive weight only. Reciprocal centers not identical footprints, no PSF matching, scalar conditional calibration. Fixed 1.5 arcsec core veto scale. Central triple and each exposure separately; no quarantine pixels, no adopted masks or fluxes.",
+        policy="Exact verified archive OOI/OOW only; 77275 DQ=0, others positive weight only. Reciprocal centers not identical footprints, no PSF matching, scalar conditional calibration. Fixed 1.5 arcsec core veto scale. Central triple, reference CCD pairs and each exposure separately; no quarantine pixels, no adopted masks or fluxes.",
         quarantine_used=False,calibration_adopted=False,uncertainty_calibrated=False,
         replay_77275_pass=True,synthetic_self_test_pass=True,originals_unchanged=True,peak_east_north=PEAK,
         exposures=meta,failures=failed,groups=out,npz_sha256=hashlib.sha256(data).hexdigest())
