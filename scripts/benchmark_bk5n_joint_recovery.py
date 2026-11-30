@@ -131,7 +131,7 @@ def main():
     if sum(ident(s)==TARGET_ID for s in catalog)!=1: raise ValueError("Target candidate identity")
     cra=np.array([s["ra_deg"] for s in catalog]);cdec=np.array([s["dec_deg"] for s in catalog])
     sizes=np.array([max(0.,float(s["shape_r_arcsec"] or 0.)) for s in catalog])
-    sig=np.array([s["type"]=="PSF" and significant_astrometry(s) for s in catalog],bool)
+    gaia_mask=np.array([s["type"]=="PSF" and significant_astrometry(s) for s in catalog],bool)
     ordinary=np.array([s["brick_primary"] and ident(s)!=TARGET_ID for s in catalog],bool)
     width=float(ap["reference_common_core_fwhm_arcsec"])
     kernels={}
@@ -198,7 +198,9 @@ def main():
                     raise ValueError("Common ownership mismatch")
                 hard &= own
                 lp=pos-[x0,y0]
-                base=hard&~circle_union(hard.shape,lp[sig],np.full(int(sig.sum()),3*width/scale))
+                if gaia_mask.dtype!=np.bool_ or gaia_mask.shape!=(len(lp),):
+                    raise RuntimeError("Frozen Gaia mask identity differs")
+                base=hard&~circle_union(hard.shape,lp[gaia_mask],np.full(int(gaia_mask.sum()),3*width/scale))
                 partition=circle_union(hard.shape,lp[ordinary],np.minimum(30.,np.maximum(3*width,3*sizes[ordinary]))/scale)
                 sky=hard.copy()
                 for flag in ("BRIGHT","MEDIUM","GALAXY","CLUSTER"):
@@ -265,16 +267,16 @@ def main():
                         cf=np.zeros(2) if truth=="galaxy_only" else COMPACT_FLUX
                         signal=gal+(0. if truth=="galaxy_only" else tm[truth]*cf)
                         entry=c["truths"][truth]=dict(compact_truth_nMgy=cf,fits={})
-                        for policy,sig in scales.items():
+                        for policy,fit_sigma in scales.items():
                             if truth in models:
-                                q=recovery(fit_scene(signal,sig,resp,nodes,models[truth],start,counts,core,node,area),pars,truthflux,cf)
+                                q=recovery(fit_scene(signal,fit_sigma,resp,nodes,models[truth],start,counts,core,node,area),pars,truthflux,cf)
                                 entry["fits"]["signal_only:"+truth+":"+policy]=q
                                 if q["status"]!="DIAGNOSTIC_NOT_ADOPTED":raise RuntimeError("Matched pure signal fit blocked")
                                 np.testing.assert_allclose(q["parameters"],pars,rtol=1e-5,atol=1e-8)
                                 np.testing.assert_allclose(q["compact_flux_nMgy"],cf,rtol=1e-5,atol=1e-7)
                             for name,template in models.items():
                                 try:
-                                    q=recovery(fit_scene(signal+blank,sig,resp,nodes,template,start,counts,core,node,area),pars,truthflux,cf)
+                                    q=recovery(fit_scene(signal+blank,fit_sigma,resp,nodes,template,start,counts,core,node,area),pars,truthflux,cf)
                                 except (ValueError,np.linalg.LinAlgError) as exc:
                                     q=dict(status="BLOCKED_NUMERICAL",reason=str(exc),joint_engineering_pass=False)
                                 entry["fits"]["zero:"+name+":"+policy]=q
