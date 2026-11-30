@@ -16,6 +16,7 @@ from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
 from lsbpipe.photometry.residual_sky_diagnostic import candidate, features
 from lsbpipe.photometry.sky_masks import native_boolean_mask_sha256
 from lsbpipe.surveys.legacy import BrickHit, product_for
+from lsbpipe.survey import named_bit
 
 BRICKS = ("1508p682", "1515p682")
 MOFFAT_SHA = "3e43fe334eb82db9ff582bcf7611e085e99a3b5c56844ae6ed094818a6868903"
@@ -160,8 +161,8 @@ def main():
                 own=nominal&native
                 safe0=valid&own
                 for flag in ("BRIGHT","MEDIUM","GALAXY","CLUSTER"):
-                    if flag not in f.mask_reasons: raise ValueError("Missing native mask reason "+flag)
-                    safe0 &= ~f.mask_reasons[flag][sl]
+                    # CLUSTER is a defined semantic bit but not a legacy_validity reason.
+                    safe0 &= ~named_bit(f.maskbits[sl], flag)
                 cx,cy=w.all_world2pix(cra,cdec,0)
                 pos=np.column_stack((cx-x0,cy-y0))
                 if not np.isfinite(pos).all(): raise ValueError("Nonfinite catalogue positions")
