@@ -135,28 +135,42 @@ def main():
             ps.append(CCDProductSpec(v["role"], safe_path(root, actual["relative_path"]),
                                      actual["sha256"], v["expected_md5"], hdu, forensic))
         r = inspect_mosaic_ls9_triplet(expected, ps)
-        r["asserted_coadd_constituent"] = True
-        r["joint_independent_likelihood_allowed"] = False
-        # The core key covers the core record, not the later association annotations.
-        observations.append(r)
+        # The association has its own scope; leave the keyed core record intact.
+        expected_blocked = any(v["status"] != "ARCHIVE_BYTES_VERIFIED" for v in items)
+        expected_status = "BLOCKED" if expected_blocked else "NATIVE_DIAGNOSTIC_INPUT_ONLY"
+        # A quarantined DQ must block, but no other unexpected product failure
+        # can be hidden behind that expected block.
+        checks = all((r["products"][v["role"]]["status"] == "PRODUCT_DIAGNOSTIC_VERIFIED"
+                      if v["status"] == "ARCHIVE_BYTES_VERIFIED"
+                      else r["products"][v["role"]].get("fits_status") == "NOT_READ"
+                           and "ARCHIVE_MD5_MISMATCH" in r["products"][v["role"]]["reasons"]
+                           and "FORENSIC_ONLY" in r["products"][v["role"]]["reasons"])
+                     for v in items)
+        observations.append(dict(evidence=r, asserted_coadd_constituent=True,
+                                 joint_independent_likelihood_allowed=False,
+                                 expected_status=expected_status,
+                                 expected_gate_pass=bool(checks and r["status"] == expected_status)))
         print(exp, detector, r["status"], r["reasons"], flush=True)
     verify()
     if git("status", "--porcelain") or git("rev-parse", "HEAD") != commit:
         raise RuntimeError("Checkout changed")
+    gate_pass = (coadd["status"] == "NATIVE_DIAGNOSTIC_INPUT_ONLY"
+                 and bool(observations) and all(v["expected_gate_pass"] for v in observations))
     result = dict(schema="desidera.core-01a-real-validation/1",
                   git_commit=commit, git_dirty=False, originals_unchanged=True,
                   parent_sha256=dict(download=a.download_sha256, lineage=a.lineage_sha256, ccd=a.ccd_sha256),
                   input_count=len(inputs), coadd=coadd, ccd_observations=observations,
                   science_adopted=False, independence_certified=False,
                   quarantine_pixels_read=False, calibration_adopted=False,
-                  status="DIAGNOSTIC_NOT_ADOPTED")
+                  expected_gate_pass=gate_pass,
+                  status="DIAGNOSTIC_NOT_ADOPTED" if gate_pass else "UNEXPECTED_INPUT_GATE_FAILURE")
     result["evidence_sha256"] = evidence_key(result)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = root/f"core-01a-observation-evidence-{stamp}.json"
     with path.open("x", encoding="utf-8") as f:
         json.dump(result, f, indent=2, allow_nan=False)
     print("Report:", path)
-    return 0
+    return 0 if gate_pass else 2
 
 
 if __name__ == "__main__":
