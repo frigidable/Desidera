@@ -1,0 +1,165 @@
+"""DB01 headless PSF-0: native full-brick Gaia/Tractor core and holdout QA.
+
+No network, GUI, changes to originals, or science adoption. One ZIP report.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import platform
+import subprocess
+import zipfile
+
+import numpy as np
+
+from lsbpipe.photometry.native_fits import load_native_legacy_quartet
+from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
+from lsbpipe.photometry.psf_survey_defaults import suggest_detection_fwhm_from_psfsize
+from lsbpipe.photometry.psf_empirical import (
+    PSF0Config, PSF0QualityError, build_empirical_coadd_psf,
+)
+from lsbpipe.surveys.legacy import BrickHit, product_for
+
+TARGET = (149.261250, 68.591667)
+BRICK = "1492p685"
+RELEASE, REGION = "dr11", "north"
+BANDS = ("g", "r", "z")
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def clean(v):
+    if isinstance(v, np.ndarray):
+        return clean(v.tolist())
+    if isinstance(v, np.generic):
+        return clean(v.item())
+    if isinstance(v, dict):
+        return {str(k): clean(x) for k, x in v.items()}
+    if isinstance(v, (tuple, list)):
+        return [clean(x) for x in v]
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--directory", type=Path, required=True)
+    p.add_argument("--download-report", type=Path, required=True)
+    a = p.parse_args()
+    root = a.directory.resolve(strict=True)
+    source = json.loads(a.download_report.read_text(encoding="utf-8"))
+    if source.get("schema") != "lsbpipe.legacy-download-report/0.1" or not source.get("complete"):
+        raise ValueError("Complete original download report required")
+    field = source["field"]
+    if (field["ra_deg"], field["dec_deg"]) != TARGET:
+        raise ValueError("Download report target mismatch")
+    entries = {x["relative_path"]: x for x in source["results"]}
+    if len(entries) != len(source["results"]):
+        raise ValueError("Duplicate download report paths")
+    hit = BrickHit(RELEASE, REGION, BRICK, 0., 0., 0., 0., {b: 1 for b in BANDS})
+    expected = {}
+    for kind in ("image", "invvar", "nexp", "maskbits", "tractor"):
+        for band in ((None,) if kind in ("maskbits", "tractor") else BANDS):
+            path = product_for(hit, kind, band).relative_path
+            entry = entries[path]
+            if entry["state"] not in ("DOWNLOADED", "REUSED_LOCAL_UNVERIFIED"):
+                raise ValueError(f"Unusable download receipt: {path}")
+            actual = sha(root / path)
+            if actual != entry["sha256"]:
+                raise ValueError(f"Original bytes differ from receipt: {path}")
+            expected[(kind, band)] = actual
+    repo = Path(__file__).resolve().parent.parent
+    report = {
+        "status": "DIAGNOSTIC_NOT_ADOPTED", "science_adopted": False,
+        "target": TARGET, "brick": BRICK, "release": RELEASE, "region": REGION,
+        "python": platform.python_version(),
+        "git_commit": subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip(),
+        "git_dirty": bool(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip()),
+        "download_report_sha256": sha(a.download_report),
+        "original_hashes_verified": {f"{k}:{b}": v for (k, b), v in expected.items()},
+        "target_guard_arcsec": 140., "guard_scope": "provisional PSF star exclusion only",
+        "core_only": True, "wings_validated": False,
+        "spatial_transfer_validated": False, "bands": {},
+        "nonfinite_json_policy": "null denotes nonfinite numeric diagnostic, never zero",
+    }
+    kernels = {}
+    for band in BANDS:
+        row = report["bands"][band] = {}
+        print(f"{band}: loading full native quartet", flush=True)
+        try:
+            frame = load_native_legacy_quartet(
+                root, release=RELEASE, region=REGION, brick=BRICK, band=band,
+                hash_inputs=True, require_explicit_bunit=True)
+            hashes = {k: expected[(k, None if k == "maskbits" else band)]
+                      for k in ("image", "invvar", "nexp", "maskbits")}
+            if dict(frame.source_evidence["local_hashes"]) != hashes:
+                raise ValueError("Native loader hash mismatch")
+            matcher = read_native_tractor_gaia(
+                root, release=RELEASE, region=REGION, brick=BRICK, frame=frame)
+            if matcher.source_sha256 != expected[("tractor", None)]:
+                raise ValueError("Tractor hash mismatch")
+            seeing = suggest_detection_fwhm_from_psfsize(frame, target_icrs_deg=TARGET)
+            row["seeing_prior"] = seeing
+            if not seeing["available"]:
+                raise ValueError("No verified local seeing prior; no arbitrary fallback")
+            cfg = PSF0Config(guessed_fwhm_pix=seeing["suggested_detection_fwhm_pix"],
+                             star_catalog_policy="gaia_strict")
+            row["recipe_sha256"] = cfg.digest
+            print(f"{band}: FWHM detection prior {cfg.guessed_fwhm_pix:.3f} px; building PSF", flush=True)
+            result = build_empirical_coadd_psf(
+                frame, target_icrs_deg=TARGET, target_protection_arcsec=140.,
+                config=cfg, catalog_matcher=matcher, extended_research_qa=False)
+            row.update(status="EXPERIMENTAL_CORE_ONLY", report=result.report())
+            for label, stars in (("train", result.training), ("holdout", result.holdout)):
+                samples = []
+                for star in stars:
+                    x, y = int(round(star.x_pix)), int(round(star.y_pix))
+                    if 0 <= x < frame.shape[1] and 0 <= y < frame.shape[0]:
+                        samples.append({"star_id": star.star_id, "ra": star.ra_deg,
+                                        "dec": star.dec_deg, "nexp_center": int(frame.nexp[y, x])})
+                row[label + "_positions"] = samples
+            buf = io.BytesIO()
+            np.save(buf, result.kernel, allow_pickle=False)
+            kernels[band] = buf.getvalue()
+        except PSF0QualityError as exc:
+            row.update(status="QUALITY_BLOCKED", reason=str(exc), diagnostics=exc.diagnostics)
+        except (ValueError, RuntimeError, OSError) as exc:
+            row.update(status="BLOCKED", reason=str(exc))
+        finally:
+            # Full-brick arrays are large; do not keep frames across filters.
+            frame = matcher = result = None
+        print(f"{band}: {row['status']}", flush=True)
+    for (kind, band), digest in expected.items():
+        if sha(root / product_for(hit, kind, band).relative_path) != digest:
+            raise RuntimeError("Original input changed during PSF run")
+    report["originals_unchanged"] = True
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    out = root / f"benchmark-psf0-{stamp}.zip"
+    temp = out.with_suffix(".partial")
+    try:
+        with zipfile.ZipFile(temp, "x", compression=zipfile.ZIP_DEFLATED) as z:
+            for band, data in kernels.items():
+                z.writestr(f"{band}-kernel.npy", data)
+                report["bands"][band]["kernel_sha256"] = hashlib.sha256(data).hexdigest()
+            z.writestr("psf0-report.json", json.dumps(clean(report), indent=2, allow_nan=False))
+        temp.rename(out)
+    finally:
+        temp.unlink(missing_ok=True)
+    print(f"Report: {out}", flush=True)
+    return 0 if len(kernels) == len(BANDS) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
