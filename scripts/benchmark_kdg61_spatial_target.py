@@ -26,6 +26,8 @@ def main():
     for name in ("directory","annular-report","aperture-report","moffat-report","gls-report",
                  "environment-report","external-report"):
         p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--partition-audit-parent",type=Path,
+                   help="Audit frozen target catalogue partition; no target fits")
     a=p.parse_args()
     root=a.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parent.parent
@@ -102,6 +104,7 @@ def main():
             astmask=circle_union(sep.shape,pos[ast],np.full(int(ast.sum()),3*width))
             stressmask=circle_union(sep.shape,pos[stress],np.maximum(3*width,3*sizes[stress]))
             partition=circle_union(sep.shape,pos[ordinary],np.minimum(30./scale,np.maximum(3*width,3*sizes[ordinary])))
+            catalog=list(m.rows)
             del m
         images[b]=frame.image_nMgy[sl].copy()
         ivars[b]=frame.invvar_nMgy2[sl].copy()
@@ -137,6 +140,10 @@ def main():
         sky_policy="Zero and two frozen widefield constant alternatives; no new fit or uncertainty propagation.",
         limitations="Conditional finite core, diagonal scale hypothesis, fixed geometry, no calibrated covariance, no bias correction, no extinction correction, no independent integrated-light validation. Model total is extrapolated, not an observed asymptote.",
         covariance_calibrated=False,masked_flux_reconstructed=False,profiles={})
+    if a.partition_audit_parent is not None:
+        audit_partition(a,root,out,entries,ann,catalog,pos,sizes,ordinary,width,scale,
+                        east,north,images,original_masks,primary,partition)
+        return 0
     noise=np.asarray(gls["noise"]["split"]["coherent_scales"],float)
     backgrounds=[images[b] for b in BANDS]
     for name in ("median_free","fixed_seed"):
@@ -216,6 +223,121 @@ def main():
         tmp.unlink(missing_ok=True)
     print(f"Report: {dest}",flush=True)
     return 0
+
+
+def audit_partition(a,root,out,entries,ann,catalog,pos,sizes,ordinary,width,scale,
+                    east,north,images,original_masks,primary,partition):
+    """Attribute existing partition to catalogue footprints without changing it."""
+    path=a.partition_audit_parent
+    if sha(path)!="effc2e7991d6ae0dc4e663c493ec82806cfd508c00c1a3167389c9de80f0c12a":
+        raise ValueError("Unexpected frozen spatial target archive")
+    parent=read(path,"spatial-target.json")
+    if (parent["parent_sha256"]!=out["parent_sha256"] or parent["original_hashes_verified"]!=out["original_hashes_verified"]
+        or parent["partition_sha256"]!=out["partition_sha256"] or parent["git_dirty"]
+        or parent["science_adopted"] or not parent["originals_unchanged"]):
+        raise ValueError("Partition audit lineage mismatch")
+    node=np.asarray(ann["profiles"]["median_free"]["node"],float)
+    rad,sector=ellipse(east,north,node)
+    rings=np.searchsorted(EDGES,rad,side="right")-1
+    domain=(rings>=0)&(rings<N)
+    use=domain&original_masks["gaia_astrometric"]&primary
+    prior=parent["profiles"]["median_free"]["masks"]["gaia_astrometric"]
+    if native_boolean_mask_sha256(use)!=prior["support_sha256"] or use.sum()!=prior["observed_pixels"]:
+        raise ValueError("Frozen target support mismatch")
+    observed=np.array([images[b][use].sum() for b in BANDS])
+    if not np.allclose(observed,prior["observed_signed_flux_nMgy"]["zero"],rtol=1e-10,atol=1e-9):
+        raise ValueError("Frozen target flux mismatch")
+    radii=np.minimum(30./scale,np.maximum(3*width,3*sizes))
+    nx=use.shape[1];ny=use.shape[0]
+    multiplicity=np.zeros(use.shape,np.int32)
+    groups={}
+    group_members={}
+    footprints=[]
+    # Groups are catalogue descriptors, not membership determinations.
+    coords=SkyCoord([q["ra_deg"] for q in catalog],[q["dec_deg"] for q in catalog],unit=u.deg,frame="icrs")
+    anchor=SkyCoord(*TARGET,unit=u.deg,frame="icrs")
+    sep=anchor.separation(coords).arcsec;pa=anchor.position_angle(coords).rad
+    cr,_=ellipse(sep*np.sin(pa),sep*np.cos(pa),node)
+    for i in np.flatnonzero(ordinary):
+        x,y=pos[i];radius=radii[i]
+        lx,hx=max(0,int(np.floor(x-radius))),min(nx,int(np.ceil(x+radius))+1)
+        ly,hy=max(0,int(np.floor(y-radius))),min(ny,int(np.ceil(y+radius))+1)
+        if hx<=lx or hy<=ly: continue
+        yy,xx=np.ogrid[ly:hy,lx:hx]
+        disk=(xx-x)**2+(yy-y)**2<=radius**2
+        sl=np.s_[ly:hy,lx:hx]
+        keep=disk&use[sl]
+        count=int(keep.sum())
+        if not count: continue
+        q=catalog[i];typ=str(q["type"]);ref=str(q["ref_cat"])
+        multiplicity[sl]+=keep
+        labels=("type:"+typ,"ref_cat:"+ref,
+            "centroid_inside_110" if cr[i]<110 else "centroid_outside_110",
+            "cap30" if radius*scale>=30.-1e-9 else "uncapped",
+            "shape_r_ge10" if sizes[i]*scale>=10 else "shape_r_lt10")
+        for label in labels:
+            if label not in groups: groups[label]=np.zeros(use.shape,bool);group_members[label]=0
+            groups[label][sl]|=keep;group_members[label]+=1
+        footprints.append((i,sl,keep,dict(objid=int(q["objid"]),ref_cat=ref,ref_id=q["ref_id"],type=typ,
+            ra_deg=q["ra_deg"],dec_deg=q["dec_deg"],shape_r_arcsec=float(sizes[i]*scale),
+            mask_radius_arcsec=float(radius*scale),center_semimajor_arcsec=float(cr[i]),
+            center_offset_arcsec=float(sep[i]),observed_intersection_pixels=count)))
+    if not np.array_equal(multiplicity>0,partition&use):
+        raise ValueError("Catalogue footprint union failed replay")
+    sources=[]
+    for i,sl,keep,row in footprints:
+        unique=keep&(multiplicity[sl]==1)
+        row["unique_pixels"]=int(unique.sum())
+        row["intersection_fraction_of_support"]=float(keep.sum()/use.sum())
+        row["unique_fraction_of_support"]=float(unique.sum()/use.sum())
+        row["intersection_signed_flux_nMgy"]=[float(images[b][sl][keep].sum()) for b in BANDS]
+        sources.append(row)
+    sources.sort(key=lambda q:q["observed_intersection_pixels"],reverse=True)
+    def summary(mask):
+        n=np.bincount(rings[mask],minlength=N)
+        return dict(n=int(mask.sum()),fraction_of_support=float(mask.sum()/use.sum()),ring_counts=n,
+            signed_flux_nMgy=[float(images[b][mask].sum()) for b in BANDS],
+            signed_ring_flux_nMgy=[np.bincount(rings[mask],weights=images[b][mask],minlength=N) for b in BANDS])
+    out.update(status="DIAGNOSTIC_NOT_ADOPTED",scope="Frozen P5.3 target partition attribution only; no new fit or membership decisions.",
+        target_parent_sha256=sha(path),support_sha256=prior["support_sha256"],node=node,
+        partition_replay_pass=True,observed_support=summary(use),inside_partition=summary(use&partition),
+        outside_partition=summary(use&~partition),multiplicity_histogram=np.bincount(multiplicity[use]),
+        catalogue_rows_total=len(catalog),ordinary_rows_total=int(ordinary.sum()),
+        intersecting_sources=sources,
+        excluded_reference_rows=[dict(objid=int(q["objid"]),ref_cat=q["ref_cat"],ref_id=q["ref_id"],
+            type=q["type"],shape_r_arcsec=q["shape_r_arcsec"],ra_deg=q["ra_deg"],dec_deg=q["dec_deg"])
+            for q,k in zip(catalog,ordinary) if not k],
+        groups={label:dict(source_count=group_members[label],**summary(mask)) for label,mask in groups.items()},
+        audit_note="Group unions overlap across labels; per-source intersections are not additive or source flux estimates. Unique pixels mean covered by one disk only, not physically isolated light.")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig,ax=plt.subplots(1,3,figsize=(14,5),constrained_layout=True)
+    for j,b in enumerate(BANDS):
+        v=images[b];lim=max(float(np.percentile(abs(v[use]),95)),1e-8)
+        ax[j].imshow(np.arcsinh(v/(lim/8)),origin="lower",cmap="gray",
+            vmin=-np.arcsinh(2),vmax=np.arcsinh(8))
+        ax[j].contour(rad,levels=[110],colors=["cyan"],linewidths=.7)
+        ax[j].contour(partition&use,levels=[.5],colors=["orange"],linewidths=.35)
+        ax[j].set_title(b+" / frozen partition")
+    m=ax[2].imshow(np.ma.masked_where(~use,multiplicity),origin="lower",cmap="viridis")
+    fig.colorbar(m,ax=ax[2],label="Overlapping catalogue disks")
+    ax[2].set_title("Native support multiplicity")
+    for axes in ax: axes.set(xlabel="Crop x (pixel)",ylabel="Crop y (pixel)")
+    buf=io.BytesIO();fig.savefig(buf,format="png",dpi=140);plt.close(fig)
+    for rel,digest in entries.items():
+        if sha(root/rel)!=digest: raise RuntimeError("Original changed: "+rel)
+    out["originals_unchanged"]=True
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"benchmark-target-partition-audit-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    try:
+        with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("target-partition-audit.json",json.dumps(clean(out),indent=2,allow_nan=False))
+            z.writestr("target-partition.png",buf.getvalue())
+        tmp.rename(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    print(f"Report: {dest}",flush=True)
 
 
 if __name__=="__main__":
