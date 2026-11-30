@@ -89,6 +89,39 @@ def manifest(receipt,candidates):
         or len({v["filename"] for v in result})!=12):raise ValueError("Frozen inventory census differs")
     return result,counts,inventory
 
+def publish_mismatch(tmp,path,root,actual_md5):
+    """Preserve diagnostic bytes under an unmistakably noncanonical name."""
+    q=path.with_name(path.name+".md5-mismatch-"+actual_md5+".quarantine")
+    actual_sha=digest(tmp)
+    if q.is_symlink():raise ValueError("Refuse symlink quarantine")
+    if q.exists():
+        if not q.is_file() or digest(q)!=actual_sha:
+            raise ValueError("Existing quarantine differs; left unchanged")
+    else:
+        os.link(tmp,q)
+    return dict(relative_path=q.relative_to(root).as_posix(),sha256=actual_sha,
+                actual_md5=actual_md5,size_bytes=q.stat().st_size,
+                scientifically_usable=False)
+
+def inspect_mismatch(path,item):
+    result={}
+    with path.open("rb") as f:result["prefix_hex"]=f.read(80).hex()
+    try:
+        result["fits"]=inspect_fits(path,item)
+    except Exception as exc:
+        result["fits_error"]=dict(error=type(exc).__name__,message=str(exc))
+    try:
+        from astropy.io import fits
+        with fits.open(path,mode="readonly",memmap=True,
+                       disable_image_compression=True,lazy_load_hdus=False) as hdul:
+            result["on_disk_hdu_checksums"]=[
+                dict(hdu=i,checksum=int(h.verify_checksum()),datasum=int(h.verify_datasum()))
+                for i,h in enumerate(hdul)]
+            result["checksum_codes"]="0=invalid,1=valid,2=keyword absent; on-disk HDUs only"
+    except Exception as exc:
+        result["checksum_error"]=dict(error=type(exc).__name__,message=str(exc))
+    return result
+
 def acquire(item,path,root,used):
     if path.exists() or path.is_symlink():raise FileExistsError(str(path))
     allowance=min(MAX_FILE,MAX_TRANSFER-used[0])
@@ -115,9 +148,22 @@ def acquire(item,path,root,used):
                     h.update(chunk);out.write(chunk)
             if total==0 or (length is not None and total!=length):
                 raise ValueError("Incomplete transfer")
-            if h.hexdigest()!=item["expected_md5"].lower():raise ValueError("Archive MD5 mismatch")
+            actual=h.hexdigest()
+            target=urlsplit(response.geturl())
+            transfer=dict(http_status=response.status,
+                final_host=target.hostname,final_path=target.path,
+                content_type=response.headers.get("Content-Type"),
+                content_encoding=response.headers.get("Content-Encoding"),
+                content_length=length,bytes_received=total,actual_md5=actual,
+                expected_md5=item["expected_md5"],md5_match=actual==item["expected_md5"].lower())
+        if not transfer["md5_match"]:
+            q=publish_mismatch(tmp,path,root,actual)
+            q.update(inspect_mismatch(root/q["relative_path"],item))
+            transfer["quarantine"]=q
+            return transfer
         # Hard-link publication is atomic and refuses an existing destination.
         os.link(tmp,path)
+        return transfer
     finally:
         if tmp is not None:tmp.unlink(missing_ok=True)
 
@@ -188,7 +234,10 @@ def main():
         v=dict(**item,relative_path=path.relative_to(root).as_posix(),status="NOT_DOWNLOADED")
         try:
             if path.is_symlink():raise ValueError("Refuse symlink")
-            if not path.exists() and args.download_ls9:acquire(item,path,root,used)
+            if not path.exists() and args.download_ls9:
+                v["transfer"]=acquire(item,path,root,used)
+                if not v["transfer"]["md5_match"]:
+                    raise ValueError("Archive MD5 mismatch; diagnostic bytes quarantined, not accepted")
             if path.exists():
                 if not path.is_file() or digest(path,"md5")!=item["expected_md5"].lower():
                     raise ValueError("Local bytes do not match archive MD5; left unchanged")
@@ -209,6 +258,11 @@ def main():
     verify_originals()
     for v in results:
         if v.get("md5_verified") and digest(root/v["relative_path"])!=v["sha256"]:raise RuntimeError("Downloaded file changed")
+        q=v.get("transfer",{}).get("quarantine")
+        if q is not None:
+            qp=root/q["relative_path"]
+            if digest(qp)!=q["sha256"] or digest(qp,"md5")!=q["actual_md5"]:
+                raise RuntimeError("Quarantine changed")
     if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
     out=dict(status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,exact_cp_identity_verified=False,
         parent_sha256=dict(lineage=LINEAGE_SHA,archive=RECEIPT_SHA,download=DOWNLOAD_SHA),
@@ -216,6 +270,7 @@ def main():
         queries_replayed=9,query_counts=counts,archive_inventory=inventory,
         download_authorized=args.download_ls9,transfer_bytes=used[0],max_file_bytes=MAX_FILE,
         max_transfer_bytes=MAX_TRANSFER,originals_unchanged=True,results=results,triplets=triplets)
+    out["quarantine_count"]=sum("quarantine" in v.get("transfer",{}) for v in results)
     out["all_archive_bytes_verified"]=all(v["bytes_verified"] for v in triplets.values())
     out["all_triplet_shapes_match"]=all(v["same_selected_hdu_shape"] for v in triplets.values())
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
