@@ -45,8 +45,9 @@ def artifact(url,product,kind):
     if parsed.scheme!="https" or not parsed.hostname:
         return None
     # CADC direct-data URL must explicitly identify the archive.
-    path=unquote(parsed.path).split("/")
-    archives=[v for v in ("CFHTMEGAPIPE","CFHTSG") if v in path]
+    segments=unquote(parsed.path).split("/")
+    archives=[v.removeprefix("cadc:") for v in segments[:-1]
+              if v in ("CFHTMEGAPIPE","CFHTSG","cadc:CFHTMEGAPIPE","cadc:CFHTSG")]
     if len(archives)!=1:
         return None
     return "cadc:"+archives[0]+"/"+name
@@ -140,7 +141,25 @@ def align(image,weight):
                 status="SAMPLED_GRID_MATCH" if same else "BLOCKED_GRID_MISMATCH")
 
 
+def self_test():
+    from urllib.parse import quote
+    for band in ("G","I"):
+        product=PRODUCT+"."+band
+        for kind,suffix in (("image",".fits"),("weight",".weight.fits.fz")):
+            name=product+suffix
+            for archive in ("cadc:CFHTSG","CFHTSG","cadc%3ACFHTSG"):
+                url="https://cadc-west-01.canfar.net/raven/files/"+archive+"/"+name
+                assert artifact(url,product,kind)=="cadc:CFHTSG/"+name
+                assert artifact(url.replace("+","%2B"),product,kind)=="cadc:CFHTSG/"+name
+            assert artifact("https://cadc-west-01.canfar.net/raven/files/cadc:CFHTSG/"+product+".cat",product,kind) is None
+            prepared=requests.Request("GET",BASE,params={"id":"cadc:CFHTSG/"+name,"CIRCLE":"149.261250 68.591667 0.2"}).prepare()
+            from urllib.parse import parse_qs
+            assert parse_qs(urlparse(prepared.url).query)["id"]==["cadc:CFHTSG/"+name]
+    print("SELF_TEST_PASS: archive identifiers, literal plus sign and product types",flush=True)
+
+
 def main():
+    self_test()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory",type=Path,required=True)
     p.add_argument("--download",action="store_true",help="Explicit authorization of public cutout transfers")
