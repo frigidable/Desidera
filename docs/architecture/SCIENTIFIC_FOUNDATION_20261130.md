@@ -268,3 +268,38 @@ White-only P5.3 compact/reference/extended/faint medians .04989/.09551/.19123/.2
 ## 12. T10a real multiscale noise support inventory — READY NOT RUN
 
 New driver scripts/benchmark_bk5n_noise_controls.py commit fee7e16e51eaa635d87405d1c0a63a2ea99b528f. Reuses proven P5 input checks, exact six original P5 parents plus T02a archive hash, checks T02a baseline replay, source identity and all 22 original input files before/after. Nine frozen eligible sites; nine skipped retained with status. Verify original P5 aperture mask before changing support. Separate gr common and z individual hard validity, ownership, sky semantic veto, all catalogue rows with uncapped max(k*common core FWHM,3*shape_r), k=3 and 6. Local sky estimated on uninjected 95–120 arcsec annulus with frozen tile_sky gate, nonoverlapping test disks inside 90 arcsec, radii 5/10/20/40/60/75 arcsec. Native local scalar scale, integer pixel centers; no fractional apertures. Record all proposed apertures including zero/low coverage, distinguish fully safe from >=80%, signed raw/local-corrected flux and formal variance. Same field/site/masks/radii correlated, no calibrated interval or depth and no inference about recovered galaxy light. At large radii a site may offer only one disk and coverage may be insufficient. This is a support inventory, not yet T02b covariance fitting. No new data, no code edits to frozen estimators, P6 paused. Driver source adapted from frozen source; complete execution/compile/CI not verified in chat. T03 and T05/T07 remain pending.
+
+
+## 13. T10a execution — multiscale support blocked at galaxy scale
+
+Receipt benchmark-bk5n-noise-controls-20261130T191210800328Z.zip, SHA-256 cc9d976fe84f4ac90e2f6a22422a29de50fa8eec1c1a024a11a0ecae98c8fe76, 493264 bytes, CRC clean. Clean local execution 8da4e5f6b435b7d0e5a5c795bd138e53563dbcf3. All seven parent SHA-256 independently matched mounted receipts. Original 22 FITS unchanged per local report; no direct FITS access here. Nine sites, nine skipped preserved. Independently checked 9000 aperture records (2250 per scenario), coverage flags, positive stored formal variances and signed flux correction closure exactly. gr common and z individual have identical aperture eligibility counts here, not a general equivalence of masks.
+
+| radius arcsec | planned per scenario | full / >=80% at 3 FWHM | full / >=80% at 6 FWHM |
+|---|---:|---:|---:|
+| 5 | 1737 | 424 / 873 | 126 / 255 |
+| 10 | 405 | 24 / 146 | 4 / 29 |
+| 20 | 81 | 0 / 21 | 0 / 1 |
+| 40 | 9 | 0 / 1 | 0 / 0 |
+| 60 | 9 | 0 / 0 | 0 / 0 |
+| 75 | 9 | 0 / 0 | 0 / 0 |
+
+3-FWHM local sky supported 9/9 sites in all bands; 6-FWHM only 1/9. Under 3-FWHM, 80%-eligible matched raw and corrected standardized flux RMS (u=F/sqrt(formal variance)):
+| radius | N | g raw / corrected | r raw / corrected | z raw / corrected |
+|---|---:|---:|---:|---:|
+| 5 | 873 | 3.109 / 3.339 | 2.833 / 2.978 | 1.381 / 1.379 |
+| 10 | 146 | 4.885 / 5.502 | 4.083 / 4.454 | 1.857 / 1.874 |
+| 20 | 21 | 7.104 / 8.480 | 6.269 / 7.140 | 1.410 / 1.421 |
+
+All paired offsets available for this cohort. Standardized raw median g -0.513/-1.689/-2.253 and r -0.203/-0.680/-0.768 at the three scales. Nonzero mean/median, residual astrophysical sources and sky variation included in RMS; not pure instrumental noise, not covariance calibration. 424 full 5 arcsec disks raw RMS g/r/z 2.959/2.702/1.388; 24 full 10 arcsec disks 4.628/3.543/1.796. Different scales have different eligible samples, apertures/masks/bands overlap, site/exposure independence unverified. Local correction increases pooled RMS for gr at all three tested scales, no claim of general zero-sky optimality. z lower RMS is consistent with but not proof of upstream large-scale filtering; IVAR and depth differ. No calibrated depth or intervals. T10a INVENTORY COMPLETE / TARGET-SCALE SUPPORT BLOCKED / T02b COVARIANCE HOLD. Need broader independent blank/control fields, source modeling and matched aperture/scale support; no extrapolation of small-scale RMS or silent mask relaxation. Proceed with T03a while preserving blockers.
+
+## 14. T03a fixed-cohort core PSF factorial — READY NOT RUN
+
+New driver scripts/benchmark_bk5n_psf_factorial.py commit b12e1b417e2f75dde0d6411a0740750fdb6b4f12. Exact baseline/moffat/noise/download receipts, all 22 original hashes before/after, frozen psf_empirical source blob 7e0d16753b709819315a3cacdc584e1811d02d76. Independently inspected baseline and Moffat archives: Gaia identity order and native centroid coordinates equal for training/holdout within each band, counts 75/20(g),75/22(r),75/21(z); cross-band cohorts need not be identical. Baseline negative absolute mass g/r/z .030474462/.017696406/.015069280. Require original NumPy/SciPy/Astropy/Photutils versions (2.2.6/1.15.3/6.1.7/2.0.2), clean checkout, original per-star _star_cutout peak/sky/RMS replay and baseline ring pixel replay. Keep 31px stamp, native grid, 8 iterations and same centroids/weights/roles; only two factors: inner ring 8/10/12 pixels, outer 15; EPSFBuilder smoothing quartic/quadratic. Same four clipping iterations and final plane refit, fixed validity, no alternative contrast/gradient rescreening because intent is diagnostic same-cohort sensitivity; record sky/RMS/peak/gradient/retained counts and explicit missing cutouts, block any configuration with missing training star. Require baseline 10/quartic replay negative fraction (rtol 1e-6 atol 1e-9), g signed kernel, r/z clipped unit-sum kernels. No silent tolerance widening. 18 ePSF trials, 3 frozen Moffat controls, no new Moffat optimization. Signed QA for all candidates, unmodified signed arrays as diagnostic only. Holdout metrics on fixed baseline sky cutouts, matching alternative sky as separate sensitivity; conditional not independently calibrated sky truth. Final nonnegative QA only if unchanged sign threshold .025 and convergence not explicitly false; unknown remains unknown. Preserve all failures; do not select by sign or one residual score. No wider PSF, oversampling, new membership, covariance calibration or local transfer claim. This first experiment isolates within-stamp sky/smoothing; wider neighbor-masked joint fits, independently constrained wings and explicit dependency/oversampling experiments follow T03b/T04. Source inspected and new archive cohort checks performed; full new driver not executed or compiled in chat; no full CI. No new acquisition, branch, directory or frozen algorithm change.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_psf_factorial.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --baseline-report "$root\benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip"
+```
+Return benchmark-bk5n-psf-factorial-*.zip or full traceback. P6 remains paused; T02b, T05/T07, science adoption HOLD.
