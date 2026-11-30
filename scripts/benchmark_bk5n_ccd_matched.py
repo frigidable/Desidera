@@ -20,6 +20,7 @@ from benchmark_kdg61_sky import circle_union
 
 NATIVE_SHA="19e651326eb00fa39175e9cf6054480d35579cde6eb36b359bd1a869eb6b0a3a"
 MAX_SEP=.20
+MATCHED_SHA="e643fc80c7ef17fefb3ec41d839c3c7ce52d279909d54216961cb02c792747fc"
 CCD_SHA="2de8cb0700416327050395cc0adba04378d0169c9cdff5cfff1ebe2fd8dba425"
 SCENE_SHA="425c258cb6ffb25b4260d56678d3e65260f274269bb36acf91b09a4bf6df5396"
 TARGET=(151.167917,68.255556)
@@ -207,6 +208,7 @@ def main():
     p.add_argument("--ccd-report",type=Path,required=True)
     p.add_argument("--scene-report",type=Path,required=True)
     p.add_argument("--native-report",type=Path,required=True)
+    p.add_argument("--matched-report",type=Path,help="Replay T05f and export T05g spatial evidence, no network")
     a=p.parse_args()
     root=a.directory.resolve(strict=True);repo=Path(__file__).resolve().parent.parent
     def git(*args):
@@ -388,6 +390,93 @@ def main():
         catalogue_mask_counts={k:int(v.sum()) for k,v in paired_masks.items()},
         catalogue_mask_hashes={k:mask_hash(v) for k,v in paired_masks.items()},
         sky_trials=sky,profiles=profiles_out)
+    spatial_payload=None
+    spatial_plot=None
+    if a.matched_report is not None:
+        if digest(a.matched_report)!=MATCHED_SHA:raise ValueError("Frozen T05f receipt differs")
+        with zipfile.ZipFile(a.matched_report) as z:
+            if z.testzip() is not None:raise ValueError("Corrupt matched receipt")
+            previous=json.loads(z.read("ccd-matched.json"))
+        for k in out:
+            if k=="git_commit":continue
+            replay_tree(clean(out[k]),previous[k])
+        if not previous["originals_unchanged"]:raise ValueError("T05f input integrity not certified locally")
+        # Save native samples on the frozen matched center support, never a new image.
+        local=(rc<90)&(rr<90)
+        ex=ce[yy,xx];no=cn[yy,xx]
+        mask3=paired_masks["3"];mask6=paired_masks["6"]
+        delta=cp-co
+        ref=sky["3:120"]
+        baseline=ref["ccd"]["offset"]-ref["coadd"]["offset"]
+        if not np.isfinite(baseline):raise ValueError("Reference sky unavailable")
+        diff=delta-baseline
+        audit=dict(policy="Uninterpolated native pairs inside R90 in both grids, display-only cell means. No new science mask, clipping, PSF matching or calibration adoption.",
+                   replay_pass=True,baseline_sky="3:120",baseline_difference_SB=baseline,
+                   exported_pairs=int(local.sum()),masks={},sky_cv={})
+        for name,m in (("strict",good),("catalog3",mask3),("catalog6",mask6)):
+            # Use frozen regions for leverage, not post-hoc adopted exclusions.
+            regions={"inner25":(rc<25)&(rr<25),
+                     "inner35":(rc<35)&(rr<35),
+                     "inner35_excluding_25_30":(rc<35)&(rr<35)&~((rc>=25)&(rc<30)&(rr>=25)&(rr<30)),
+                     "NE_25_30":(rc>=25)&(rc<30)&(rr>=25)&(rr<30)&(ex>=0)&(no>=0)}
+            audit["masks"][name]={key:dict(n=int((m&region).sum()),
+                   difference_stats=stats(diff[m&region])) for key,region in regions.items()}
+        for key,t in sky.items():
+            blocks=t["ccd"]["blocks"]
+            X=np.asarray([[1.,v["east"]/OUTER,v["north"]/OUTER] for v in blocks])
+            Y=np.asarray([v["difference_SB"] for v in t["paired_difference_tiles"]])
+            q=np.asarray([v["quadrant"] for v in blocks])
+            if not len(Y):continue
+            fits_out={}
+            for ncol in (1,3):
+                folds=[];residual=[]
+                for quadrant in range(4):
+                    tr=q!=quadrant;te=~tr
+                    if not te.any() or np.linalg.matrix_rank(X[tr,:ncol])!=ncol:
+                        raise ValueError("Sky CV rank/coverage failure")
+                    coef=np.linalg.lstsq(X[tr,:ncol],Y[tr],rcond=None)[0]
+                    e=Y[te]-X[te,:ncol]@coef
+                    residual.extend(e.tolist())
+                    folds.append(dict(quadrant=quadrant,train=int(tr.sum()),test=int(te.sum()),
+                                      coefficients=coef,residual=e))
+                e=np.asarray(residual)
+                fits_out[str(ncol)]=dict(folds=folds,rms=float(np.sqrt(np.mean(e**2))),
+                                        median_abs=float(np.median(abs(e))))
+            audit["sky_cv"][key]=fits_out
+        # The NPZ contains direct paired observations, not reconstructed pixels.
+        payload=io.BytesIO()
+        np.savez_compressed(payload,indices=pairs[local],east_arcsec=ex[local],
+            north_arcsec=no[local],radius_coadd_arcsec=rc[local],radius_ccd_arcsec=rr[local],
+            separation_arcsec=dist[local],ccd_counts_s=data[iy[local],ix[local]],
+            ccd_raw_weight=weight[iy[local],ix[local]],ccd_dq=quality[iy[local],ix[local]],
+            coadd_nMgy=ci[yy[local],xx[local]],ccd_SB=cp[local],coadd_SB=co[local],
+            strict=good[local],catalog3=mask3[local],catalog6=mask6[local])
+        spatial_payload=payload.getvalue()
+        audit["npz_sha256"]=hashlib.sha256(spatial_payload).hexdigest()
+        # Fixed 1 arcsec sky-coordinate display bins: mean over observed pairs.
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        edges=np.arange(-90.,91.,1.)
+        panels=[]
+        for m in (good,mask3,mask6):
+            use=local&m
+            n=np.histogram2d(no[use],ex[use],bins=(edges,edges))[0]
+            sm=np.histogram2d(no[use],ex[use],bins=(edges,edges),weights=diff[use])[0]
+            grid=np.divide(sm,n,out=np.full_like(sm,np.nan),where=n>=3)
+            panels.append(grid)
+            np.testing.assert_allclose(sm.sum(),diff[use].sum(),rtol=1e-10,atol=1e-8)
+        fig2,axes=plt.subplots(1,3,figsize=(13,4.6),constrained_layout=True)
+        for axis,grid,label in zip(axes,panels,("strict","catalog3","catalog6")):
+            img=axis.imshow(grid,origin="lower",extent=[-90,90,-90,90],cmap="RdBu_r",vmin=-.04,vmax=.04)
+            for radius in (25,30,35,75):
+                axis.add_patch(plt.Circle((0,0),radius,fill=False,color="0.35",lw=.5))
+            axis.set(xlim=(90,-90),ylim=(-90,90),xlabel="East (arcsec)",ylabel="North (arcsec)",title=label)
+        fig2.colorbar(img,ax=axes,label="CCD - coadd (conditional nMgy/arcsec²), display clipped")
+        buf2=io.BytesIO();fig2.savefig(buf2,format="png",dpi=140);plt.close(fig2)
+        spatial_plot=buf2.getvalue()
+        out["parent_sha256"]["matched"]=MATCHED_SHA
+        out["spatial_audit"]=audit
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -405,11 +494,15 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-bk5n-ccd-matched-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    tag="ccd-spatial" if spatial_payload is not None else "ccd-matched"
+    dest=root/f"benchmark-bk5n-{tag}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("ccd-matched.json",json.dumps(clean(out),indent=2,allow_nan=False))
             z.writestr("matched-profile.png",buf.getvalue())
+            if spatial_payload is not None:
+                z.writestr("matched-native-pairs.npz",spatial_payload)
+                z.writestr("spatial-difference.png",spatial_plot)
         tmp.rename(dest)
     finally:tmp.unlink(missing_ok=True)
     print("Report:",dest,flush=True)
