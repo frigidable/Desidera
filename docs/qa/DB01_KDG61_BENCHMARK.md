@@ -1,6 +1,8 @@
 # DB01 — KDG 61: native Legacy photometry benchmark
 
-Status: **DEVELOPMENT DIAGNOSTICS RUN / INJECTION ACCURACY NOT PASSED / SCIENCE HOLD**.
+Status: **DEVELOPMENT COMPLETE_WITH_LIMITATIONS / INJECTION ACCURACY NOT PASSED / UNCERTAINTY CALIBRATION HOLD / SCIENCE HOLD**.
+
+Read the [consolidated P7 report](DB01_KDG61_FINAL_REPORT.md), [evidence ledger](DB01_KDG61_EVIDENCE.csv) and [programme registry](BENCHMARK_PROGRAM.md) for the current case status. This document preserves dated experimental records and initialization plans; historical NOT_RUN labels are not current status. The literature-only comparison decision supersedes any earlier proposal for new CFHT/HSC imaging.
 Development sample, field group M81. Protocol initialized 2026-11-29.
 Source baseline: science/ngc2146sat at 01670fbee0eb46cd7f0a9f643e1f8ba88a3f4c97 (main at 14efa460a47fd8186d142d8ce628889e8d5a39e6).
 No changes to numerical code or NGC2146sat products.
@@ -469,3 +471,7 @@ to this one object. Keep P5.3 as a frozen experimental candidate, not a
 generic adopted default. Next object DB02 BK5N should test transfer and
 saturation without retuning on DB01. Published Cook/LVL and ELVES rows
 remain pending due to CDS availability; no new third-party imaging.
+
+## P7 — development closeout
+
+See [final report](DB01_KDG61_FINAL_REPORT.md) and [42-file evidence ledger](DB01_KDG61_EVIDENCE.csv). Case complete with limitations; science, z, uncertainty and absolute-accuracy gates remain blocked. No generic adoption, numerical changes, new data acquisition, scientific regression or test execution in this documentation closeout. Parent snapshot gap and local evidence verification are documented in the final report. DB02 is next, not yet executed.
