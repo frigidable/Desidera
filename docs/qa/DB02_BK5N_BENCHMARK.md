@@ -91,3 +91,27 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_psf0.py --directory "$root" --preflight "$root\benchmark-preflight-20261130T162209744976Z.json" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --recipe baseline
 ```
 Return one benchmark-bk5n-psf0-baseline-*.zip (or error output if no receipt). Next gate depends on band outcomes, including whether core-only finite alternative or wider/local stellar assessment needed; sky/occupancy follow on both existing bricks where appropriate.
+
+## 2026-11-30 — P1.0 execution (COMPLETE WITH BAND BLOCK; SCIENCE HOLD)
+
+Receipt benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip, SHA-256 a1f9acaa8698587dd53778b06e651edafc8c63d5f4724120d4904371166f6c80. CRC all members passed; both saved NPY hashes equal outer report, arrays 31x31, finite nonnegative, unit sums. Execution e188cd053196e382bccda96080cc4792ba4bd389, clean checkout, Python 3.10.11. Report echoes frozen P0 and download SHA-256; 11 original main-brick hashes verified before/after by local driver. No direct FITS access here, adjacent brick not yet reverified. Actual shell exit not supplied (driver returns 2 for incomplete bands). Train/holdout Gaia IDs disjoint within each band. No adopted PSF.
+
+| Band | Tractor PSFSIZE arcsec (heuristic) | Detected | Train/holdout | Signed negative absolute mass fraction | Finite core axial geometric mean FWHM arcsec | Outcome |
+|---|---:|---:|---:|---:|---:|---|
+| g | 2.155057 | 1900 | 75/20 | 0.03047446 | — | QUALITY_BLOCKED: STRONG_NEGATIVE_EPSF_RINGING |
+| r | 1.446826 | 1587 | 75/22 | 0.01769641 | 1.241097 | EXPERIMENTAL_CORE_ONLY |
+| z | 1.280321 | 885 | 75/21 | 0.01506928 | 0.994870 | EXPERIMENTAL_CORE_ONLY |
+
+Threshold 0.025 unchanged. Signed g remains QA only, not clipped/adopted. Detection FWHM 8.2254/5.5222/4.8867 px; fixed stellar sky annulus 10–15 px = 1.216–1.824 / 1.811–2.716 / 2.046–3.070 guessed FWHM. Sky-wing degeneracy plausible, not causal proof. Finite core width r/z measured on clipped, normalized finite array, not true physical PSF FWHM. Signed holdout median stellar absolute residual over peak in core <=1 guessed FWHM: g/r/z 0.010231/0.014005/0.013493 (same statistic; distinct from legacy holdout_median_abs_core_residual_over_peak). Full holdout apertures at 2 guessed FWHM: 0/22/21; at 3: 0/0/8; at 4: 0/0/0. No validated wings, spatial representativity, coadd covariance or contamination model. At <=300 arcsec approximate target separation, train/holdout counts g 22/6, r 22/4, z 23/3. Median holdout separation 354.45/468.13/382.75 arcsec; no local transfer certified. These are diagnostic counts, no new acceptance cut. No exclusion of z based on DB01.
+
+## P1.1 — two prespecified PSF sensitivity recipes (READY, NOT RUN)
+
+Reuse unchanged DB02 driver blob 9fddd850ae71e8e340ba337bb83fd63156824843. Run seeing-scaled (cutout half=ceil(5*guessed FWHM), sky 4–5 guessed FWHM, isolation max(32,cutout width)) in all bands to test sky-window/selection sensitivity, and moffat-baseline (finite positive Moffat M1, same baseline screening) in all bands to compare an explicit conditional core hypothesis. Retain all outcomes, no automatic selection or threshold relaxation. Seeing-scaled changes several factors/cohorts; not a controlled single-factor test. Compare by Gaia ID and retain both counts; reused holdouts are not independent validation across recipes. Moffat positivity by construction is not an accuracy pass. Do not infer physical wings or choose based on lowest residual alone. Both runs offline, no downloads; original hashes checked. Return two ZIPs; if one exits 2, continue the other. Next stage will assess scene and unique-ownership sky support irrespective of whether science PSF is adopted; no forced completion of all bands.
+
+```powershell
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+foreach ($recipe in @('seeing-scaled','moffat-baseline')) {
+    python scripts/benchmark_bk5n_psf0.py --directory "$root" --preflight "$root\benchmark-preflight-20261130T162209744976Z.json" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --recipe $recipe
+    Write-Host "$recipe exit code: $LASTEXITCODE"
+}
+```
