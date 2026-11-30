@@ -12,6 +12,10 @@ For current capabilities and runnable entry points, use the [top-level README](.
 - [UX design system](ux/DESIGN_SYSTEM.md), [screen states](ux/SCREEN_STATES.md) and [quality gates](ux/QUALITY_GATES.md): design objectives and acceptance criteria; screenshot outcomes require actual evidence.
 - [Project roadmap #44](https://github.com/frigidable/Desidera/issues/44): current work packages and release/science gates. [PRs](https://github.com/frigidable/Desidera/pulls) show work that has not entered the default branch.
 
+## Scientific foundation — 2026-11-30 (science/bk5n)
+
+- [Unified scientific foundation and falsification programme](architecture/SCIENTIFIC_FOUNDATION_20261130.md): proposed measurement-first hybrid architecture, systematic error register, dependency order and prespecified next experiments after DB01/DB02. Planning only; existing science gates remain in force.
+
 ## Current integration checkpoint
 
 - [Scientific photometry development plan, 2026-11-09](validation/PHOTOMETRY_SCIENCE_CORE_PLAN_2026-11-09.md): source-checked execution sequence after PSF-0, including uncertainty, WCS, aperture measurement, validation and issue-level acceptance.
