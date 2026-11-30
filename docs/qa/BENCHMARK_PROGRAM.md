@@ -1,7 +1,7 @@
 # DESIDERA observational benchmark programme — checkpoint 2026-11-30
 
 **Research validation programme, not an accepted photometric release.**
-This index is recorded on the authorized science/kdg61 branch. The object
+This index was initialized on science/kdg61 and is continued on the authorized science/bk5n branch. The object
 sample is fixed; the candidate algorithms and adoption gates are distinct
 from the sample selection. Do not treat this branch document as merged main.
 
@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | NEXT / NOT RUN |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [INITIALIZED / P0 NOT RUN](DB02_BK5N_BENCHMARK.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
