@@ -28,6 +28,10 @@ EDGES=np.array([0.,110.,140.,180.,300.,350.,450.,550.,650.])
 N=len(EDGES)-1
 NS=8
 TILE=64
+ENV_RECIPES=("sky_environment_3","sky_environment_6")
+M81_ID=5022052
+M81_ICRS=(148.888208333333,69.0653055555556)
+
 FLAGS=("BRIGHT","MEDIUM","GALAXY","CLUSTER")
 RECIPES=("hard","sky_flags_only","catalog_3_only","sky_catalog_3","sky_catalog_6",
          "sky_catalog_3_cap30arcsec","sky_catalog_3_cap60arcsec")
@@ -41,13 +45,76 @@ def stats(v):
                 median=med,mad_sigma=float(1.4826*np.median(abs(v-med))))
 
 
+def environment_controls(out,recipe):
+    """Fixed spatial holdouts, descriptive only; no correction is adopted."""
+    from scipy.optimize import least_squares
+    from scipy.spatial import ConvexHull
+    rows=[(brick,t) for brick,row in out["bricks"].items()
+          for t in row["recipes"][recipe]["tiles"] if t["ring"]>=3]
+    xy=np.array([t["center_east_north_arcsec"] for _,t in rows],float).reshape(-1,2)
+    if len(xy)<30:
+        return dict(status="BLOCKED_INSUFFICIENT_TILES",n=len(xy))
+    y=np.array([[t["bands"][b]["mean"] for b in BANDS] for _,t in rows])
+    sector=np.array([t["sector"] for _,t in rows])
+    ring=np.array([t["ring"] for _,t in rows])
+    brick=np.array([k for k,_ in rows])
+    outer=ring>=5
+    inner=ring==3
+    # Compare zero/constant/plane with complete azimuth-sector or brick holdouts.
+    # Whole sector/brick withheld; all fitted data are outside 350 arcsec.
+    X=np.column_stack((np.ones(len(xy)),xy/650.))
+    def score(res):
+        return dict(n=len(res),median=np.median(res,axis=0),
+                    mae=np.mean(abs(res),axis=0),rms=np.sqrt(np.mean(res**2,axis=0))) if len(res) else dict(n=0)
+    def trial(train,test):
+        if train.sum()<24 or test.sum()<1 or np.linalg.matrix_rank(X[train])<3:
+            return dict(status="BLOCKED_TRAIN_OR_TEST")
+        hull=ConvexHull(xy[train]).equations
+        center_clearance=float(np.min(-hull[:,2]/np.linalg.norm(hull[:,:2],axis=1)))
+        center=np.median(y[train],axis=0)
+        scale=1.4826*np.median(abs(y[train]-center),axis=0)
+        if np.any(scale<=0):
+            return dict(status="BLOCKED_SCALE")
+        out1=dict(status="DIAGNOSTIC_NOT_ADOPTED",train_count=int(train.sum()),
+            test_count=int(test.sum()),target_center_hull_clearance_arcsec=center_clearance,
+            target_disk_140_inside_hull=bool(center_clearance>=140),models={})
+        for name in ("zero","constant","plane"):
+            co=np.zeros((3,2))
+            if name=="constant":
+                co[0]=center
+            elif name=="plane":
+                for j in range(2):
+                    f=least_squares(lambda v:(X[train]@v-y[train,j])/scale[j],
+                        [center[j],0.,0.],loss="soft_l1",f_scale=2.)
+                    if not f.success:
+                        return dict(status="BLOCKED_PLANE_OPTIMIZATION")
+                    co[:,j]=f.x
+            delta=y-X@co
+            out1["models"][name]=dict(coefficients=co,train=score(delta[train]),
+                test=score(delta[test]),inner_180_300=score(delta[inner]),
+                center_prediction_nMgy_arcsec2=co[0])
+        return out1
+    result=dict(status="DIAGNOSTIC_NOT_ADOPTED",outer_sector_counts=np.bincount(sector[outer],minlength=NS),
+        outer_count=int(outer.sum()),inner_count=int(inner.sum()),
+        full_outer_fit=trial(outer,inner),sector_holdouts={},brick_holdouts={})
+    # full_outer_fit's test is the inner annulus; it is not independent sky truth.
+    for k in range(NS):
+        result["sector_holdouts"][str(k)]=trial(outer&(sector!=k),outer&(sector==k))
+    for k in BRICKS:
+        result["brick_holdouts"][k]=trial(outer&(brick!=k),outer&(brick==k))
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory",type=Path,required=True)
     p.add_argument("--wide-preflight",type=Path,required=True)
     p.add_argument("--aperture-report",type=Path,required=True)
     p.add_argument("--widefield-report",type=Path,required=True)
+    p.add_argument("--environment-parent",type=Path,
+                   help="Explicit M81-only catalogue disk exception diagnostic, not sky adoption")
     a=p.parse_args()
+    recipes=("hard","sky_catalog_3","sky_catalog_6")+ENV_RECIPES if a.environment_parent else RECIPES
     root=a.directory.resolve(strict=True)
     pf=json.loads(a.wide_preflight.read_text(encoding="utf-8-sig"))
     with zipfile.ZipFile(a.aperture_report) as z:
@@ -87,6 +154,15 @@ def main():
         or old["parent_sha256"]!={"preflight":sha(a.wide_preflight),"aperture":sha(a.aperture_report)}
         or not np.array_equal(old["edges_arcsec"],EDGES)):
         raise ValueError("Unexpected parent widefield receipt")
+    env_parent=None
+    if a.environment_parent:
+        with zipfile.ZipFile(a.environment_parent) as z:
+            env_parent=json.loads(z.read("widefield-mask-audit.json"))
+        if (env_parent["git_dirty"] or env_parent["science_adopted"] or not env_parent["originals_unchanged"]
+            or env_parent["original_hashes_verified"]!=expected
+            or env_parent["widefield_report_sha256"]!=sha(a.widefield_report)
+            or env_parent["parent_sha256"]!=old["parent_sha256"]):
+            raise ValueError("Unexpected environment parent")
     repo=Path(__file__).resolve().parent.parent
     out=dict(status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,
         target=TARGET,release=RELEASE,region=REGION,band_order=BANDS,
@@ -104,12 +180,17 @@ def main():
         interpretation="Raw signed intensities. No sky model, no overlap offset fitting, no statistical independence, no cross-brick PSF transfer, no science photometry.",
         edges_arcsec=EDGES,sector_edges_deg=np.arange(NS+1)*360/NS,
         tile_size_pix=TILE,bricks={},aggregate={})
+    if env_parent is not None:
+        out.update(environment_parent_sha256=sha(a.environment_parent),
+            environment_policy="Only L4 REF_ID 5022052 M81 giant circular disk is omitted; all other catalogue disks and native warning flags retained. Returned pixels are environment probes, not clean sky.",
+            environment_m81_icrs=M81_ICRS,
+            environment_model_policy="Raw native tile means; constant median and robust plane with fixed leave-one-sector/brick holdouts outside 350 arcsec; no correction adoption; inner 180–300 arcsec is descriptive only.")
     if out["git_dirty"]:
         raise ValueError("Clean checkout required")
     anchor=SkyCoord(*TARGET,unit=u.deg,frame="icrs")
     owned_area=np.zeros((N,NS));full_area=np.zeros((N,NS))
     aggregate={k:dict(area=np.zeros((N,NS)),n=np.zeros((N,NS),int),
-                      flux={b:np.zeros((N,NS)) for b in BANDS}) for k in RECIPES}
+                      flux={b:np.zeros((N,NS)) for b in BANDS}) for k in recipes}
     plot_tiles=[]
     for brick in BRICKS:
         print(f"{brick}: validating native gr and ownership",flush=True)
@@ -204,7 +285,16 @@ def main():
                 shape_r_arcsec=cat["shape_r_arcsec"],mask_radius_arcsec=float(radius*scale),
                 outer_hard_pixels_excluded=count,outer_sector_counts=sector_counts))
         row["large_disks"].sort(key=lambda q:q["outer_hard_pixels_excluded"],reverse=True)
-        for recipe in RECIPES:
+        m81=np.array([q["ref_cat"]=="L4" and q["ref_id"]==M81_ID for q in catalog])
+        if env_parent is not None:
+            required=int(brick in ("1488p687","1495p687"))
+            if int(m81.sum())!=required:
+                raise ValueError("Unexpected M81 catalog census: "+brick)
+            for q in [cat for cat,k in zip(catalog,m81) if k]:
+                if not np.allclose([q["ra_deg"],q["dec_deg"]],M81_ICRS,rtol=0,atol=1e-8) or q["shape_r_arcsec"]!=810.:
+                    raise ValueError("M81 identity mismatch")
+            row["environment_source_objids"]=[int(q["objid"]) for q,k in zip(catalog,m81) if k]
+        for recipe in recipes:
             print(f"  {recipe}",flush=True)
             if recipe=="hard":
                 valid=hard
@@ -216,6 +306,9 @@ def main():
                 valid=sky&~disk3
             elif recipe=="sky_catalog_6":
                 valid=sky&~disk6
+            elif recipe in ENV_RECIPES:
+                radii=radius3 if recipe.endswith("_3") else radius6
+                valid=sky&~circle_union(primary.shape,pos[~m81],radii[~m81])
             else:
                 cap=30. if recipe.endswith("cap30arcsec") else 60.
                 valid=sky&~circle_union(primary.shape,pos,np.minimum(radius3,cap/scale))
@@ -227,6 +320,12 @@ def main():
                 prior=old["bricks"][brick]["recipes"][recipe]
                 if rr["support_sha256"]!=prior["support_sha256"] or not np.array_equal(counts,prior["counts"]):
                     raise ValueError("Original mask replay failed: "+brick+"/"+recipe)
+                if env_parent is not None and rr["support_sha256"]!=env_parent["bricks"][brick]["recipes"][recipe]["support_sha256"]:
+                    raise ValueError("Mask audit parent mismatch")
+            if recipe in ENV_RECIPES and not m81.any():
+                original=row["recipes"]["sky_catalog_"+recipe[-1]]
+                if rr["support_sha256"]!=original["support_sha256"]:
+                    raise ValueError("Unexpected support change away from M81 catalog rows")
             acc=aggregate[recipe]
             acc["n"]+=counts;acc["area"]+=counts*area
             for b in BANDS:
@@ -255,7 +354,7 @@ def main():
                 r=anchor.separation(c).arcsec;pa=anchor.position_angle(c).rad
                 for t,e,n in zip(rr["tiles"],r*np.sin(pa),r*np.cos(pa)):
                     t["center_east_north_arcsec"]=[float(e),float(n)]
-                    if recipe=="sky_catalog_3_cap30arcsec":
+                    if recipe==("sky_environment_3" if env_parent is not None else "sky_catalog_3_cap30arcsec"):
                         plot_tiles.append((brick,t))
             del v,valid
         del images,hard,sky,primary,labels,inside,flag_masks,catalog,disk3,disk6,outer
@@ -269,6 +368,8 @@ def main():
             fraction_nominal=acc["area"]/nominal[:,None],
             mean_nMgy_arcsec2={b:np.divide(acc["flux"][b],acc["area"],
                 out=np.full((N,NS),np.nan),where=acc["area"]>0) for b in BANDS})
+    if env_parent is not None:
+        out["environment_controls"]={k:environment_controls(out,k) for k in ENV_RECIPES}
     # Diagnostic visualizations of native tile statistics, not a resampled mosaic.
     import matplotlib
     matplotlib.use("Agg")
@@ -285,7 +386,7 @@ def main():
         for r in (140,180,300,350,450,550,650):
             ax[j].add_patch(plt.Circle((0,0),r,fill=False,color="gray",lw=.5))
         ax[j].set(xlim=(680,-680),ylim=(-680,680),aspect="equal",
-                  xlabel="East offset (arcsec)",ylabel="North offset (arcsec)",title=b+" / cap 30 arcsec (stress)")
+                  xlabel="East offset (arcsec)",ylabel="North offset (arcsec)",title=b+(" / M81 disk exception (stress)" if env_parent is not None else " / cap 30 arcsec (stress)"))
     fig.suptitle("KDG 61 widefield native tile means — not a sky model")
     buf=io.BytesIO();fig.savefig(buf,format="png",dpi=140);plt.close(fig)
     for rel,r in entries.items():
@@ -293,10 +394,12 @@ def main():
             raise RuntimeError("Original changed during audit: "+rel)
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-widefield-mask-audit-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="benchmark-widefield-environment" if env_parent is not None else "benchmark-widefield-mask-audit"
+    member="widefield-environment.json" if env_parent is not None else "widefield-mask-audit.json"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
-            z.writestr("widefield-mask-audit.json",json.dumps(clean(out),indent=2,allow_nan=False))
+            z.writestr(member,json.dumps(clean(out),indent=2,allow_nan=False))
             z.writestr("mask-stress-tile-means.png",buf.getvalue())
         tmp.rename(dest)
     finally:
