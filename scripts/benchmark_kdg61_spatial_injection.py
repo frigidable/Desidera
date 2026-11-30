@@ -81,6 +81,7 @@ def main():
     p.add_argument("--environment-report",type=Path)
     p.add_argument("--outer-scene-report",type=Path)
     p.add_argument("--wide-injection-report",type=Path,required=True)
+    p.add_argument("--spatial-parent",type=Path,help="Explicit source-stratified block experiment; replay all previous supports")
     a=p.parse_args()
     if any(v is not None for v in (a.wide_preflight,a.environment_report,a.outer_scene_report)) and not all(v is not None for v in (a.wide_preflight,a.environment_report,a.outer_scene_report)):
         p.error("Wide experiment requires all three widefield receipts")
@@ -107,7 +108,7 @@ def main():
     return wide_recovery(a,root,ann,ap,ps,gls,parents)
 
 
-def block_system(rad,nodes,support,backgrounds,injected,ivars,kernels,origin):
+def block_system(rad,nodes,support,backgrounds,injected,ivars,kernels,origin,partition=None):
     """Native block means and exact adjoint of sampled radial interpolation.
 
     Each block has all available pixels, even partial blocks. For each
@@ -124,36 +125,58 @@ def block_system(rad,nodes,support,backgrounds,injected,ivars,kernels,origin):
         for x in range((-x0)%TILE-TILE,nx,TILE):
             xa,xb=max(x,0),min(x+TILE,nx);ya,yb=max(y,0),min(y+TILE,ny)
             if xa>=xb or ya>=yb: continue
-            sl=np.s_[ya:yb,xa:xb];mask=support[sl]
-            n=int(mask.sum())
-            if not n: continue
-            counts.append(n);keys.append(((x+x0)//TILE,(y+y0)//TILE))
-            blank.append([float(v[sl][mask].mean()) for v in backgrounds])
-            signal.append([float(v[sl][mask].mean()) for v in injected])
-            formal.append([float(np.sum(1/v[sl][mask])/n**2) for v in ivars])
-            for j,b in enumerate(BANDS):
-                kernel=kernels[b]
-                if any(v%2!=1 for v in kernel.shape) or np.any(kernel<0) or not np.isclose(kernel.sum(),1):
-                    raise ValueError("Expected normalized positive odd kernel")
-                hy,hx=np.array(kernel.shape)//2
-                lx,rx=max(0,xa-hx),min(nx,xb+hx);ly,ry=max(0,ya-hy),min(ny,yb+hy)
-                v=np.zeros((ry-ly,rx-lx))
-                v[ya-ly:yb-ly,xa-lx:xb-lx]=mask
-                adj=fftconvolve(v,kernel[::-1,::-1],mode="same")
-                if adj.min()<-1e-10:
-                    raise ValueError("Negative adjoint mass")
-                adj=np.maximum(adj,0)/n
-                rr=rad[ly:ry,lx:rx]/step
-                lo=np.floor(rr).astype(int);alpha=rr-lo
-                h=np.bincount(lo.ravel(),weights=(adj*(1-alpha)).ravel(),minlength=len(nodes))
-                h+=np.bincount((lo+1).ravel(),weights=(adj*alpha).ravel(),minlength=len(nodes))
-                if not np.isclose(h.sum(),1,rtol=1e-10,atol=1e-10):
-                    raise ValueError("Truncated PSF response in block")
-                responses[j].append(h)
+            sl=np.s_[ya:yb,xa:xb]
+            strata=((0,support[sl]),) if partition is None else ((0,support[sl]&~partition[sl]),(1,support[sl]&partition[sl]))
+            for group,mask in strata:
+                n=int(mask.sum())
+                if not n: continue
+                counts.append(n);keys.append(((x+x0)//TILE,(y+y0)//TILE) if partition is None else ((x+x0)//TILE,(y+y0)//TILE,group))
+                blank.append([float(v[sl][mask].mean()) for v in backgrounds])
+                signal.append([float(v[sl][mask].mean()) for v in injected])
+                formal.append([float(np.sum(1/v[sl][mask])/n**2) for v in ivars])
+                for j,b in enumerate(BANDS):
+                    kernel=kernels[b]
+                    if any(v%2!=1 for v in kernel.shape) or np.any(kernel<0) or not np.isclose(kernel.sum(),1):
+                        raise ValueError("Expected normalized positive odd kernel")
+                    hy,hx=np.array(kernel.shape)//2
+                    lx,rx=max(0,xa-hx),min(nx,xb+hx);ly,ry=max(0,ya-hy),min(ny,yb+hy)
+                    v=np.zeros((ry-ly,rx-lx))
+                    v[ya-ly:yb-ly,xa-lx:xb-lx]=mask
+                    adj=fftconvolve(v,kernel[::-1,::-1],mode="same")
+                    if adj.min()<-1e-10:
+                        raise ValueError("Negative adjoint mass")
+                    adj=np.maximum(adj,0)/n
+                    rr=rad[ly:ry,lx:rx]/step
+                    lo=np.floor(rr).astype(int);alpha=rr-lo
+                    h=np.bincount(lo.ravel(),weights=(adj*(1-alpha)).ravel(),minlength=len(nodes))
+                    h+=np.bincount((lo+1).ravel(),weights=(adj*alpha).ravel(),minlength=len(nodes))
+                    if not np.isclose(h.sum(),1,rtol=1e-10,atol=1e-10):
+                        raise ValueError("Truncated PSF response in block")
+                    responses[j].append(h)
     if len(counts)<12:
         raise ValueError("Insufficient spatial blocks")
     return dict(counts=np.array(counts),keys=np.array(keys),blank=np.array(blank),
         signal=np.array(signal),formal=np.array(formal),response=[np.array(v) for v in responses])
+
+
+def verify_partition(blocks,old):
+    """Prove pixel count, signed flux and formal variance closure per tile."""
+    keys=np.asarray(blocks["keys"]);counts=np.asarray(blocks["counts"])
+    prior_keys=np.asarray(old["tile_id"])
+    unique,idx=np.unique(keys[:,:2],axis=0,return_inverse=True)
+    order={tuple(k):i for i,k in enumerate(unique)}
+    if len(unique)!=len(prior_keys) or any(tuple(k) not in order for k in prior_keys):
+        raise ValueError("Partition changed tile census")
+    take=np.array([order[tuple(k)] for k in prior_keys])
+    n=np.bincount(idx,weights=counts)
+    if not np.array_equal(n[take],old["counts"]):
+        raise ValueError("Partition changed tile counts")
+    for field,prior,power in (("blank","block_blank_mean_nMgy_pix",1),
+                               ("signal","block_injected_mean_nMgy_pix",1),
+                               ("formal","formal_mean_variance",2)):
+        v=np.column_stack([np.bincount(idx,weights=blocks[field][:,j]*counts**power)/n**power for j in range(2)])
+        if not np.allclose(v[take],old[prior],rtol=1e-10,atol=1e-12):
+            raise ValueError("Partition closure failed: "+field)
 
 
 def joint_transform(z,f_scale=2.):
@@ -224,6 +247,16 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
     previous={(t["brick"],tuple(t["center_xy_pix"])):t for t in old["positions"]}
     if len(previous)!=20:
         raise ValueError("Unexpected baseline census")
+    spatial=None
+    spatial_positions={}
+    if a.spatial_parent is not None:
+        spatial=read(a.spatial_parent,"spatial-injection.json")
+        if (spatial["parent_sha256"]!=parent_hashes or spatial["baseline_injection_sha256"]!=sha(a.wide_injection_report)
+            or spatial["original_hashes_verified"]!=expected or spatial["git_dirty"]
+            or spatial["science_adopted"] or not spatial["originals_unchanged"]):
+            raise ValueError("Unexpected spatial comparator")
+        spatial_positions={(t["brick"],tuple(t["center_xy_pix"])):t for t in spatial["positions"]}
+        if len(spatial_positions)!=25: raise ValueError("Unexpected spatial census")
     repo=Path(__file__).resolve().parent.parent
     edges=np.r_[EDGES,np.arange(120.,181.,10.)];nr=len(edges)-1
     grid_centers=(810,2790)
@@ -244,6 +277,11 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
         covariance_policy="Diagonal block mean scale sqrt(prior coherent scale squared + formal mean variance), multiplied by sqrt(tile pixel fraction) in objective. Shared gr soft-L1 block influence with f_scale=2; linear identical-support comparator. No calibrated covariance, no sky covariance propagation.",
         edges_arcsec=edges,coverage_thresholds=ann["coverage_thresholds"],truth_cases=truths,truth_mags=MAGS,
         grid_centers_pix=grid_centers,positions=[])
+    if spatial is not None:
+        out.update(spatial_parent_sha256=sha(a.spatial_parent),
+            source_strata_policy="Split each 64x64 tile into pixels inside and outside the union of ordinary local Tractor source disks; radius max(3 reference FWHM,3 shape_r), capped 30 arcsec. M81 and target SGA omitted. All observed science pixels retained; not a membership classifier. No residual-based partition or tuning.",
+            covariance_policy="Same diagonal conditional scale and area-fraction weighting as comparator, separately per stratum; within-tile cross-stratum covariance ignored, not a calibrated likelihood. Joint gr soft-L1 influence per stratum.",
+            scope="Development replay only; same 25 positions and truth cases, no independent new field.")
     if out["git_dirty"]:
         raise ValueError("Clean checkout required")
     kernels={}
@@ -292,16 +330,19 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
                                  ("new_center",[(1800,1800)])):
             for cx,cy in positions:
                 prior=previous.get((brick,(cx,cy)))
+                sp=spatial_positions.get((brick,(cx,cy)))
                 t=dict(brick=brick,center_xy_pix=[cx,cy],cohort=cohort,status="NOT_EVALUATED",cases={})
                 out["positions"].append(t)
                 x0,x1=cx-pad,cx+pad+1;y0,y1=cy-pad,cy+pad+1
                 if min(x0,y0)<0 or x1>nx or y1>ny:
                     t["status"]="BLOCKED_EDGE"
                     if prior is not None and prior["status"]!=t["status"]: raise ValueError("Edge replay")
+                    if sp is not None and sp["status"]!=t["status"]: raise ValueError("Spatial edge replay")
                     continue
                 if np.hypot(max(x0-tx,tx-(x1-1),0.),max(y0-ty,ty-(y1-1),0.))*scale<318.:
                     t["status"]="BLOCKED_TARGET_PROXIMITY"
                     if prior is not None and prior["status"]!=t["status"]: raise ValueError("Guard replay")
+                    if sp is not None and sp["status"]!=t["status"]: raise ValueError("Spatial guard replay")
                     continue
                 print(f"  {cx},{cy}",flush=True)
                 sl=np.s_[y0:y1,x0:x1];yy,xx=np.mgrid[y0:y1,x0:x1]
@@ -320,6 +361,8 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
                             sky&=~f.mask_reasons[flag][sl]
                 sky&=~circle_union(hard.shape,lp[ordinary],np.maximum(3*width,3*sizes[ordinary]))
                 sky&=(sep>=185.)&(sep<=205.)
+                partition=None if spatial is None else circle_union(hard.shape,lp[ordinary],np.minimum(30./scale,np.maximum(3*width,3*sizes[ordinary])))
+                if partition is not None: t["source_partition_sha256"]=native_boolean_mask_sha256(partition)
                 backgrounds=[f.image_nMgy[sl] for f in frames]
                 t["blank_sky"]=[tile_sky(v,sky,xx,yy,east,north) for v in backgrounds]
                 for label,re,n,node in truths:
@@ -343,6 +386,12 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
                     mt=c["masks"]["gaia_astrometric"]=dict(coverage=cover,
                         observed_injected_ring_flux_nMgy=signal,blank_ring_flux_nMgy=blank,
                         support_sha256=native_boolean_mask_sha256(support),fits={})
+                    spmask=None
+                    if sp is not None:
+                        if sp["status"]!="EVALUATED_NOT_ADOPTED": raise ValueError("Spatial position replay")
+                        spmask=sp["cases"][label]["masks"]["gaia_astrometric"]
+                        if mt["support_sha256"]!=spmask["support_sha256"] or not np.array_equal(cover["eligible"],spmask["coverage"]["eligible"]):
+                            raise ValueError("Spatial support replay")
                     oldmask=None
                     if prior is not None:
                         if prior["status"]!="EVALUATED_NOT_ADOPTED":
@@ -365,12 +414,13 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
                             mt["fits"][str(limit)]=dict(status="BLOCKED_COVERAGE")
                             if oldmask is not None and oldmask["fits"][str(limit)]["status"]!="BLOCKED_COVERAGE":
                                 raise ValueError("Coverage status replay mismatch")
+                            if spmask is not None and spmask["fits"][str(limit)]["status"]!="BLOCKED_COVERAGE": raise ValueError("Spatial coverage replay")
                             continue
                         print(f"    {label} {limit} arcsec",flush=True)
                         use=support&(rings<k)
                         nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
                         blocks=block_system(rad,nodes,use,backgrounds,injected,
-                            [f.invvar_nMgy2[sl] for f in frames],kernels,(x0,y0))
+                            [f.invvar_nMgy2[sl] for f in frames],kernels,(x0,y0),partition=partition)
                         pred=blocks["response"]
                         direct=blocks["signal"]
                         test=np.column_stack([pred[j]@sersic_intensity(nodes,*pars[j]) for j in range(2)])
@@ -388,6 +438,11 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
                             max_forward_mean_error=float(np.max(abs(test-direct))))
                         if oldmask is not None:
                             receipt["prior_annular_gls"]=oldmask["fits"][str(limit)]
+                        if spmask is not None:
+                            spfit=spmask["fits"][str(limit)]
+                            if spfit["status"]!="EVALUATED_NOT_ADOPTED": raise ValueError("Spatial fit replay")
+                            verify_partition(blocks,spfit)
+                            receipt["prior_spatial_recipes"]=spfit["recipes"]
                         sigma=np.sqrt(np.asarray(noise["coherent_scales"])[None,:]**2+blocks["formal"])
                         sigma/=np.sqrt(blocks["counts"][:,None]/TILE**2)
                         for mode in ("signal_only","zero","local_constant"):
@@ -422,10 +477,12 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
             raise RuntimeError("Original changed: "+rel)
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-spatial-injection-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="benchmark-stratified-injection" if spatial is not None else "benchmark-spatial-injection"
+    member="stratified-injection.json" if spatial is not None else "spatial-injection.json"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
-            z.writestr("spatial-injection.json",json.dumps(clean(out),indent=2,allow_nan=False))
+            z.writestr(member,json.dumps(clean(out),indent=2,allow_nan=False))
         tmp.rename(dest)
     finally:
         tmp.unlink(missing_ok=True)
@@ -460,6 +517,14 @@ def self_test():
         fit=fit_blocks(test,sigma,blocks["response"],nodes,method)
         if fit["recovery_status"]!="INTERIOR_FULL_RANK" or not np.allclose(fit["recovered_parameters"],pars,rtol=1e-5,atol=1e-7):
             raise AssertionError("Synthetic parameter recovery failed: "+method)
+    partition=(rng.random(rad.shape)>.65)
+    sub=block_system(rad,nodes,support,backgrounds,injected,ivars,kernels,(17,25),partition=partition)
+    verify_partition(sub,dict(tile_id=blocks["keys"],counts=blocks["counts"],
+        block_blank_mean_nMgy_pix=blocks["blank"],block_injected_mean_nMgy_pix=blocks["signal"],
+        formal_mean_variance=blocks["formal"]))
+    subpred=np.column_stack([sub["response"][j]@sersic_intensity(nodes,*p) for j,p in enumerate(pars)])
+    if not np.allclose(subpred,sub["signal"],rtol=1e-12,atol=1e-12):
+        raise AssertionError("Stratified forward closure failed")
     print("SELF_TEST_PASS: native support conservation, asymmetric PSF adjoint, joint loss, both fit closures",flush=True)
     return 0
 
