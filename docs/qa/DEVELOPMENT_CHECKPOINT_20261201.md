@@ -101,3 +101,29 @@ if ($LASTEXITCODE -eq 0) {
 }
 ```
 Return pytest summary and core-01a-observation-evidence-*.json or traceback. Then inspect exact gate records and compare 77275 DQ/positive weight census with T05i; resolve unexpected failures before next increment. Full scientific regression, source-to-test inventory, canonical result states, actual integration into stage DAG and release-policy reconciliation remain subsequent CORE-01 work. No existing adoption policy changed.
+
+
+## 8. CORE-01a execution — real diagnostic input gate passed
+
+Receipt core-01a-observation-evidence-20261130T232806052872Z.json, 24457 bytes, SHA-256 e4d84add7f44ae7566630d8f920c972a1ed04fa62a6b71dd1be0f974529a39fa, reported clean 957255b12818369a560b572d7f2170a966e11ab0. Independently rehashed all three mounted parents and six canonical evidence records; recomputed eight physical CCD/exposure IDs. Matched all twelve product SHA/MD5/size/HDU fields to T05d retry, four selected CCD shapes, PLVER/PLPROCID, EXPTIME and CCDZPT to T05b, all four coadd hashes to original download. Reported 38 originals unchanged, all 45 embedded CHECKSUM/DATASUM pairs valid for nine read products. Actual FITS not mounted for independent rehash. Coadd z main brick 12944306/12960000 usable pixels, image and IVAR units confirmed. CCD77275 16536266 finite positive-weight image pixels, 96785 with nonzero DQ, 16439481 strict DQ0; exact agreement with T05i full detector census. Edge guard0, 25-point auxiliary WCS maximum separation zero. Three other CCDs BLOCKED only due to OOD MD5/forensic status, OOD FITS not opened, no candidate support. Expected gates 5/5 pass. No calibrated weight, PSF, sky, photometric or independence adoption. Pytest output not attached; cannot independently confirm earlier 14 cases or full existing suite. CORE-01a REAL_INPUT_GATE_PASS / SYNTHETIC_SUITE_EVIDENCE_PENDING.
+
+## 9. CORE-01b first increment — frozen receipt provenance
+
+Created docs/qa/DB02_BK5N_RECEIPTS.tsv (commit ea18c66; blob b8410afae1b7c14249dedc23a83392989f3d6ed4; SHA-256 9039dcfdc962bed5034dbd358e284e05e82de1aec27e0a191880823337116c47). Manifest of all 38 mounted BK5N receipt artifacts (includes failed archive searches and historical alternatives, 28 ZIP/10 JSON, 98085033 bytes); explicit basenames, exact SHA256, JSON ZIP member, reported commit and parent count. Original download and preflight are roots in the declared top-level graph, not proof of no other dependencies. No duplicate download alias, candidate URL file, log, raw FITS or unrelated object included. All 175 top-level parent references (parent_sha256 map and four explicit legacy fields) resolve to manifest entries, acyclic. Not an exhaustive audit of nested metadata, software versions or original image provenance.
+
+Added scripts/validate_frozen_receipts.py (6d4e7db, blob 6686f60b9fd4f80cbb91fe5cfd7a69c6375c3120), generic standard-library offline validator. Exact manifest hashes, ZIP CRC, declared parent counts and graph resolution, commit metadata, clean/not-adopted reported state, no symlink or path traversal, optional exclusive-create JSON output. Does not authenticate trusted manifest by signature, validate actual Git history or re-execute any scientific operation. Exact same script and manifest bytes executed in isolated container on all mounted 38 files; RECEIPT_GRAPH_VERIFIED, 175 refs, 28 ZIPs. Git blob hashes independently checked against repository. Added tests/test_frozen_receipts.py (127d2ec, blob 7ac1a0bc39c9c01951a5ecdca704f196be0c390e), exact file executed in isolated container with exact script: 8 passed in 0.07s. Positive graph test with immutable files, negative changed/missing receipt, unknown parent, missing ZIP member, wrong parent count, dirty and adopted state. This is not a full checkout test or numerical science replay. No new branch, project directory, acquisition, scientific algorithm or status change. Full KDG61/NGC2146sat regression and broader source/test inventory remain pending. Do not mix byte integrity with predictive accuracy.
+
+Local verification (all commands offline after pull, stop on nonzero exit; no unnecessary FITS re-read):
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+if ($LASTEXITCODE -eq 0) {
+    python -m pytest -q tests/test_frozen_receipts.py tests/test_observation_evidence.py tests/test_photometry_contracts.py tests/test_observation_lineage.py
+    if ($LASTEXITCODE -eq 0) {
+        $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+        $stamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffffffZ")
+        python scripts/validate_frozen_receipts.py --directory "$root" --manifest docs/qa/DB02_BK5N_RECEIPTS.tsv --output "$root\core-01b-frozen-receipts-$stamp.json"
+    }
+}
+```
+Return pytest summary and core-01b-frozen-receipts-*.json or traceback. Next CORE-01b source/regression inventory, then CORE-01c scientific status/dependency integration. CORE-02 stellar calibration/PSF follows core readiness. Existing PSF/z/accuracy/uncertainty/science holds unchanged.
