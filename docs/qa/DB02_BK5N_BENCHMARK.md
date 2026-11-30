@@ -142,3 +142,31 @@ python scripts/benchmark_bk5n_scene_sky.py --directory "$root" --preflight "$roo
 Return benchmark-bk5n-scene-sky-*.zip, or traceback if no receipt.
 
 P2.0 pre-run code inspection correction: commit 91373fadf1346c40b5c061e259c3393cf63f570c (driver blob 630848079afb694f834e47ba7bf36266b0ed804f) uses existing survey.named_bit directly for the four sky-only vetoes. CLUSTER is a defined semantic bit but is not exposed by legacy_validity in frame.mask_reasons. No change to science policy or core library. Use latest branch HEAD, not initial driver commit. Syntax/runtime and numerical regression still not executed.
+
+## 2026-11-30 — P2.0 execution (COMPLETE, CONDITIONAL SKY ONLY)
+
+Receipt benchmark-bk5n-scene-sky-20261130T165502369012Z.zip, SHA-256 425c258cb6ffb25b4260d56678d3e65260f274269bb36acf91b09a4bf6df5396, 2339467 bytes, CRC clean (one JSON, six native PNGs). Clean execution 715fa9a05501ff8eb55ad21059b75a63417fcd84; frozen input receipt hashes match, local all 22 originals unchanged as reported (not direct FITS rehash in chat). All grz SCREENING_COMPLETE_NOT_ADOPTED. Main g and z previews inspected; g extended diffuse object visible, z much less apparent on independently scaled displays; no quantitative cross-band inference from previews.
+
+Both-brick census 7752 rows, 7608 primary, missing shape_r 0. 131 primary centres within 100 arcsec, 5 G3, type counts REX 62 PSF 52 EXP 9 DEV 5 SER 3. Main valid target pixels 457660 all bands (P2 WCS offset geometry differs slightly from P0 circular screening). L4/5053914, main OBJID 3540, SER, RA 151.17236485997395 Dec 68.25715454427122, offset 8.2647609 arcsec, SHAPE_R 27.4796448 arcsec, n .7324286, e1 .0026751 e2 -.2179476; only L* in reported near/large inventory, plausible BK5N candidate, not independently identified or adopted geometry. Tractor model flux g/r/z 139.049255/258.064636/27.350100 nMgy; weak z warrants direct signed diffuse diagnostic, not exclusion based on Tractor. Do not mask L4 as ordinary source in next conditional partition; all other source memberships unresolved.
+
+| Band | All-primary coverage R<100 | Excluding L* | Excluding L* mean multiplicity | Excluding L* ring occupancy 0-25,25-50,50-75,75-100 |
+|---|---:|---:|---:|---|
+| g | .35403793 | .30691124 | .35353975 | .42278384,.37133630,.26478873,.29285311 |
+| r | .27906306 | .22160119 | .24384915 | .29610598,.28327932,.17281655,.21939135 |
+| z | .24981646 | .18827514 | .20402701 | .24353328,.25206939,.13464509,.19137119 |
+
+DB01 actual target occupancy .977637 is very different; DB02 coverage closer to prior injection domain, but different aperture geometry, FWHM and exclusions. Not a transfer-domain pass. Common maximum-width mask and explicit target exclusion required for matched gr partition; no claim that catalogue disk flux is contamination.
+
+Ownership disagreement pixels zero across all six brick/band rows within R<=210. Owned hard-valid counts main/neighbor g 1477264/540378, r 1476658/540226, z 1477302/539985. Unique nominal rectangle/native NPRIMARY intersection, no resampling; not exact cross-grid area closure. 24/24 candidates have hull radius support and all four quadrant fits. Pooled block counts g/r/z by (k,guard): (3,120) 226/266/274, (3,150) 162/191/197, (6,120) 46/100/147, (6,150) 31/68/104. No empty-aperture validation.
+
+Reference (3,120) equal-quadrant CV MAE (zero, constant, plane) nMgy/pix: g (1.1549087e-4,1.1315564e-4,1.1364451e-4), r (2.3741900e-4,2.4403191e-4,2.4681634e-4), z (3.7505969e-4,3.7012929e-4,3.7315545e-4). No systematic plane advantage; r reference zero better. Pooled fitted intercept ranges all candidates: g [-4.1232041e-5,+9.1771337e-6], r [-7.5648524e-5,-2.6061184e-5], z [+4.7676039e-5,+7.8625500e-5]. Reference tile medians main/neighbor g -5.2208233e-5/-2.5640098e-5, r -1.3344814e-4/+2.9491082e-5, z +1.0530891e-4/+6.9845279e-5. Different spatial support; not a measured seam offset. Use main-only constant as extra sensitivity, not validated alternative. No sky selected, no covariance calibrated. Retain all bands.
+
+## P2.1 — signed common-support circular flux and partition closure (READY, NOT RUN)
+
+Driver scripts/benchmark_bk5n_aperture.py commit 15d93d56f02853143526aad42bdcb976c4eb752e. Verify all 22 originals before/after, exact frozen scene+download receipt hashes, main grid identity across grz and P2. No new data. Two centres (original anchor and L4 candidate), common hard-valid grz support, radii 0–90 arcsec in 5 arcsec steps, full circles required for both, no ownership truncation of main native diagnostic. 90 arcsec chosen to remain inside both native apertures and P2 hull; not a measured truncation. Three shared masks: native only, significant Gaia PSF astrometry (existing DB01 rule), all G3 PSF, disks radius 3*max finite core FWHM. Use P2 g inventory because its largest FWHM provides largest near-source window. Ordinary partition: primary rows except exact target candidate ID, disk radius min(30 arcsec,max(3*max core FWHM,3*positive SHAPE_R)), union/complement of remaining support. No automatic masking or physical membership for these disks; signed flux/sky/count/formal diagonal variance exact closure checks per ring. 10 sky scenarios: zero, 8 pooled P2 candidates, main-only constant fitted to reference main-brick blocks (stress only; no separate hull/holdout). 60 centre/mask/sky trials. Signed negative bins retained; magnitudes only positive cumulative flux, no fill, extinction, extrapolation or PSF correction. Output JSON and PNG signed profiles. No calibrated errors, diffuse fidelity, final colour or sky adopted. Independent geometry fitting and local injection controls follow after reviewing actual profiles and z response. Code not executed/compiled in chat; regression pending.
+
+```powershell
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_aperture.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip"
+```
+Return benchmark-bk5n-aperture-*.zip or traceback if no receipt.
