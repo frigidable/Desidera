@@ -465,3 +465,32 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_detection_controls.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --directional-report "$root\benchmark-bk5n-z-directional-20261130T194355010640Z.zip" --ablation-report "$root\benchmark-bk5n-detection-ablation-20261130T195003526256Z.zip"
 ```
 Return benchmark-bk5n-detection-controls-*.zip or traceback.
+
+
+## 25. T07b execution — score dilution, fixed-position crossings and sign controls
+
+Receipt benchmark-bk5n-detection-controls-20261130T195515613610Z.zip, SHA-256 e7e2767ba96d9689e76c780fd60b87bc15203c617a365bee867ede0806e02f8c, 5696326 bytes, CRC clean. Clean reported execution 3c671e3ea137e25996ed8f7c2f7cf3fb56653396; five parent hashes verified from mounted files. Original FITS unchanged per local receipt, no direct FITS access here. Independently checked exact ten site metadata, 450 original positive groups incl positions, scores, catalogue matches, 46067 fixed-location score rows, 53664 negative-peak rows (counts and threshold), 65277 directed associations via cKDTree, exact diluted subset of original gr maxima, score decomposition max absolute residual 3.41061e-13. Counts are repeated across scales, thresholds and score maps.
+
+At threshold 5:
+| cohort / sigma pix | positive gr / diluted / grz | negative gr / diluted / grz | fixed gr positions: diluted fails then grz passes / diluted passes then grz fails | grz maxima whose local diluted score <5 |
+|---|---|---|---|---|
+| target 2 | 609 /471 /512 | 197 /38 /107 | 48 /13 | 74 |
+| target 4 | 208 /177 /207 | 165 /47 /123 | 10 /1 | 23 |
+| target 8 | 64 /54 /69 | 80 /51 /76 | 4 /3 | 11 |
+| controls 2 | 2482 /1711 /2060 | 3301 /840 /1743 | 274 /70 | 484 |
+| controls 4 | 1449 /1163 /1359 | 2364 /1150 /1760 | 123 /26 | 217 |
+| controls 8 | 675 /615 /677 | 1033 /807 /961 | 32 /9 | 66 |
+
+At controls sigma2, of 135 gr maxima above diluted threshold without a grz match within 1 arcsec, 62 fall below grz threshold at original position; 73 remain above threshold there despite no matched local maximum. Distinguish score crossings and extrema relocation/merging/splitting; no proof of individual source loss. Actual z signal helps more fixed gr positions cross threshold upward than downward, conditional on tested detector and gr-selected positions. Negative extrema numerous, sometimes exceed positive extrema; not a false-positive estimator or calibrated significance, no assumption of sign symmetry. grz improves positive-to-negative count ratio vs gr in these aggregate controls, but diluted gr alone often improves this more, and real z adds both positive and negative extrema relative to dilution. Do not select band weights from these counts or infer upstream transfer. T07b COMPLETE / DETECTOR EFFECT DECOMPOSED / PHYSICAL SELECTION HOLD.
+
+## 26. T07c segmentation-based partition sensitivity — READY NOT RUN
+
+New scripts/benchmark_bk5n_segment_photometry.py created at 62e3aeb9e09ce0ec7a6e545c183e82cb4d0824a5, metadata/intersection amendment 5971552a67f26d0bf3fb90e596043025939437a5. Derivative of frozen P4 driver fdde81721900676fa5c27a2ca6ab712766c0e6ee, retains original estimator blob check and five P4 parents, adds P4 and T07b exact hashes. All22 originals before/after. Reproduce P2.1 masks, ring sums, T07b target background and sigma4 threshold5 peaks for gr/grz, P4 native a75 support and six old robust fits with exact counts and numerical parameter tolerance. Keep original common grz support, significant Gaia veto, fixed reference geometry, Moffat PSF, three skies. Independent 8-connected score>=5 islands containing a retained peak, plus fixed 3px dilation intersected with native common validity. Four new binary partitions gr/grz island/dilated; no deblending within connected islands, physical identity or target exclusion; no new masking/removal from observed support. These strata can contain true target light. Compare with P5.2 unpartitioned and P5.3 catalogue union, both frozen weights and white-only conditional weights (robust threshold changes simultaneously), three skies, 36 fits. Record mask hashes, component census, overlap/intersection on target support, flux/variance closure, model totals/parameters and signed residuals. Sensitivity experiment only: no new accuracy, truth, covariance or science calibration; does not yet test re-detection on injected images. Standalone synthetic connectivity/dilation test (three islands, two seeded, 32 original pixels, 156 after masked dilation) executed successfully in chat. Complete driver not compiled or executed on FITS; original algorithms/gates unchanged. No new data, no branch or directory. Follow with injection re-detection and simultaneous source/galaxy/sky modeling, not more count-based tuning. T02b, PSF, z transfer and science HOLD.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_segment_photometry.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --controls-report "$root\benchmark-bk5n-detection-controls-20261130T195515613610Z.zip"
+```
+Return benchmark-bk5n-segment-photometry-*.zip or traceback.
