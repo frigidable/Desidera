@@ -145,7 +145,9 @@ def main():
                     out["failures"].append(dict(expnum=item["expnum"],field=field,
                                                 error=type(exc).__name__,message=str(exc)))
                     print("BLOCKED",item["expnum"],field,exc,flush=True)
-    out["queries_complete"]=(len(out["queries"])==8 and not out["failures"] and not any(q["limit_reached"] for q in out["queries"])\n        and out.get("control_query",{}).get("parse_status")=="PARSED"\n        and len(out["control_query"]["rows"])==1)
+    out["queries_complete"]=(len(out["queries"])==8 and not out["failures"] and not any(q["limit_reached"] for q in out["queries"])
+        and out.get("control_query",{}).get("parse_status")=="PARSED"
+        and len(out["control_query"]["rows"])==1)
     if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     dest=root/f"benchmark-bk5n-ccd-archive-{stamp}.json"
