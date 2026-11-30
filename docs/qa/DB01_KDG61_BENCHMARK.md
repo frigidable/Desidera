@@ -168,3 +168,41 @@ independent exposures or calibrated uncertainties. External-field measurement
 driver remains to be implemented after the input receipts are available.
 Science HOLD until scene, covariance, PSF and independent integrated-light
 validation requirements are satisfied.
+
+## 2026-11-30 checkpoint — P5.4 external-field transfer completed
+
+Evidence: `benchmark-external-transfer-20261130T151801260473Z.zip`,
+SHA256 `6a7424b53d3f035447a3812882d3bf45ffdc89febf05268bf83c3896aaa7c162`,
+member `external-transfer.json`. Clean run a15d2e70063ae0264e9f241b6f8e579da541c006.
+Frozen estimator baa05c39c8816fc5fc8a52760ab8814415339482, blob
+47ea0675aa2533349d66456f1205f369bab2a88f. Original 32 products unchanged according to receipt.
+All 16 predetermined positions evaluated; 15/64 truth/radius configurations
+coverage-blocked, 49 eligible; 49/49 signal-only fits per estimator interior,
+maximum absolute magnitude error 4.909422e-6 mag across both.
+Real-background attempts per estimator: 98 (49 configurations times two skies).
+
+| Field / brick | Attempted | Interior P5.2/P5.3 | Joint pass P5.2/P5.3 | Paired improvement | Paired median mean absolute g/r dm P5.2/P5.3 |
+|---|---:|---:|---:|---:|---:|
+| C01 / 1444p685 | 18 | 17/16 | 7/7 | 15/16 | .0672/.0513 |
+| C02 / 1539p685 | 24 | 24/24 | 2/7 | 22/24 | .1369/.1024 |
+| C03 / 1491p665 | 24 | 24/24 | 7/9 | 24/24 | .1452/.1115 |
+| C04 / 1491p705 | 32 | 30/30 | 4/9 | 30/30 | .1263/.1050 |
+| Overall | 98 | 95/94 | 20/32 | 91/94 | .1343/.1009 |
+
+Joint pass transitions: 18 both, 14 P5.3 only, 2 P5.2 only, 64 neither.
+Median paired absolute error decreases by approximately 25%.
+P5.3 zero-sky extended 110: 9/12 joint pass, median dm g/r -.0643/-.0764.
+P5.3 zero-sky Subaru-shape 110: 3/13 joint pass (11 interior),
+median dm -.0839/-.1156. At 180, zero-sky extended 3/11 and Subaru 2/13.
+Four distinct fields, position separations 1.639–2.166 degrees from target.
+Repeated trials are not independent; exposure independence not proven.
+Transfer of relative advantage supported on all four fields; absolute accuracy
+not demonstrated across both truth families. No adoption of an asymptotic
+magnitude, uncertainty interval, local PSF, or correction to real galaxy by
+subtracting median injection bias. Freeze both estimators unchanged.
+Next: target-only fixed-support conditional diagnostic at 110 arcsec, compare
+P5.2 and P5.3 on replayed native gr annular support, with primary ownership,
+frozen median/fixed geometries, zero and widefield constant sky stress.
+Separate model-derived total from observed signed flux; no new model selection
+or target-specific tuning. The source partition does not prove membership.
+Keep science HOLD; independent integrated-light and covariance validation remain.
