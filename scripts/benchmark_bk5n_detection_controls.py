@@ -177,12 +177,12 @@ def main():
                         pp=pp+[x0,y0];points[key]=pp
                         nearest=matches(pp,catpos,MATCH_ARCSEC/scale)
                         group[key]=dict(n=len(pp),peaks_xy_pix=pp,score=values,
-                            primary_catalog_matches=[dict(peak_index=i,catalog_id=ident(catalog[j]),distance_arcsec=d*scale) for i,j,d in nearest])
+                            primary_catalog_matches=[dict(peak_index=i,catalog_id=list(ident(catalog[j])),distance_arcsec=d*scale) for i,j,d in nearest])
                     oldgroup=orig["thresholds"][str(int(threshold))]
                     for key in ("g","r","z","gr","grz"):
                         old=oldgroup[key];new=group[key]
                         if new["n"]!=old["n"]:raise ValueError("T07a count differs")
-                        np.testing.assert_array_equal(new["peaks_xy_pix"],old["peaks_xy_pix"])
+                        np.testing.assert_array_equal(new["peaks_xy_pix"],np.asarray(old["peaks_xy_pix"],dtype=int).reshape(-1,2))
                         np.testing.assert_allclose(new["score"],old["score"],rtol=1e-8,atol=1e-9)
                         if new["primary_catalog_matches"]!=old["primary_catalog_matches"]:raise ValueError("T07a catalogue match differs")
                         out["replay_groups"]+=1
