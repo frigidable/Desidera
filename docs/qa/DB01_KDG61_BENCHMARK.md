@@ -276,3 +276,21 @@ custom LSB stacks; if compatible external photometry cannot be established,
 report the discrepancy and the limitation rather than tuning to agreement.
 The existing target and injection evidence, frozen estimators, and science HOLD
 are unchanged. No numerical changes in this scope update.
+
+### P6 scope decision — literature-only external photometric comparison
+
+User-directed decision superseding the optional third-party imaging workflow above:
+stop the MegaPipe cutout retrieval and do not require new CFHT/HSC images or
+measurements on them for DB01 or the standard DESIDERA benchmark. Retain the
+public-image retrieval script and discovery receipts as optional historical
+ diagnostics, not required workflow stages. No claim of successful cutout retrieval.
+External reference values shall come from published tables, catalogues and
+associated machine-readable data, with exact bibliographic provenance, bandpass,
+AB/Vega system, extinction convention, distance where relevant, aperture/model
+and major-axis versus circularized radius definitions, uncertainties and tracer.
+Do not equate resolved-star structure with integrated-light structure or force
+agreement by tuning to literature. Compare like quantities where possible;
+flag non-comparable parameters, discrepancies and missing uncertainties.
+P6.3 becomes literature reference audit; P6.4 comparison; P6.5 DESIDERA-only
+uncertainty assessment; P7 benchmark report. No further external FITS downloads
+required. Existing frozen estimator, evidence, z HOLD and science HOLD unchanged.
