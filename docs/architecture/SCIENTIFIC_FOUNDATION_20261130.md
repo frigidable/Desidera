@@ -522,3 +522,41 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_segment_recovery.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --injection-report "$root\benchmark-bk5n-spatial-injection-20261130T172516745034Z.zip" --segment-report "$root\benchmark-bk5n-segment-photometry-20261130T200044386809Z.zip"
 ```
 Return benchmark-bk5n-segment-recovery-*.zip or traceback.
+
+
+## 29. T07d execution — re-detection changes the physical content of strata
+
+Receipt benchmark-bk5n-segment-recovery-20261130T200752894122Z.zip, SHA-256 2823f80b4720c22853da11d3facc6f0d84355379e1aeed948ed50f9879107926, 5218697 bytes, CRC clean. Reported clean execution d957922c7124e909e1f8df5e0cac89b8a9fcf183; all eight parent SHA-256 matched mounted files. Original FITS unchanged and embedded tests passed per local receipt, not directly rehashed in chat. Independently compared 216 frozen P5 fits and 360 P5.2/3 configurations against T02a (statuses, parameters), recomputed magnitude errors from central-intensity Sérsic integral ratios and joint criterion flags, checked 10140 tile recombinations across the five partitioned alternatives, exact count closure and maximum absolute blank/signal mean and formal variance discrepancies 3.46945e-18/3.46945e-18/8.47033e-22. All 1080 planned fits present, 1069 interior full rank; 11 BLOCKED_FIT all optimizer success, full rank, active boundary, faint truth in two main-brick sites (3000,1800) and (1800,3000), only redetected strata. 216/216 signal-only pass, max band magnitude error 1.5164e-12 mag; same-family response, not independent truth.
+
+| Partition | frozen median mean abs gr dm / joint pass of 72 / interior | white-only median / pass / interior |
+|---|---|---|
+| P5.2 | .224897 / 6 / 72 | .154811 /14 /72 |
+| P5.3 | .161837 /12 /72 | .124865 /19 /72 |
+| blank islands | .083759 /26 /72 | .095941 /25 /72 |
+| redetected islands | .077667 /23 /70 | .078661 /21 /68 |
+| blank dilated | .087439 /25 /72 | .102779 /25 /72 |
+| redetected dilated | .114569 /18 /71 | .082107 /18 /68 |
+
+Conditional medians on interior only; all pass denominators include blocked results. Redetected islands frozen median relative reduction 65.47% vs P5.2, 52.01% vs P5.3; lowest median in this pilot but no adoption. Blank islands frozen highest joint criterion count 26/72 (36.11%); blank partitions are available only in the synthetic experiment where pre-injection scene is known and not a production recipe for real target. Same nine development sites used repeatedly, not independent validation. Paired redetection versus blank improvements (lower mean abs dm) and median paired difference: frozen islands 35/70, -.000481 mag; frozen dilated 31/71,+.008500; white-only islands 46/68,-.014997; white-only dilated 41/68,-.011815. Joint pass gains/losses (all 72, including blocked) 7/10,3/10,7/11,5/12 respectively. Redetection is not uniformly better. Median signed errors g/r frozen blank islands -.052829/-.088425, redetected islands -.070096/-.082714; white-only redetected islands -.029815/-.051642. Faint truth remains poorly recovered; all 11 boundary cases occur in faint. By truth compact/reference/extended/faint frozen blank islands medians .030591/.065206/.160375/.218938, passes 12/8/4/2 of 18; frozen redetected islands .052514/.060406/.083098/.154456, passes 10/8/4/1 of 18. No uncertainty calibration.
+
+Measured median fraction of known injected g flux ON OBSERVED SUPPORT inside gr islands before vs after redetection:
+| truth | blank | redetected | median added pixels on support |
+|---|---:|---:|---:|
+| compact | .058892 | .912628 | 47586 |
+| reference | .073655 | .865355 | 63474 |
+| extended | .086003 | .782014 | 69244 |
+| faint | .073655 | .680748 | 31082 |
+
+Dilation increases respective after fractions to .931922/.894008/.829204/.740406. r fractions nearly identical (same spatial truth with small PSF difference). No stratum pixels removed within fit support in any of 36 cases for islands/dilated; intersection/add/remove/union counts independently reconciled against stored partition counts. Redetection selects own target light, not solely contaminants. This fraction is not lost light: both strata remain in the fit, and robust influence is conditional. No proof that the lower target n in T07c is bias rather than contamination correction; morphology error still matters. T07d COMPLETE / INDEPENDENT PARTITION PROMISING / REDETECTION NOT UNIFORMLY SUPERIOR / INJECTION ACCURACY NOT PASSED / SCIENCE HOLD. Do not select method by in-sample median alone, change frozen weights, or treat target islands as contaminant mask.
+
+## 30. Resume frozen P6 as a negative control for explicit scene modeling
+
+Prior P6 (scripts/benchmark_bk5n_central_source.py, blob 647f832c6087dd359ee5623aa54b7f134aa6324f) was prepared but paused at the start of foundation experiments. Source reread at current branch: unchanged, seven exact P4/P5 parents, original 22 FITS hashes, 18 planned fits on P4 reference a75, native and fixed 3/6 common-core FWHM central-candidate exclusion, P5.2/P5.3, three old skies. Native replay required; masked-core coverage failures remain BLOCKED_COVERAGE_STRESS_FIT_ONLY. The existing source is sufficient for this sensitivity experiment; no new script or numerical changes. This is a deliberately bounded resumption to establish a central-source negative control before physical scene models, not renewed object-specific tuning or science adoption. Candidate OBJID3541 DEV in 1508p682, no Gaia ID, SHAPE_R=1.0483993 arcsec, e1=.23289177, e2=.16632970, n=4 catalogue assumption, flux g/r/z 2.0842962/4.6784501/7.9827900 nMgy from mounted scene receipt; position and flux are prior model hypotheses, not independent truth or confirmed background membership. Removed flux includes target. P6 does not model/subtract the candidate. Next joint scene test should compare galaxy-only, galaxy+PSF-like compact source and galaxy+extended compact source (fixed catalogue position as first hypothesis, independent amplitudes in gr, separately varied shape/position), same original observed support, sky held fixed first then joint constrained sky, central native-pixel or fine-block response so compact component not lost within 64px means. Require exact numerical synthetic closure and independent shape/PSF mismatch controls; for true injection validation vary source contrast, separation, shape, subpixel phase, target morphology and source-membership hypothesis; compare withheld central/outer spatial residuals, likelihood-only rank/conditioning, bounds, signed flux closure and joint recovery. No assumption of exact Tractor flux, exact n=4 or membership, no z photometry adoption. P6 source not run/compiled here; actual FITS needed. No new acquisition, branch/directory, or changes to frozen numerical algorithms.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_central_source.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --injection-report "$root\benchmark-bk5n-spatial-injection-20261130T172516745034Z.zip"
+```
+Return benchmark-bk5n-central-source-*.zip or traceback. T02b remains HOLD; PSF and z transfer not calibrated.
