@@ -20,6 +20,14 @@ For current capabilities and runnable entry points, use the [top-level README](.
 
 - [NGC2146sat-derived annular diagnostics, 2026-11-28](qa/NGC2146SAT_ANNULAR_DIAGNOSTICS_20261128.md): opt-in native stellar contamination, signed annular flux, conditional GLS and control QA; not science-adopted.
 
+## Observational benchmark programme (science/kdg61 branch evidence)
+
+- [Fixed 24-object sample and benchmark contract](qa/BENCHMARK_PROGRAM.md): 13 development and 11 reserved holdout objects; separate NGC2146sat regression anchor.
+- [DB01 KDG 61 final development report](qa/DB01_KDG61_FINAL_REPORT.md): complete with limitations, accuracy not passed, uncertainty calibration and science adoption HOLD.
+- [DB01 chronological protocol](qa/DB01_KDG61_BENCHMARK.md) and [42-file evidence ledger](qa/DB01_KDG61_EVIDENCE.csv): exact run provenance, local receipt hashes and reproducibility limits.
+
+The P5.2/P5.3 candidates remain experimental. Relative recovery gains in DB01 control fields are not a generic default or a validated astronomical measurement. No merge to main implied.
+
 ## Scientific and implementation contracts
 
 These explain constraints and intended behavior; re-check details against current source before relying on an old phase note.
