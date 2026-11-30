@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [P2.1 COMPLETE / gr CONDITIONAL SIGNAL / z HOLD / P3.0 READY / SCIENCE HOLD](DB02_BK5N_BENCHMARK.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [P3.0 CONDITIONAL GEOMETRY / P4 P5.2-P5.3 READY / z HOLD / SCIENCE HOLD](DB02_BK5N_BENCHMARK.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
