@@ -364,3 +364,32 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_psf_wings.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --baseline-report "$root\benchmark-bk5n-psf0-baseline-20261130T162733474926Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip" --factorial-report "$root\benchmark-bk5n-psf-factorial-20261130T191834544349Z.zip" --joint-report "$root\benchmark-bk5n-psf-joint-radius-20261130T192418554948Z.zip"
 ```
 Return benchmark-bk5n-psf-wings-*.zip or traceback.
+
+
+## 19. T04a execution — broad-wing feasibility limited by native-brick cohort
+
+Receipt benchmark-bk5n-psf-wings-20261130T193911217312Z.zip, SHA-256 f01d7a4f1b00caf5661a4fe440f206e0083748e0c0990fb7f91625a6e4243036, 663853 bytes, CRC clean. Clean reported execution 8c9d1381755510d10b105a7847c78d825a83bc28; independently verified six parent SHA-256 values against mounted files. Original 22 FITS unchanged per local receipt, not directly rehashed in chat. Frozen finite Moffat core radii and algorithms preserved. P16C 16/16 profiles and P16D 16/16 baseline replays and stress profiles in each band. P17 all eligible sources measured: 37/45/43 (g/r/z), of which first16 original, new exploratory 16/22/21, new identity holdout 5/7/6. Exact prefix Gaia IDs and within-band uniqueness checked independently. Total 125 band-specific P17 measurements. No full48 in any band; P18 NO_VALID_FIXED_P17_COHORT, P20 P17_P18_FIXED_COHORT_UNAVAILABLE in every band. This is a fixed-cohort feasibility limitation, not failure of P20 numerical optimizer or evidence of absent wings.
+
+P16D original 16 per band, signed median ring intensity divided by observed native stellar peak, sky B (26–30 measured FWHM) and mask 3 FWHM; units 1e-6 of peak:
+| ring FWHM | g | r | z |
+|---|---:|---:|---:|
+| 4–6 | 195.55 | 212.77 | 93.88 |
+| 6–8 | 48.77 | 60.66 | 91.72 |
+| 8–12 | -20.37 | 26.50 | 1.55 |
+| 12–16 | -20.47 | 6.11 | -25.15 |
+| 16–20 | -20.74 | 17.48 | 31.12 |
+| 20–22 | -10.29 | -4.71 | -14.78 |
+
+All sixteen measured in each 3-FWHM-mask ring. Median abs sky-A minus sky-B over observed peak 4.33718e-5/2.73045e-5/4.97307e-5. Median 4–6 FWHM ring coverage 3-mask vs 6-mask g .605015/.122539, r .783947/.432754, z .831767/.562576; stricter mask g 4–6 intensity has only 14/16 finite and 6–8 only 13/16. z 6–8 median changes +9.17169e-5 to -3.31613e-5 (16/16 both). P17 fixed3-mask expanded cohort medians 4–6 / 6–8 g 1.9397e-4/3.482e-5, r 2.1723e-4/6.637e-5, z 1.0271e-4/1.2690e-4. Azimuthal and between-sky differences and neighbor-mask sensitivity not calibrated noise. No robust absolute wing detection at large radii, no integrated energy from medians on partial support; no inference on upstream diffuse z loss. Do not select mask by profile sign or loosen 48-star requirement to pass. Future general multi-brick P20 variant should define geometry, shared exposure/overlap, fixed identity inventory, independent sky/normalization and spatial/brightness holdouts before use; joint scene/sky modeling needed as T10a and T04a both show loss of support with aggressive masking. T04a COMPLETE / P18-P20 COHORT BLOCKED / PSF ADOPTION HOLD.
+
+## 20. T05a matched native directional background experiment — READY NOT RUN
+
+New scripts/benchmark_bk5n_z_directional.py commit 16e41916ed18e3159c75777f72962e8d7daed04e. Derived from exact T10a driver blob 26a216093ba1576f8e3bd602fa60c1ffdde2f909, retaining frozen parent validation, original hashes, catalog, geometry, nine prior positions. Additional exact T10a and T04a receipt hashes and lineage. Reconstruct both T10a group masks for each 3/6 FWHM neighbor exclusion and check safe/sky mask hashes; use gr intersection z on r<=90 arcsec, native ownership, same pair support all bands. No new sky fit, no clipping. Lags 1,2,4,8,16,32,64,128 native pix along x,y, two diagonals; diagonal physical separation sqrt(2) times axial at same index, do not directly compare different lengths. Record signed mean difference, raw and centered semivariance, formal expected semivariance from IVAR diagonal, standardized difference RMS/median absolute, pair-centered covariance and correlation, exact pair counts and separations. 9*2*3*4*8=1728 planned lag rows; empty support recorded. Compare matched pixel pairs across filters, characterize anisotropy in native coadd coordinates, not CCD amplifier axes. No inference that lower normalized scatter proves better z data or upstream loss; different PSFs, flux levels, variance maps and contaminants. Differences cancel constant sky but not spatial gradients, centered variance suppresses constant difference for a given lag. Same site/lag pairs overlap, not independent samples. Analytic affine-plane control tested independently in chat for four signed offsets (including negative axes and nontrivial mask), exact expected differences, semivariance, formal variance and centered variance; identical control embedded in driver. Full script not executed/compiled on original FITS here. No covariance or transfer calibration; future T05 stage/CCD metadata and T07 gr-only detection remain separate. No downloads or changes to frozen numerical algorithms, no new branch/directory, no P6 resumption.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_z_directional.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --weight-report "$root\benchmark-bk5n-weight-audit-20261130T190531298838Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip" --wings-report "$root\benchmark-bk5n-psf-wings-20261130T193911217312Z.zip"
+```
+Return benchmark-bk5n-z-directional-*.zip or traceback.
