@@ -434,5 +434,36 @@ def wide_recovery(a,root,ann,ap,ps,gls,parents):
 
 
 
+
+def self_test():
+    rng=np.random.default_rng(42)
+    yy,xx=np.mgrid[:321,:323]
+    rad=np.hypot((xx-160)*.262,(yy-160)*.262/.72)
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    support=(rad<36)&(rng.random(rad.shape)>.08)
+    # Asymmetric PSF tests the reflection, not just symmetric kernels.
+    kernel=np.array([[.02,.08,.04],[.13,.45,.12],[.03,.08,.05]])
+    kernels={b:kernel.copy() for b in BANDS}
+    pars=np.array([[.015,25.,.85],[.028,26.,1.05]])
+    injected=[fftconvolve(np.interp(rad,nodes,sersic_intensity(nodes,*p)),kernel,mode="same") for p in pars]
+    backgrounds=[np.zeros_like(rad),np.zeros_like(rad)]
+    ivars=[np.full_like(rad,1e6),np.full_like(rad,1e6)]
+    blocks=block_system(rad,nodes,support,backgrounds,injected,ivars,kernels,(17,25))
+    test=np.column_stack([blocks["response"][j]@sersic_intensity(nodes,*p) for j,p in enumerate(pars)])
+    if blocks["counts"].sum()!=support.sum() or not np.allclose(test,blocks["signal"],rtol=1e-12,atol=1e-12):
+        raise AssertionError("Synthetic forward closure failed")
+    z=rng.normal(size=(100,2))*5
+    if not np.allclose(np.sum(joint_transform(z)**2,axis=1),8*(np.sqrt(1+np.sum(z*z,axis=1)/4)-1)):
+        raise AssertionError("Joint loss identity failed")
+    sigma=np.full_like(test,2e-4)
+    for method in ("linear","joint_soft_l1"):
+        fit=fit_blocks(test,sigma,blocks["response"],nodes,method)
+        if fit["recovery_status"]!="INTERIOR_FULL_RANK" or not np.allclose(fit["recovered_parameters"],pars,rtol=1e-5,atol=1e-7):
+            raise AssertionError("Synthetic parameter recovery failed: "+method)
+    print("SELF_TEST_PASS: native support conservation, asymmetric PSF adjoint, joint loss, both fit closures",flush=True)
+    return 0
+
+
 if __name__=="__main__":
-    raise SystemExit(main())
+    import sys
+    raise SystemExit(self_test() if sys.argv[1:]==["--self-test"] else main())
