@@ -393,3 +393,34 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_z_directional.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --weight-report "$root\benchmark-bk5n-weight-audit-20261130T190531298838Z.zip" --noise-report "$root\benchmark-bk5n-noise-controls-20261130T191210800328Z.zip" --wings-report "$root\benchmark-bk5n-psf-wings-20261130T193911217312Z.zip"
 ```
 Return benchmark-bk5n-z-directional-*.zip or traceback.
+
+
+## 21. T05a execution — matched directional background differences
+
+Receipt benchmark-bk5n-z-directional-20261130T194355010640Z.zip, SHA-256 36c4a5cc71b7cba746adc62d164690174f9f13d137172fbd4f4c5526a7013f57, 179386 bytes, CRC clean. Clean reported execution 374f6eace55f6e6936be5a0055106d678c0d7db7. All nine parent SHA-256 independently verified against mounted files. Original 22 FITS unchanged and self-test pass per local report; no direct FITS access here. All 1728 lag rows nonempty, exact matched pair count/direction/offset across bands for all 576 triplets. Independently recomputed raw gamma minus centered gamma minus .5 mean_delta² maximum absolute discrepancy 1.32402e-19 nMgy². Nine sites total matched safe pixels 2259051 at k=3 and 939070 at k=6; overlapping sites and lag pairs not certified independent.
+
+Median of 18 site/axial direction statistics at k=3 (no pooling by pair counts):
+| lag native pix | g correlation | r correlation | z correlation | g standardized difference RMS | r RMS | z RMS |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | .6060 | .6033 | .1085 | .5319 | .5336 | .8146 |
+| 2 | .0101 | .0017 | -.0647 | .8430 | .8462 | .8908 |
+| 4 | .0225 | .0163 | .0011 | .8373 | .8436 | .8644 |
+| 8 | .0139 | .0088 | .0014 | .8396 | .8434 | .8636 |
+| 16 | .0116 | .0058 | .0003 | .8414 | .8456 | .8650 |
+| 32 | .0065 | .0027 | .0001 | .8441 | .8474 | .8649 |
+| 64 | .0033 | .0046 | .0014 | .8450 | .8451 | .8644 |
+| 128 | .0036 | .0018 | ~0 | .8454 | .8467 | .8650 |
+
+k=6 adjacent-pixel correlations .6032/.6038/.1082; 2-pixel .0033/.0044/-.0663. z lag2 negative in all 18 axial site/direction combinations under both masks, ranges [-.07148,-.05520] at k3 and [-.07115,-.04976] at k6. Distinct from gr, robust to these mask changes. k3 median site-wise centered semivariance x/y ratio at lags 1,8,32,128: g 1.02772/.99852/.99637/.99700; r 1.02638/1.00106/.99878/1.00511; z .97305/.99926/1.00130/1.00082. No strong systematic axial anisotropy in these coadd coordinates on tested scales (up to 33.536 arcsec axial, 47.427 diagonal); does not exclude detector-frame structure or broader filtering. At long lag the median standardized difference RMS is <1, but T10a aperture RMS is >1; differences and sums probe different modes. Cannot derive a global noise inflation or upstream transfer from these statistics. Data include residual astrophysical and sky structure; not pure instrumental noise. Existing block_covariance.py blob 34f1d5acc3953d526e3f5cb3f892c82b2e9b0bbb uses positive exponential mixture at block level; cannot directly reproduce negative pixel correlations if transplanted to pixels, not evidence that the block-level model itself is invalid. Future per-band short-range signed covariance plus long-range coherent modes must be PSD (e.g. spectral or forward-response formulation), independently tested at aperture scale; no calibrated covariance yet. T05a COMPLETE / DISTINCT SHORT-LAG STATISTICS / UPSTREAM TRANSFER HOLD. No correction of z signal.
+
+## 22. T07a native gr/grz detection-score ablation — READY NOT RUN
+
+New driver scripts/benchmark_bk5n_detection_ablation.py commit fe477a952f9369be6805358a489032648e56e618. Exact four receipts (download, scene, aperture, directional), 22 originals before/after, clean checkout. Target frozen P2 crop and nine previous control positions, native primary ownership in control fields, target native full support; same common grz hard-valid mask for all scores to isolate addition of z rather than changing valid support. No catalogue masks in detection. Local median per band in common-valid 95–105 arcsec ring, min1000 pixels; conditional local reference, may contain astrophysical signal. Gaussian score S=sum(k*IVAR*(IMAGE-b0))/sqrt(sum(k²*IVAR)), sigma 2/4/8 native pixels, truncate 4 sigma, require >=.95 valid kernel mass and identical centers inside 90 arcsec. Signed equal-weight gr/sqrt2 and grz/sqrt3 of single-band scores, also g/r/z alone. Positive local maxima with fixed maximum filter neighborhood per scale, formal score cuts 4/5/6 (not calibrated significances), no cross-scale deduplication. No PSF homogenization, no noise/cross-band calibration, no assumed true detection catalogue. Compare nearest peak positions in gr and grz both directions and nearest primary Tractor position within 1 arcsec; not necessarily one-to-one, reciprocal matches can be computed separately. Tractor does not construct score images or source masks (native validity already comes from archive). No source classification, segmentation, false-positive/completeness calibration or exact LegacyPipe rerun. Difference can reflect adding an informative/noisy band, color, PSF and threshold effects; not causal proof of z-induced upstream shredding. This is initial detection-score feasibility before independent segmentation and injection re-detection. Standalone synthetic Gaussian score/peak test and constant background closure executed successfully in container (score 70.89815397145 at true peak, exact expected diagonal expression); embedded local self-test includes nearest-neighbor identity. Full new driver not compiled or run against FITS here. No new acquisition, no edits to frozen scientific algorithms or gates. T02b remains HOLD; PSF and z science adoption HOLD; P6 paused.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_detection_ablation.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --directional-report "$root\benchmark-bk5n-z-directional-20261130T194355010640Z.zip"
+```
+Return benchmark-bk5n-detection-ablation-*.zip or complete traceback.
