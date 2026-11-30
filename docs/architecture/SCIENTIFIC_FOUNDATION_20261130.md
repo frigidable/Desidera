@@ -721,3 +721,20 @@ python scripts/benchmark_bk5n_ccd_lineage.py --directory "$root" --download-repo
 ```
 
 Return benchmark-bk5n-ccd-lineage-*.json. Omit --download-metadata for a strictly offline run; absent tables will be explicitly blocked. Next inspect calibration versions, shared exposures, and target-intersecting z CCD candidates; separately plan independent or paired exposure-level tests before further photometric corrections.
+
+
+## 42. T05b execution — identical CCD identities, changed sky processing
+
+Receipt benchmark-bk5n-ccd-lineage-20261130T212251334160Z.json, SHA-256 2359b6e2fe6bb7f06dd7c88ff09c1c60d9e88c9d86b118389041ca18c2e02e36, 396430 bytes; clean execution abc30b40451bdc722e6b5c1e5b4354d6c3357af4. Independently hashed original download receipt, recomputed all four CCD-identity digests and all six pairwise CCD set comparisons and changed-field counts. Four original table files total 144000 bytes; parser vs independent Astropy PASS and no original modifications per local receipt, not directly rehashed in chat. No embedded FITS checksums. DR9/DR11 same 22 CCDs/16 exposures in 1508p682 (g/r/z 6/6/10), same 30 CCDs/18 exposures in 1515p682 (9/9/12); inter-brick shared 16 CCDs/12 exposures, union 36 CCDs/22 exposures. All extracted shared-row image filenames, HDUs, exposure times, CP processing IDs, zeropoints, WCS parameters and psfver unchanged across releases; skyver DR9.5.9 to DR10.9.1 and co_sky changed in every row, minor bounding-box changes (main one y1; adjacent two y0 and one y1). Main co_sky g/r/z DR9 6.3007086e-5/1.5486885e-4/2.2453375e-4 vs DR11 2.2143286e-5/6.6594148e-5/5.0202434e-5. Adjacent DR9 5.1953186e-5/1.5001599e-4/2.1956820e-4 vs DR11 2.0267125e-5/6.5521584e-5/4.0634714e-5. Catalogue units absent; do not infer missing diffuse flux or apply scalar correction. Positive lineage overlap rules out treating releases as independent photons; processing differences not isolated causally by metadata. Main anchor x395.9617 y1878.9788, scale .262 arcsec/pix. Rectangle center candidates g/r/z 3/3/3, summed exptimes 549.200/319.942/355.310s, not measured per-pixel exposure times. 75 arcsec circle rectangle candidates 5/5/4. z center candidates mosaic 82106 CCD1 (141.103s), 101637 CCD2 (134.104s), 77275 CCD3 (80.103s); additional 123206 CCD4 (97.105s), rectangle distance 20.16845 arcsec. Adjacent brick has same four z candidates for this circle, anchor outside brick. Bounding boxes are not true footprints. T05b COMPLETE / COMMON OBSERVATIONAL LINEAGE CONFIRMED / DIFFUSE TRANSFER HOLD.
+
+### T05c archive discovery — READY NOT RUN
+
+New scripts/benchmark_bk5n_ccd_archive.py commit c14e62e9a26f80c2302535d72a3a93dd418baad4. Explicit metadata query only, using four fixed z candidate rows from exact T05b receipt. Search exposure timestamp prefixes in NOIRLab original_filename and archive_filename fields separately (8 bounded queries, limit100 each, 2 MiB response cap), retain candidate records with MD5 identifiers and query metadata; no automatic choice or FITS retrieval. API design follows https://docs.astropy.org/projects/astroquery/en/stable/noirlab/noirlab.html and NOIRLab Data Lab help desk archive filename search example. Local live API not tested; archive may omit exact Legacy ls9 CP products or return different processing versions. Complete query census is not proof of availability or exact CP identity. No existing FITS modifications or new branch. After receipt, distinguish raw/CP products, plan exact OOI/OOW/OOD triplets and calibration provenance, verify original file headers and HDU identifiers before photometric use. Need additional exposures for full outer sky; four candidates scoped only to 75 arcsec circle. No image download authorization in this stage. Full driver not compiled/run here.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_ccd_archive.py --directory "$root" --lineage-report "$root\benchmark-bk5n-ccd-lineage-20261130T212251334160Z.json" --query-metadata
+```
+Return benchmark-bk5n-ccd-archive-*.json including failed queries.
