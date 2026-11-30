@@ -140,3 +140,5 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_scene_sky.py --directory "$root" --preflight "$root\benchmark-preflight-20261130T162209744976Z.json" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip"
 ```
 Return benchmark-bk5n-scene-sky-*.zip, or traceback if no receipt.
+
+P2.0 pre-run code inspection correction: commit 91373fadf1346c40b5c061e259c3393cf63f570c (driver blob 630848079afb694f834e47ba7bf36266b0ed804f) uses existing survey.named_bit directly for the four sky-only vetoes. CLUSTER is a defined semantic bit but is not exposed by legacy_validity in frame.mask_reasons. No change to science policy or core library. Use latest branch HEAD, not initial driver commit. Syntax/runtime and numerical regression still not executed.
