@@ -52,7 +52,9 @@ def main():
     p.add_argument("--aperture-report",type=Path,required=True)
     p.add_argument("--annular-report",type=Path,required=True)
     p.add_argument("--environment-report",type=Path,required=True)
+    p.add_argument("--scene-parent",type=Path,help="Explicit outer catalogue footprint stress test on frozen median geometry")
     a=p.parse_args()
+    mask_names=MASKS+("outer_catalog_3","outer_catalog_6") if a.scene_parent else MASKS
     root=a.directory.resolve(strict=True)
     pf=json.loads(a.wide_preflight.read_text(encoding="utf-8-sig"))
     ap=read(a.aperture_report,"aperture-report.json")
@@ -69,6 +71,15 @@ def main():
         or any(ap["original_hashes_verified"][k]!=v for k,v in expected[BRICK].items())
         or set(expected)!=set(BRICKS) or not pf["download"]["complete"]):
         raise ValueError("Parent lineage mismatch")
+    parent=None
+    if a.scene_parent:
+        parent=read(a.scene_parent,"extended-aperture.json")
+        if (parent["science_adopted"] or parent["git_dirty"] or not parent["originals_unchanged"]
+            or parent["original_hashes_verified"]!=expected
+            or parent["parent_sha256"]!={k:sha(v) for k,v in (("preflight",a.wide_preflight),
+                ("aperture",a.aperture_report),("annular",a.annular_report),("environment",a.environment_report))}
+            or not np.array_equal(parent["edges_arcsec"],EDGES)):
+            raise ValueError("Unexpected extended aperture parent")
     entries={r["relative_path"]:r for r in pf["download"]["results"]}
     if len(entries)!=40 or len(pf["download"]["results"])!=40:
         raise ValueError("Unexpected widefield file census")
@@ -99,7 +110,16 @@ def main():
         raise ValueError("Clean checkout required")
     nodes={k:np.asarray(ann["profiles"][k]["node"],float) for k in ("median_free","fixed_seed")}
     nodes["subaru_shape_control"]=np.array([0.,0.,.72,53.1])
+    # Keep identical crop extent and original masks for exact replay.
     max_extent=max(np.hypot(*v[:2])+EDGES[-1] for v in nodes.values())
+    if parent is not None:
+        nodes={"median_free":nodes["median_free"]}
+        if not np.array_equal(nodes["median_free"],parent["profiles"]["median_free"]["node"]):
+            raise ValueError("Median geometry mismatch")
+        out.update(scene_parent_sha256=sha(a.scene_parent),
+            outer_scene_policy="Sky-coordinate union of ALL catalog rows with centroid outside median ellipse a=110 arcsec, excluding target SGA and M81 IDs; disks max(3 or 6 reference FWHM,3 shape_r), capped at 30 arcsec as a stress test. Only pixels outside a=110 affected; not membership classification. No warning-bit changes, no flux filling.",
+            outer_scene_tile_policy="32x32 crop-aligned native tiles entirely inside one broad elliptical bin and one sector, >=65% eligible common support; paired g/r medians and means, descriptive only.",
+            outer_scene_edges_arcsec=[110.,140.,180.,220.,250.,300.])
     skies={"zero":np.zeros((3,2))}
     for key in ("sky_environment_3","sky_environment_6"):
         ctrl=env["environment_controls"][key]["full_outer_fit"]
@@ -120,7 +140,7 @@ def main():
             raise ValueError("Widefield WCS mismatch")
         return f
     # First collect sky coordinates to propagate masks across brick edges.
-    src=[]
+    src=[];outer_src=[]
     for brick in BRICKS:
         print(f"{brick}: source mask census",flush=True)
         f=load(brick,"g")
@@ -131,6 +151,10 @@ def main():
         for s in m.rows:
             gaia=s["type"]=="PSF" and s["ref_cat"]=="G3"
             stress=brick==BRICK and s["objid"] in (2419,2245)
+            if parent is not None and not (s["ref_cat"]=="L4" and s["ref_id"] in (5054042,5022052)):
+                outer_src.append(dict(brick=brick,objid=s["objid"],ra=s["ra_deg"],dec=s["dec_deg"],
+                    type=s["type"],ref_cat=s["ref_cat"],ref_id=s["ref_id"],
+                    shape_r_arcsec=max(0.,float(s["shape_r_arcsec"] or 0.))))
             if not (gaia or stress):
                 continue
             r=3*width_arcsec
@@ -148,11 +172,19 @@ def main():
     src=[s for s,k in zip(src,keep) if k]
     coords=coords[keep]
     out["mask_sources_near_target"]=src
+    if parent is not None:
+        oc=SkyCoord([s["ra"] for s in outer_src],[s["dec"] for s in outer_src],unit=u.deg,frame="icrs")
+        dist=anchor.separation(oc).arcsec;angle=anchor.position_angle(oc).rad
+        rr,_=ellipse(dist*np.sin(angle),dist*np.cos(angle),nodes["median_free"])
+        sel=(rr>=110.)&(dist<=max_extent+33.)
+        outer_src=[dict(s,centroid_semimajor_arcsec=float(a0)) for s,a0,k in zip(outer_src,rr,sel) if k]
+        oc=oc[sel]
+        out["outer_scene_sources"]=outer_src
     shape=(N,NS)
     def empty():
         return dict(area=np.zeros(shape),n=np.zeros(shape,dtype=np.int64),
             basis=np.zeros((3,N,NS)),flux=np.zeros((2,N,NS)),variance=np.zeros((2,N,NS)))
-    acc={k:{"primary_area":np.zeros(shape),"masks":{m:empty() for m in MASKS}} for k in nodes}
+    acc={k:{"primary_area":np.zeros(shape),"masks":{m:empty() for m in mask_names}} for k in nodes}
     for brick in BRICKS:
         print(f"{brick}: measure native annuli",flush=True)
         frames=[load(brick,b) for b in BANDS]
@@ -189,7 +221,20 @@ def main():
         masks={"hard":hard,"gaia_astrometric":hard&~ast,
                "all_gaia":hard&~veto("gaia"),"two_source_stress":hard&~ast&~veto("stress")}
         row["mask_sha256"]={k:native_boolean_mask_sha256(v) for k,v in masks.items()}
-        local={k:{"primary_area":np.zeros(shape),"masks":{m:empty() for m in MASKS}} for k in nodes}
+        if parent is not None:
+            if row["mask_sha256"]!=parent["bricks"][brick]["mask_sha256"]:
+                raise ValueError("Frozen masks failed replay: "+brick)
+            ox,oy=wcs.world_to_pixel(oc)
+            op=np.column_stack((ox-x0,oy-y0))
+            row["outer_scene_disk_sha256"]={}
+            for factor in (3,6):
+                radii_outer=np.minimum(30.,np.maximum(factor*width_arcsec,3*np.array([s["shape_r_arcsec"] for s in outer_src])))/np.sqrt(area)
+                disk=circle_union(hard.shape,op,radii_outer)
+                key=f"outer_catalog_{factor}"
+                row["outer_scene_disk_sha256"][key]=native_boolean_mask_sha256(disk)
+                masks[key]=masks["gaia_astrometric"]&~disk
+            row["outer_scene_tiles"]=[]
+        local={k:{"primary_area":np.zeros(shape),"masks":{m:empty() for m in mask_names}} for k in nodes}
         for y in range(y0,y1,128):
             yy,xx=np.mgrid[y:min(y+128,y1),x0:x1]
             c=wcs.pixel_to_world(xx,yy).icrs
@@ -212,6 +257,8 @@ def main():
                 local[k]["primary_area"]+=aggregate(None,labels,inside&primary[chunk])*area
                 for m,mask in masks.items():
                     use=inside&mask[msl]
+                    if m.startswith("outer_catalog_"):
+                        use|=inside&(rad<110.)&masks["gaia_astrometric"][msl]
                     t=local[k]["masks"][m]
                     n=aggregate(None,labels,use)
                     t["n"]+=n;t["area"]+=n*area
@@ -223,7 +270,36 @@ def main():
                         variance=np.zeros(use.shape)
                         variance[use]=1/f.invvar_nMgy2[chunk][use]
                         t["variance"][j]+=aggregate(variance,labels,use)
+                    if parent is not None and m in ("gaia_astrometric","outer_catalog_3","outer_catalog_6"):
+                        edges=np.asarray(out["outer_scene_edges_arcsec"])
+                        broad=np.searchsorted(edges,rad,side="right")-1
+                        lab=broad*NS+sector
+                        for yy0 in range(0,len(yy)-31,32):
+                            for xx0 in range(0,rad.shape[1]-31,32):
+                                ts=np.s_[yy0:yy0+32,xx0:xx0+32]
+                                b0=int(broad[yy0,xx0]);s0=int(sector[yy0,xx0])
+                                if not 0<=b0<len(edges)-1 or not np.all(lab[ts]==b0*NS+s0):
+                                    continue
+                                use1=use[ts];nn=int(use1.sum())
+                                if nn<.65*32**2:
+                                    continue
+                                row["outer_scene_tiles"].append(dict(mask=m,bin=b0,sector=s0,
+                                    tile_xy_pix=[x0+xx0,y+yy0],n=nn,
+                                    mean=[float(np.mean(f.image_nMgy[chunk][ts][use1])/area) for f in frames],
+                                    median=[float(np.median(f.image_nMgy[chunk][ts][use1])/area) for f in frames]))
         row["profiles"]=local
+        if parent is not None:
+            for m in MASKS:
+                v=local["median_free"]["masks"][m]
+                old=parent["bricks"][brick]["profiles"]["median_free"]["masks"][m]
+                for field in ("n","area","flux","basis","variance"):
+                    if not np.allclose(v[field],old[field],rtol=1e-10,atol=1e-10):
+                        raise ValueError("Native baseline replay failed: "+brick+"/"+m+"/"+field)
+            for m in ("outer_catalog_3","outer_catalog_6"):
+                v=local["median_free"]["masks"][m]
+                base=local["median_free"]["masks"]["gaia_astrometric"]
+                if not np.array_equal(v["n"][:22],base["n"][:22]) or not np.array_equal(v["flux"][:,:22],base["flux"][:,:22]):
+                    raise ValueError("Inner 110 arcsec changed by outer mask")
         for k,t in local.items():
             acc[k]["primary_area"]+=t["primary_area"]
             for m,v in t["masks"].items():
@@ -255,14 +331,23 @@ def main():
                 now=t1["sky"]["zero"]["signed_cumulative_observed_flux_nMgy"][:,old_i]
                 t1["comparison_110_arcsec"]=dict(prior=prior,new=now,delta=now-prior,
                     note="Different source-mask census and primary ownership; not exact replay.")
+    if parent is not None:
+        baseline=out["profiles"]["median_free"]["masks"]["gaia_astrometric"]
+        out["outer_scene_accounting"]={}
+        for m in ("outer_catalog_3","outer_catalog_6"):
+            v=out["profiles"]["median_free"]["masks"][m]
+            out["outer_scene_accounting"][m]=dict(
+                removed_observed_area_arcsec2=baseline["area"]-v["area"],
+                removed_observed_signed_flux_nMgy=baseline["flux"]-v["flux"],
+                note="Same frozen geometry and sky-independent observed support decomposition, not source-model flux or membership evidence.")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(2,2,figsize=(11,8),constrained_layout=True)
     mid=(EDGES[:-1]+EDGES[1:])/2
     for j,b in enumerate(BANDS):
-        for name in ("zero","sky_environment_3_constant","sky_environment_6_constant"):
-            t=out["profiles"]["median_free"]["masks"]["gaia_astrometric"]["sky"][name]
+        for name in (("gaia_astrometric","outer_catalog_3","outer_catalog_6") if parent is not None else ("zero","sky_environment_3_constant","sky_environment_6_constant")):
+            t=(out["profiles"]["median_free"]["masks"][name]["sky"]["zero"] if parent is not None else out["profiles"]["median_free"]["masks"]["gaia_astrometric"]["sky"][name])
             ax[0,j].plot(mid,t["signed_ring_mean_nMgy_arcsec2"][j],label=name)
             ax[1,j].plot(EDGES[1:],t["signed_cumulative_observed_flux_nMgy"][j],label=name)
         ax[0,j].set_yscale("symlog",linthresh=.002)
@@ -280,10 +365,12 @@ def main():
             raise RuntimeError("Original changed: "+rel)
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-extended-aperture-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="benchmark-outer-scene" if parent is not None else "benchmark-extended-aperture"
+    member="outer-scene.json" if parent is not None else "extended-aperture.json"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
-            z.writestr("extended-aperture.json",json.dumps(clean(out),indent=2,allow_nan=False))
+            z.writestr(member,json.dumps(clean(out),indent=2,allow_nan=False))
             z.writestr("extended-profiles.png",buf.getvalue())
         tmp.rename(dest)
     finally:
