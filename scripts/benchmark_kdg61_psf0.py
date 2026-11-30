@@ -57,6 +57,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory", type=Path, required=True)
     p.add_argument("--download-report", type=Path, required=True)
+    p.add_argument("--recipe", choices=("baseline", "seeing-scaled", "moffat-baseline"),
+                   default="baseline", help="Explicit PSF sensitivity experiment; never auto-select")
     a = p.parse_args()
     root = a.directory.resolve(strict=True)
     source = json.loads(a.download_report.read_text(encoding="utf-8"))
@@ -91,6 +93,8 @@ def main():
         "original_hashes_verified": {f"{k}:{b}": v for (k, b), v in expected.items()},
         "target_guard_arcsec": 140., "guard_scope": "provisional PSF star exclusion only",
         "core_only": True, "wings_validated": False,
+        "experiment_recipe": a.recipe,
+        "recipe_comparison_note": "Seeing-scaled changes cutout/sky/isolation and may change stellar cohorts; not paired validation. Moffat baseline retains original screening settings.",
         "spatial_transfer_validated": False, "bands": {},
         "nonfinite_json_policy": "null denotes nonfinite numeric diagnostic, never zero",
     }
@@ -114,8 +118,19 @@ def main():
             row["seeing_prior"] = seeing
             if not seeing["available"]:
                 raise ValueError("No verified local seeing prior; no arbitrary fallback")
-            cfg = PSF0Config(guessed_fwhm_pix=seeing["suggested_detection_fwhm_pix"],
-                             star_catalog_policy="gaia_strict")
+            fwhm = seeing["suggested_detection_fwhm_pix"]
+            settings = dict(guessed_fwhm_pix=fwhm, star_catalog_policy="gaia_strict")
+            if a.recipe == "seeing-scaled":
+                half = math.ceil(5.0 * fwhm)
+                settings.update(cutout_size_pix=2*half+1,
+                                sky_annulus_inner_pix=4.0*fwhm,
+                                sky_annulus_outer_pix=5.0*fwhm,
+                                min_neighbor_separation_pix=max(32., 2*half+1))
+            elif a.recipe == "moffat-baseline":
+                settings.update(reconstruction="moffat_m1")
+            cfg = PSF0Config(**settings)
+            from dataclasses import asdict
+            row["recipe"] = asdict(cfg)
             row["recipe_sha256"] = cfg.digest
             print(f"{band}: FWHM detection prior {cfg.guessed_fwhm_pix:.3f} px; building PSF", flush=True)
             result = build_empirical_coadd_psf(
@@ -146,7 +161,7 @@ def main():
             raise RuntimeError("Original input changed during PSF run")
     report["originals_unchanged"] = True
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    out = root / f"benchmark-psf0-{stamp}.zip"
+    out = root / f"benchmark-psf0-{a.recipe}-{stamp}.zip"
     temp = out.with_suffix(".partial")
     try:
         with zipfile.ZipFile(temp, "x", compression=zipfile.ZIP_DEFLATED) as z:
