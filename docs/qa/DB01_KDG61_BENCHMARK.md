@@ -206,3 +206,55 @@ frozen median/fixed geometries, zero and widefield constant sky stress.
 Separate model-derived total from observed signed flux; no new model selection
 or target-specific tuning. The source partition does not prove membership.
 Keep science HOLD; independent integrated-light and covariance validation remain.
+
+## 2026-11-30 checkpoint — target catalogue partition saturation
+
+Evidence: `benchmark-target-partition-audit-20261130T152604054812Z.zip`,
+SHA256 `162792f08511f873dec97c21d906b6276e416883ee07133145d1522fbb628a53`,
+member `target-partition-audit.json`; clean f7c00e448fe68e6e89e217ce0c91e77616a568c0.
+The receipt confirms original files unchanged, target partition and native support replay,
+and signed flux closure. Parent target receipt SHA256
+`effc2e7991d6ae0dc4e663c493ec82806cfd508c00c1a3167389c9de80f0c12a`.
+No new fit in this audit.
+
+Median free geometry, Gaia astrometric mask and primary ownership, a <=110 arcsec:
+310022 observed pixels, 303089 inside ordinary catalogue disk union, 6933 outside
+(97.7637% saturation). Signed observed flux g/r 821.993218/1552.886713 nMgy;
+inside union 795.556083/1502.798813, outside 26.437136/50.087901. These
+are observed scene fluxes, not fluxes of physical source classes. Mean disk
+multiplicity 3.9092, 90.0975% of support covered by >=2, 57.9662% by >=4.
+243 intersecting catalogue rows (218 centroids inside ellipse); types PSF 83,
+REX 113, EXP 20, DEV 20, SER 7. REX union covers 82.5622%; 16 capped 30-arcsec
+disks cover 77.1829%; 240 rows without reference IDs cover 97.7637%.
+Group unions overlap and are not additive. The sole excluded reference row is
+target SGA L4/5054042 (OBJID 2309). Complete coverage at a=0–25 and 65–100 arcsec.
+Catalogue fragmentation is plausible; physical membership not established.
+P5.3 degenerates towards P5.2 when almost all pixels occupy one stratum.
+Frozen-catalogue coadd injections do not simulate detection/deblending of the
+injected galaxy, so external transfer is not validation of this failure mode.
+
+Target conditional P5.3, median geometry, Gaia mask, zero additional sky:
+g/r model AB 14.962/14.261, Re major 65.60/65.11 arcsec, n 1.118/1.115,
+g-r .701, no extinction correction. 18/24 target fits interior, six coverage
+blocked; no adopted model total. The model and observed aperture flux are
+distinct. Prior CFHT discrepancy remains unresolved; confirm filter and
+radius conventions, publication version and extinction before interpreting.
+Do not retune on the published values or remove all catalogue detections.
+Future generic saturation diagnostics should report support fraction,
+multiplicity, radial and block-level degeneracy; no universal threshold adopted.
+
+### P6.3 — independent imaging discovery (NOT_RUN)
+
+Carlsten et al. 2019, arXiv:1901.07575v1, sections II and III.1 and Appendix B,
+explicitly avoid standard MegaPipe stacks for LSB/SBF and perform own sky
+subtraction and stacking from Elixir CCD frames. Therefore standard MegaPipe
+is a secondary diagnostic, not equivalent to their processed images.
+Search CADC collections CFHT and CFHTMEGAPIPE around the target with radius
+0.18 deg; preserve metadata without implicit image downloads. Locate program
+06AF19 (Ibata), g/i filters and actual exposure footprints; verify archived
+calibration, exposure lineage, sky subtraction and mask/weight products before
+selecting data. The cited i exposure 20003.1 s is from the preprint table,
+not a verified archive census. Prefer author-reduced images if obtainable;
+otherwise an independently documented Elixir reduction is necessary for
+a rigorous comparison. No external images acquired or final literature
+photometry accepted in this checkpoint. Science HOLD and z HOLD unchanged.
