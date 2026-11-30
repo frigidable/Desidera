@@ -221,3 +221,31 @@ Next executable work, not another planning cycle:
 5. F9 metadata-to-CCD pilot, if data stage and budget explicitly approved; T12 independent reduction and real-data validation, T13 downstream only after quantity-specific gates.
 
 No new tests executed except direct NumPy arithmetic in 9.2; no source changes, full CI or new optimization. No complete repository tree or exhaustive bibliography verified. Previous science holds, independent holdouts and frozen comparator retained. This record proposes new tests and priorities but does not ratify numerical science thresholds.
+
+
+## 10. First executable development increment — F0/T02a, BK5N
+
+User approved BK5N as the first development test object of the expanded programme. It is NOT an untouched external validation object. DB02 P6 remains paused; all original science holds and reserved holdouts remain intact. No algorithm changes to frozen P5.2/P5.3. Branch science/bk5n, no new directory or data acquisition.
+
+F0 partial: directly re-read seven mounted parent receipts (download, scene, aperture, Moffat, geometry, target, injection), verified six ZIP CRCs and all SHA-256, verified the six parents listed by the P5 receipt. No independent local original FITS access in chat, no DB01/NGC2146sat/Leo P numerical regression yet.
+
+T02a analytic pilot executed in Linux container NumPy 2.3.5/SciPy 1.17.0, independent standalone copy of conditional_sigma, random_partition and weight_self_test now embedded in the new diagnostic driver. Homoscedastic white-only limiting variances 4/N and old heuristic 4*64/N² checked at N=16,32,64. Two-stratum mean covariance W K W^T recombination checked analytically (six pixels, stratum sizes 2 and 4), 40000 fixed-seed draws per case:
+| K | True variance | Drop cross-stratum covariance | Monte Carlo variance |
+|---|---:|---:|---:|
+| 4 I | .6666666667 | .6666666667 | .6646084023 |
+| 3 11^T | 3 | 1.6666666667 | 2.9771520268 |
+| diag(1..6)+2 exp(-abs(i-j)/2) | 1.5307019010 | 1.2927790757 | 1.5266524967 |
+All assertions passed at 5% Monte Carlo relative tolerance. Reproducibility and per-native-tile count matching of uniform random partition tested on 19x21 masked synthetic pixels and nonzero origin. These are mathematical controls, not measured BK5N covariance or calibrated uncertainties.
+
+New scripts/benchmark_bk5n_weight_audit.py commit 44f2734ae28158fb7cb6a0dea8c8b35bb47aee48, blob 7083d1da17c8713860c0ecbb0ccce5acbbc7da2c. Derived from exact frozen DB02 P5 driver bd92ca8dcb85c76b04b90f2558408fac312e1a78, imports frozen numerical estimator blob 47ea0675aa2533349d66456f1205f369bab2a88f, checks both blobs. Keep P5 masks, known geometry, finite PSF, truth profiles, native positions, background regimes, starts/bounds and joint engineering thresholds. All 22 FITS before/after and seven parent hashes; check clean checkout, exact site census, eligible support/partition/sky hashes, original block arrays/counts/sky offsets, frozen parameters and magnitude errors (rtol 1e-8, atol 1e-12; exact flags/counts). Require all 216 baseline fit replays and same 18 site statuses. Stop on mismatch; do not silently broaden tolerance or replace blocked sites. Record dependency versions.
+
+Factorial: four partitions (native P5.2, source P5.3, two uniform within-tile random partitions seeds 1701/1702 fixed by brick and position; exact area matching, not topology/IVAR matching); three diagonal scale policies: frozen sqrt((s²+v)/f), separate-formal sqrt(s²/f+v), white-only sqrt(v); two loss functions linear and frozen joint soft-L1; zero/local-constant backgrounds. 9 eligible sites x 4 truths x 4 partitions x 3 policies x 2 losses x 2 real modes = 1728 real-background fits; additionally 144 signal-only frozen robust controls. All 1872 planned eligible fits, blocked numerical fits retained; 216 included original replay. No new covariance calibration, independent generator, repeated detection, scene membership correction or science acceptance. Random controls isolate source location imperfectly (matched area, not morphology/spatial correlations). Report paired changes by site, truth and sky; do not count repeated conditions as independent fields, do not select winner from median alone. Follow with full correlated covariance and topology-matched controls only after interpreting this pilot.
+
+Actual checks: standalone synthetic functions passed locally and new source fetched/reviewed after commit. Complete driver not compiled/executed against Windows checkout or FITS in chat; full CI not run. No claim of F0 completion. User-local command from existing Desidera checkout:
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_weight_audit.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --moffat-report "$root\benchmark-bk5n-psf0-moffat-baseline-20261130T164436154996Z.zip" --geometry-report "$root\benchmark-bk5n-geometry-20261130T171307587154Z.zip" --target-report "$root\benchmark-bk5n-spatial-target-20261130T171759812344Z.zip" --injection-report "$root\benchmark-bk5n-spatial-injection-20261130T172516745034Z.zip"
+```
+Return benchmark-bk5n-weight-audit-*.zip or complete traceback. Next T03 fixed-star PSF factor experiment and T05/T07 z/scene dependency, T10 scale-dependent covariance. No further object-specific tuning or new acquisition before reviewing evidence.
