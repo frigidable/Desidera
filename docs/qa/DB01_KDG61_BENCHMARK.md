@@ -254,7 +254,25 @@ Search CADC collections CFHT and CFHTMEGAPIPE around the target with radius
 06AF19 (Ibata), g/i filters and actual exposure footprints; verify archived
 calibration, exposure lineage, sky subtraction and mask/weight products before
 selecting data. The cited i exposure 20003.1 s is from the preprint table,
-not a verified archive census. Prefer author-reduced images if obtainable;
-otherwise an independently documented Elixir reduction is necessary for
-a rigorous comparison. No external images acquired or final literature
-photometry accepted in this checkpoint. Science HOLD and z HOLD unchanged.
+not a verified archive census. Prefer publicly available author-reduced images if obtainable. If unavailable,
+record this limitation; do not reproduce the Elixir reduction. No external
+images acquired or final literature photometry accepted in this checkpoint.
+Science HOLD and z HOLD unchanged.
+
+### P6 scope decision — public third-party products only
+
+User-directed scope restriction: DESIDERA development and primary photometry
+remain on DESI Legacy Surveys products. Independent validation uses published
+photometry and, where useful, existing publicly released calibrated/stacked
+third-party images (e.g. CFHT MegaPipe, public HSC products, or publicly released
+author LSB stacks). Matched-aperture measurements on existing calibrated images
+may be used as diagnostic comparisons. Do not develop or perform a separate
+CFHT/Elixir or other third-party raw/individual-exposure reduction, calibration,
+background-removal pipeline, or stacking workflow. Discovery metadata may be
+used for provenance only. No download of individual CFHT exposures for reduction.
+The previously suggested P6.4 independent Elixir reduction is cancelled.
+Standard public MegaPipe images cannot be treated as equivalent to Carlsten's
+custom LSB stacks; if compatible external photometry cannot be established,
+report the discrepancy and the limitation rather than tuning to agreement.
+The existing target and injection evidence, frozen estimators, and science HOLD
+are unchanged. No numerical changes in this scope update.
