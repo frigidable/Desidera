@@ -65,7 +65,8 @@ class MosaicLS9Spec:
     ccdzpt: float
 
     def __post_init__(self):
-        if not isinstance(self.identity, CCDIdentity) or self.identity.instrument != "mosaic":
+        if (not isinstance(self.identity, CCDIdentity) or self.identity.instrument != "mosaic"
+                or self.identity.archive != "legacy_surveys"):
             raise ValueError("Only explicit Legacy Mosaic identities supported")
         if not self.plver or not self.plprocid:
             raise ValueError("Processing identifiers required")
@@ -112,6 +113,8 @@ def _read_product(spec, expected):
     rec = dict(role=spec.role, hdu=spec.hdu, expected_local_sha256=spec.local_sha256,
                expected_archive_md5=spec.archive_md5, status="BLOCKED",
                fits_status="NOT_READ", archive_status="UNKNOWN", reasons=[])
+    from astropy.io.fits.verify import VerifyError
+    from astropy.wcs import NoConvergence, WcsError
     try:
         actual = _hashes(spec.path)
         rec["actual"] = actual
@@ -152,7 +155,7 @@ def _read_product(spec, expected):
                     raise ValueError("Detector mismatch: " + key)
             if str(ph.get("PROCTYPE", "")).strip().lower() != "instcal":
                 raise ValueError("Not InstCal")
-            if not str(ph.get("FILTER", "")).startswith("zd "):
+            if str(ph.get("FILTER", "")).strip() != "zd DECam k1038":
                 raise ValueError("Unsupported native passband")
             t = float(ph["EXPTIME"])
             if not math.isfinite(t) or abs(t-expected.exptime) > .001:
@@ -168,6 +171,7 @@ def _read_product(spec, expected):
                 raise ValueError("OOD must contain nonnegative integer codes")
             world, error = _sample_wcs(eh, data.shape)
             rec.update(shape=list(data.shape), dtype=str(data.dtype),
+                       observed_filter=str(ph["FILTER"]).strip(),
                        observed_primary_bunit=str(ph.get("BUNIT", "")),
                        observed_selected_bunit=str(eh.get("BUNIT", "")),
                        wcs_roundtrip_max_pixel=error)
@@ -175,7 +179,8 @@ def _read_product(spec, expected):
             raise RuntimeError("Input changed during FITS inspection")
         rec["status"] = "PRODUCT_DIAGNOSTIC_VERIFIED"
         return rec, data, world
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError,
+            VerifyError, NoConvergence, WcsError) as exc:
         rec["reasons"].append("PRODUCT_INSPECTION_FAILED")
         rec["error"] = f"{type(exc).__name__}: {exc}"
         return rec, None, None
@@ -205,7 +210,7 @@ def inspect_mosaic_ls9_triplet(expected, products, *, edge_guard=0):
     rec = dict(schema=SCHEMA, image_kind="ccd", identity=expected.identity.as_dict(),
                ccd_id=expected.identity.ccd_id, exposure_id=expected.identity.exposure_id_stable,
                processing=dict(plver=expected.plver, plprocid=expected.plprocid),
-               band="z", native_passband="Mosaic-3 zd", shape=list(expected.shape),
+               band="z", native_passband="Mosaic-3 zd DECam k1038", shape=list(expected.shape),
                exptime=expected.exptime, conditional_ccdzpt=expected.ccdzpt,
                image_units="counts/s", weight_units="RAW_OOW_NOT_CALIBRATED",
                edge_guard=edge_guard, products={}, reasons=[], support=None,
