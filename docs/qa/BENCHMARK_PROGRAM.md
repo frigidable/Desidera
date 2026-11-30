@@ -98,3 +98,7 @@ environment test. Subsequent development fields should test genuinely
 different scene conditions. Do not propagate DB01's object-specific settings
 as universal defaults. NGC2146sat numerical regression and object-level
 holdout testing remain outstanding before scientific promotion.
+
+## 2026-11-30 — methodological pause
+
+DB02 P6 remains READY / NOT RUN. Object-specific tuning is paused while the [scientific foundation programme](../architecture/SCIENTIFIC_FOUNDATION_20261130.md) is reviewed and the next general diagnostic increments are prepared. All prior evidence and frozen estimator comparisons remain intact. No new acquisition, science adoption, holdout evaluation or change to the sample. This is not a closeout of DB02.
