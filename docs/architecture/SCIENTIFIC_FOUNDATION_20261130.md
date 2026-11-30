@@ -703,3 +703,21 @@ $root = "C:\Users\frigi\DESIDERAProjects\DDO44"
 python scripts/benchmark_preflight.py --ra 113.547083 --dec 66.886111 --width-arcmin 12 --release dr11 --region north --bands g r z --target-radius 150 --sky-inner 210 --sky-outer 300 --directory "$root"
 ```
 Return new benchmark-candidates-*.json and benchmark-preflight-*.json (no FITS).
+
+
+## 41. User-directed continuation of DB02 — observation-level investigation
+
+User explicitly deferred DB03 and requested further work on BK5N. Section 40 is a historical diagnostic-series checkpoint, not a final object closeout. DB03 discovery deferred; keep development/holdout split and original branch. DB02 REOPENED / SCIENCE HOLD. Do not iterate on in-sample loss alone. Prioritize (i) CCD lineage and z diffuse transfer, (ii) local response/sky and matched-scale covariance, (iii) joint scene and measured/aperture/model-assisted flux distinctions, (iv) extinction/passband and literature comparison on frozen quantities, (v) recovery and uncertainty. If original data lack information, record the limit rather than force a pass. Object-level precision cannot certify population-level generalization.
+
+### T05b metadata audit — READY NOT RUN
+
+New scripts/benchmark_bk5n_ccd_lineage.py commit 2a094cff775edd72e4a763110edec134d7192da6. Reopened original download receipt, T05a/T10a/T02c/P7c ZIP metadata and verified file SHA-256; original FITS not directly available here. Read AGENTS.md, P0.6c parser acceptance, original archive helper and strict CCD parser source. Reuse archive_url, audit_file (Desidera parser plus independent Astropy identity comparison), bounded download helper and SHA function from accept_legacy_ccd_archives.py. Check exact original 22-file receipt and bytes before and after. Four proposed original per-brick CCD BINTABLEs: DR11 and DR9 North 1508p682 and 1515p682. Only missing tables fetched if local user explicitly runs --download-metadata, existing files retained; 32 MiB cap per table inherited from helper. No coadd or CCD image, sky/PSF raster or external photometry downloaded. Record exact paths, hashes, row identities, exposure IDs, available calibration/processing fields and missing optional fields; compare all sample pairs and explicitly keep independence uncertified. DR11 rectangle-only target proximity triage using the original local g WCS (not true per-pixel exposure contribution or WCS for DR9). DR9 availability and schema not yet verified. No calibration adoption or causal inference about z from metadata alone. Embedded synthetic scalar/identity checks, full driver not compiled/run here. Receipt includes blocked cases; return exit 2 if incomplete. No new branch or source directory. No mandatory CCD-pixel acquisition until this report reviewed and user explicitly authorizes next step.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_ccd_lineage.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --download-metadata
+```
+
+Return benchmark-bk5n-ccd-lineage-*.json. Omit --download-metadata for a strictly offline run; absent tables will be explicitly blocked. Next inspect calibration versions, shared exposures, and target-intersecting z CCD candidates; separately plan independent or paired exposure-level tests before further photometric corrections.
