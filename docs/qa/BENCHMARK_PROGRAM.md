@@ -1,0 +1,100 @@
+# DESIDERA observational benchmark programme — checkpoint 2026-11-30
+
+**Research validation programme, not an accepted photometric release.**
+This index is recorded on the authorized science/kdg61 branch. The object
+sample is fixed; the candidate algorithms and adoption gates are distinct
+from the sample selection. Do not treat this branch document as merged main.
+
+## Sample registry
+
+Source selection: `DESIDERA_benchmark_24.csv`, SHA-256
+`5bc93a05ff59cf4483e7cb5a3f80c2e71fb41e010d95af3aa0438e7d8136d20a`.
+The following is a transcription of its identity, split, field and test
+class columns, not a replacement for the complete original CSV and its
+literature metadata. Coordinates are ICRS degrees. Coverage is not inferred
+from selection or a viewer-layer hint. Status concerns the benchmark programme
+only, not all other historical experiments on a galaxy.
+
+| ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
+|---|---|---:|---:|---|---|---|---|
+| DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | NEXT / NOT RUN |
+| DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | NOT RUN |
+| DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | NOT RUN |
+| DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
+| DB06 | NGC 4163 | 183.037083 | 36.169444 | development | NGC4214_region | outer_component | NOT RUN |
+| DB07 | NGC 4190 | 183.435833 | 36.633333 | development | NGC4214_region | outer_component | NOT RUN |
+| DB08 | UGC 8508 | 202.685000 | 54.910000 | development | UGC8508_field | outer_component | NOT RUN |
+| DB09 | LV J1228+4358 | 187.187083 | 43.971667 | development | CVn_field | regular | NOT RUN |
+| DB10 | UGCA 365 | 204.128333 | -29.236389 | development | UGCA365_field | regular | NOT RUN |
+| DB11 | KKH 98 | 356.391667 | 38.717778 | development | KKH98_field | irregular | NOT RUN |
+| DB12 | Leo P | 155.437917 | 18.088111 | development | LeoP | semi_resolved_stress | NOT RUN as DB12; prior separate PSF pilot exists |
+| DB13 | UGC 2162 | 40.096250 | 1.229167 | development | Stripe82_M77 | irregular | NOT RUN |
+| DB14 | DDO 190 | 216.181250 | 44.525833 | holdout | DDO190_field | outer_component | RESERVED |
+| DB15 | NGC 4258 DF6 | 184.777083 | 47.730833 | holdout | NGC4258 | regular | RESERVED |
+| DB16 | KDG 101 | 184.787917 | 47.089722 | holdout | NGC4258 | regular | RESERVED |
+| DB17 | M101 DF1 | 210.937500 | 53.944444 | holdout | M101 | regular | RESERVED |
+| DB18 | M101 DF2 | 212.156250 | 54.325278 | holdout | M101 | regular | RESERVED |
+| DB19 | M101 DF3 | 210.773750 | 53.615556 | holdout | M101 | regular | RESERVED |
+| DB20 | M96 DF1 | 162.054583 | 11.968333 | holdout | M96 | regular | RESERVED |
+| DB21 | M96 DF4 | 162.613333 | 12.359722 | holdout | M96 | regular | RESERVED |
+| DB22 | M96 DF6 | 162.721250 | 12.742778 | holdout | M96 | regular | RESERVED |
+| DB23 | Scl-MM-Dw1 | 11.895542 | -26.388806 | holdout | NGC253 | resolved_reference | RESERVED |
+| DB24 | Scl-MM-Dw2 | 12.571083 | -24.749606 | holdout | NGC253 | tidal_stress | RESERVED |
+
+13 development objects, 11 reserved holdouts. NGC2146sat is a separate
+regression anchor, not one of these 24. Related fields and shared exposures
+cannot be treated as independent realizations. Before evaluating holdouts,
+freeze all methods, acceptance tolerances and grouping/statistical analysis
+rules using only development evidence. No tuning on holdout photometry or
+reclassification based on its agreement. A prior literature-informed sample
+is not a blindly selected statistical population.
+
+## Repeatable object-case contract
+
+Use the existing project root and per-object science branch only when
+authorized. Do not create a branch for each trial, download implicitly,
+modify original data, or merge main automatically. DB01 case scripts have
+object-specific configuration and must not be presented as generic CLI
+capabilities. Extract generic changes into separately reviewed code with
+regression tests only after transfer evidence is established.
+
+| Stage | Required evidence / decision |
+|---|---|
+| A. Identity and inputs | Object ID, coordinates, release/region/bands, native FITS quartet, catalogue provenance, per-pixel target and sky coverage, WCS and units, hashes. |
+| B. PSF and background | Finite core vs wings, disjoint training/holdout, local transfer, guard size, nearby giant-galaxy masks, constant/plane alternatives and held-out diagnostics. Explicitly record blocked cases. |
+| C. Scene and geometry | Target/contaminant ambiguity, source-partition occupancy, multiplicity and radial/block-level support; candidate q, PA, center, radial shape; fixed/free robust comparison. |
+| D. Photometry | Signed aperture and annular flux, exact native support, PSF response, conditional model totals and extrapolation fraction, separate per-band failures. Do not silently fill masked data. |
+| E. Recovery | Prespecified synthetic shapes, sky fields/positions and thresholds; fixed support and frozen comparators; numerical closure, real-background bias and failure accounting. Establish transfer domain. |
+| F. Literature | Published photometric quantities only by default. Record exact source/version, passbands, extinction, aperture/model, tracer, radius convention, uncertainty and lineage. No new third-party imaging or independent reduction required. |
+| G. Uncertainty | Distinguish formal noise, empirical recovery, correlated systematic sensitivities and unresolved terms. Calibrate intervals before assigning final errors. |
+| H. Closeout | Evidence ledger, exact commits, reproducibility steps, conditional outputs, separate development/accuracy/adoption statuses, residual blockers and reopening conditions. |
+
+Failure is a valid development outcome. Missing evidence is NOT RUN or HOLD,
+not an implicit pass. A numerically completed fit is not scientifically
+validated. Record attempted, eligible, coverage-blocked, failed and successful
+counts separately, with explicit denominators. Never tune merely to published
+values or relax an already declared gate to improve pass fractions.
+
+## DB01 transferable checkpoint
+
+- [Final report](DB01_KDG61_FINAL_REPORT.md): consolidated measurement,
+  recovery, transfer-domain diagnostics, literature and uncertainty results.
+- [Chronological protocol](DB01_KDG61_BENCHMARK.md): experimental details and
+  recorded decisions.
+- [Evidence ledger](DB01_KDG61_EVIDENCE.csv): 42 supplied files with exact
+  hashes and recorded commits.
+- Frozen P5.2/P5.3 implementation:
+  `scripts/benchmark_kdg61_spatial_injection.py` at
+  `baa05c39c8816fc5fc8a52760ab8814415339482`,
+  blob `47ea0675aa2533349d66456f1205f369bab2a88f`.
+- Relative improvement in fixed-catalogue coadd recovery, but absolute
+  accuracy and uncertainty calibration not passed. Actual DB01 source
+  occupancy 97.76% is well outside the control-scene domain.
+
+DB02 next: compare frozen methods and characterize occupancy before tuning.
+BK5N is a different object but in the same M81 field; it is not an independent
+environment test. Subsequent development fields should test genuinely
+different scene conditions. Do not propagate DB01's object-specific settings
+as universal defaults. NGC2146sat numerical regression and object-level
+holdout testing remain outstanding before scientific promotion.
