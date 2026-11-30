@@ -424,3 +424,44 @@ $root = "C:\Users\frigi\DESIDERAProjects\BK5N"
 python scripts/benchmark_bk5n_detection_ablation.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --directional-report "$root\benchmark-bk5n-z-directional-20261130T194355010640Z.zip"
 ```
 Return benchmark-bk5n-detection-ablation-*.zip or complete traceback.
+
+
+## 23. T07a execution — detection-score ablation and normalization confound
+
+Receipt benchmark-bk5n-detection-ablation-20261130T195003526256Z.zip, SHA-256 d530476211dfd6802e3a448f55be12321ff3c8e8120c38c58693ccecef765c19, 2168255 bytes, CRC clean. Clean reported execution 4b2654e0bc5542c1ca933538bc48f184ddcdc327, all four parent hashes independently matched mounted files. Self-test and originals unchanged per local receipt; original FITS not directly accessible here. All ten sites, 90 scale/threshold combinations, 450 band/combination groups; independently verified 70005 positive-peak records for length, threshold and within-group coordinate uniqueness, 27668 directed gr/grz nearest matches via cKDTree at 1/.262 pix, no missing/extra match or distance discrepancy. These are repeated maxima at different scales and thresholds, not unique astrophysical sources.
+
+At formal score 5:
+| cohort / sigma pix | gr count | grz count | reciprocal nearest | gr no grz within 1 arcsec | grz no gr within 1 arcsec | gr / grz Tractor nearest count |
+|---|---:|---:|---:|---:|---:|---:|
+| target 2 | 609 | 512 | 459 | 150 | 52 | 104 / 106 |
+| target 4 | 208 | 207 | 174 | 34 | 33 | 88 / 94 |
+| target 8 | 64 | 69 | 54 | 10 | 15 | 39 / 53 |
+| controls 2 | 2482 | 2060 | 1853 | 615 | 205 | 971 / 1004 |
+| controls 4 | 1449 | 1359 | 1243 | 206 | 116 | 861 / 908 |
+| controls 8 | 675 | 677 | 613 | 62 | 64 | 490 / 525 |
+
+At sigma2, grz count is lower in all nine controls. Nearest catalogue matches are not necessarily unique, independent truth or completeness estimates. Target primary L4 OBJID3540 has a matched peak at sigma2 for gr and grz (same .63303 arcsec distance, scores 39.75495/34.36854), none for z at the same threshold/radius. DEV OBJID3541 matches gr, grz and z at all three scales; at sigma2 all same .11518 arcsec distance with scores 108.86628/111.84444/39.76007. This is a positional/score diagnostic; no proof of membership or exact historical background-spiral cross-ID. Larger scale maxima may merge or shift away from L4. Do not equate catalogue association to identification of a physical galaxy.
+
+Important confound: S_grz=sqrt(2/3)*S_gr+S_z/sqrt(3). Without actual z signal, dilution alone changes threshold. Independently computed from saved gr peak scores (positive scaling preserves local maxima, score threshold 5):
+| cohort / sigma | gr | gr-diluted | actual grz | gr without grz match AND above diluted threshold | gr without grz match AND below diluted threshold |
+|---|---:|---:|---:|---:|---:|
+| target 2 | 609 | 471 | 512 | 66 | 84 |
+| target 4 | 208 | 177 | 207 | 13 | 21 |
+| target 8 | 64 | 54 | 69 | 4 | 6 |
+| controls 2 | 2482 | 1711 | 2060 | 135 | 480 |
+| controls 4 | 1449 | 1163 | 1359 | 46 | 160 |
+| controls 8 | 675 | 615 | 677 | 32 | 30 |
+
+Actual grz exceeds diluted gr counts at all three scales in aggregate. Thus count decrease relative to undiluted gr cannot be attributed to upstream z loss, and does not establish better gr-only detection. No significance, false positive, completeness or transfer calibration. T07a COMPLETE / DETECTOR DEPENDENCE CONFIRMED / CAUSAL ATTRIBUTION HOLD.
+
+## 24. T07b score-normalization and sign controls — READY NOT RUN
+
+New driver scripts/benchmark_bk5n_detection_controls.py created at b2c038368fa10fec8439d5e4e176e6e7b82988e7, JSON identity normalization fix 90acdda010733945dc3882245de9373250a90647. Exact T07a source blob b5b1b631419d5835a3bd17956cb8c44ce1c2b5b2 and five parent receipts, 22 originals unchanged checks and all original sites/crops/backgrounds/support. Require replay of 450 positive peak groups, exact positions/catalogue association and directional matches, numerical scores within fixed tolerance. Add gr_diluted counterfactual, negative-map peaks for gr/grz/gr_diluted on same support, all four score components at fixed positive peak positions, nearest associations to/from diluted. Separate fixed-position threshold changes from movement of local maxima. Negative peaks are sign-asymmetry diagnostics, NOT calibrated false detections because source-containing and sky-conditioned scene is not sign symmetric; no threshold tuning, completeness or segmentation. Same masks, filters and threshold definitions. Full driver not compiled or executed here. No new data, no frozen algorithm changes, no new branch/directory. After controls, prioritize actual source segmentation/partition response and CCD provenance rather than further peak-count tuning. T02b, PSF adoption, z transfer and science HOLD.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+python scripts/benchmark_bk5n_detection_controls.py --directory "$root" --download-report "$root\download-report-after-20261130T1622019588573Z.json" --scene-report "$root\benchmark-bk5n-scene-sky-20261130T165502369012Z.zip" --aperture-report "$root\benchmark-bk5n-aperture-20261130T170535712128Z.zip" --directional-report "$root\benchmark-bk5n-z-directional-20261130T194355010640Z.zip" --ablation-report "$root\benchmark-bk5n-detection-ablation-20261130T195003526256Z.zip"
+```
+Return benchmark-bk5n-detection-controls-*.zip or traceback.
