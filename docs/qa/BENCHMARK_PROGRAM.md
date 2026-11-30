@@ -18,8 +18,8 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [P5 RECOVERY COMPLETE / ACCURACY NOT PASSED / P6 READY / UNCERTAINTY HOLD / z HOLD / SCIENCE HOLD](DB02_BK5N_BENCHMARK.md) |
-| DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | NOT RUN |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](../architecture/SCIENTIFIC_FOUNDATION_20261130.md#40-db02-methodological-closeout-and-next-development-transfer) |
+| DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | P0 DISCOVERY READY / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
 | DB06 | NGC 4163 | 183.037083 | 36.169444 | development | NGC4214_region | outer_component | NOT RUN |
@@ -102,3 +102,7 @@ holdout testing remain outstanding before scientific promotion.
 ## 2026-11-30 — methodological pause
 
 DB02 P6 remains READY / NOT RUN. Object-specific tuning is paused while the [scientific foundation programme](../architecture/SCIENTIFIC_FOUNDATION_20261130.md) is reviewed and the next general diagnostic increments are prepared. All prior evidence and frozen estimator comparisons remain intact. No new acquisition, science adoption, holdout evaluation or change to the sample. This is not a closeout of DB02.
+
+## 2026-11-30 — DB02 methodological closeout and DB03 transfer
+
+The pause recorded above was followed by the foundation experiments, ending at T02c. See [sections 17–40 of the scientific foundation](../architecture/SCIENTIFIC_FOUNDATION_20261130.md) for immutable receipt hashes, quantitative results, failures, and next-object protocol. DB02 is complete with limitations as a development diagnostic case, not an accepted photometric product. DB03 discovery-only P0 is ready, no FITS download authorized by this record. Sample split unchanged; DB14–24 reserved. Continue on the existing branch, no new branch or main merge.
