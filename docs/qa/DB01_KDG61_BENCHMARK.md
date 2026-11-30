@@ -382,3 +382,90 @@ only when actual external apertures and passbands are known; no new
 third-party images. Assess DESIDERA uncertainty using existing injections,
 geometry/sky/source stress; do not treat sensitivity ranges as confidence
 intervals or repeated overlapping trials as independent.
+
+## P6.5 — uncertainty evidence budget (ASSESSED; CALIBRATION HOLD)
+
+Recomputed directly from existing uploaded archives, no FITS acquisition
+or new fit:
+- spatial-target: effc2e7991d6ae0dc4e663c493ec82806cfd508c00c1a3167389c9de80f0c12a
+- stratified-injection: 281b64bfbe994582865e38ff0284a3533c3901a004bb002c6d4843bdc4dbf953
+- external-transfer: 6a7424b53d3f035447a3812882d3bf45ffdc89febf05268bf83c3896aaa7c162
+- earlier annular and annular-GLS receipts.
+
+Reference: median_free / gaia_astrometric / P5.3 / zero, conditional, no adoption.
+Paired changes relative to this reference (magnitudes in AB; Re major in arcsec):
+| Control | dm_g | dm_r | d(g-r) | dRe_g | dRe_r | dn_g | dn_r |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| environment 3 constant | -.03750 | -.02503 | -.01247 | 1.6883 | 1.1109 | .01911 | .01280 |
+| environment 6 constant | -.05362 | -.03850 | -.01512 | 2.4290 | 1.7175 | .02730 | .01965 |
+| two-source stress | .00095 | .00818 | -.00723 | .3405 | -.2414 | .01271 | .00055 |
+| fixed_seed geometry | -.02224 | -.02730 | .00506 | 1.2053 | 1.5521 | .04439 | .05158 |
+| P5.2 estimator | .00028 | .00053 | -.00024 | -.02784 | -.03977 | -.00207 | -.00194 |
+
+Nine eligible P5.3 target configurations, conditional extrema:
+g [14.883946,14.962783], r [14.192949,14.269057], color [~.678,.706],
+Re_g [65.60318,69.44254], Re_r [64.87092,68.58541],
+n_g [1.118189,1.192506], n_r [1.115244,1.189152].
+Six target fits coverage-blocked across both estimators; no extrapolated
+result for blocked support. Extrema are not uncertainty intervals.
+Reference finite observed support flux g/r = 821.993218 /1552.886713 nMgy,
+AB 15.212829/14.522151; sum of diagonal variance from annular receipt gives
+formal sigma_F=0.962514/2.501076 nMgy, formal linearized sigma_m=.001271/.001749.
+Primary intersection removed zero pixels in the three eligible target
+configurations. These are formal observed-aperture errors, not total/model
+errors. Two-source mask changes observed aperture g/r by +.05539/+.03700 mag
+on different support, not a pure estimate of source contamination.
+Model residual signed support flux 37.487783/49.326653 nMgy in reference;
+not a systematic error bar. Model unconvolved light outside 110 is
+.241467/.237739. No independent correction for the tail.
+
+External-field 110 arcsec recovery, recovered minus true; median and
+descriptive 16th/84th percentiles across interior full-rank fits only.
+Denominators exclude geometric coverage failures but include failed fits;
+quantiles are not confidence intervals and are not calibrated for KDG61.
+
+| Estimator/truth/sky | interior / attempted | dm_g median [16,84] | dm_r median [16,84] | dcolor median [16,84] |
+|---|---:|---|---|---|
+| P5.3 extended zero | 12/12 | -.0643 [-.1035,-.0413] | -.0764 [-.1132,-.0483] | .0098 [.0062,.0284] |
+| P5.3 extended local | 12/12 | -.0571 [-.1070,-.0472] | -.0918 [-.1160,-.0340] | .0127 [-.0008,.0375] |
+| P5.3 Subaru zero | 11/13 | -.0839 [-.1661,-.0522] | -.1156 [-.1587,-.0682] | .0304 [.0009,.0411] |
+| P5.3 Subaru local | 11/13 | -.0804 [-.2012,-.0337] | -.1284 [-.2029,-.0693] | .0309 [-.0321,.0700] |
+| P5.2 extended zero | 12/12 | -.0797 [-.1323,-.0609] | -.0959 [-.1601,-.0788] | .0143 [.0070,.0343] |
+| P5.2 extended local | 12/12 | -.0899 [-.1360,-.0581] | -.1154 [-.1855,-.0594] | .0168 [-.0008,.0626] |
+| P5.2 Subaru zero | 11/13 | -.0977 [-.2305,-.0591] | -.1258 [-.2277,-.0718] | .0275 [.0102,.0448] |
+| P5.2 Subaru local | 12/13 | -.0972 [-.2598,-.0410] | -.1450 [-.2899,-.0858] | .0370 [-.0116,.0882] |
+
+P5.3 extended zero: median relative Re error g/r=.0503/.0583,
+q16–q84=[.0293,.0682]/[.0324,.0990]; median dn=.0356/.0490.
+Max abs(dm) g/r=.2162/.2506; Subaru zero=.3217/.2091.
+Repeated truths, skies, nearby positions and exposures cannot be treated
+as independent measurements.
+
+Critical transfer-domain diagnostic: sum counts of stratum 1 divided by
+sum of all counts, using P5.3 tile_id third coordinate and counts.
+| Cohort at a=110 arcsec | eligible scenes | min / median / max fraction |
+|---|---:|---|
+| development replay extended | 14 | .17727/.23976/.44759 |
+| development replay Subaru | 14 | .18852/.25644/.43462 |
+| external extended | 12 | .18006/.24955/.37332 |
+| external Subaru | 13 | .18212/.25199/.35473 |
+| actual target median_free Gaia | 1 | .977637 |
+
+The real scene lies well outside tested source-stratification occupancy.
+Even P5.2 recovery is not a calibrated error model for the target because
+fixed-catalogue injections lack target-associated detections/deblending.
+No direct transfer of injection quantiles to target error bars, no bias
+subtraction, no quadrature combination of correlated sky/mask/geometry
+changes. GLS validation: 29 held-out tiles, standardized RMS g/r
+2.95224/2.59682; max absolute residuals 14.29324/10.75159. Do not repair
+by multiplying model errors by RMS. Missing calibration/PSF wings,
+membership, geometry and extrapolation remain distinct unresolved terms.
+
+Decision: development benchmark characterized; absolute-accuracy and
+uncertainty-calibration gates not passed. Preserve DB01 conditional
+photometry and limitations, no final science values with +/- uncertainties.
+P7 may close the development case with HOLD rather than continue fitting
+to this one object. Keep P5.3 as a frozen experimental candidate, not a
+generic adopted default. Next object DB02 BK5N should test transfer and
+saturation without retuning on DB01. Published Cook/LVL and ELVES rows
+remain pending due to CDS availability; no new third-party imaging.
