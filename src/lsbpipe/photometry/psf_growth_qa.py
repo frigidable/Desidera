@@ -78,3 +78,94 @@ def inspect_stellar_growth(*, radii, signed_fluxes, ratio_bounds,
                 sky_tail_mad_units=tails, max_sky_tail_sigma=limit,
                 scientifically_calibrated=False, science_adopted=False,
                 sample_modified=False, psf_validated=False)
+
+
+def measure_native_stellar_growth(image, valid, *, center_xy, fwhm_pix,
+                                  radii_fwhm, sky_inner_pix, sky_outer_pix,
+                                  quadrature=16):
+    """Native signed aperture sums, finite support, constant vs plane sky.
+
+    Fractional native pixel areas use uniform midpoint quadrature. No image
+    resampling, missing-pixel restoration, aperture correction or clipping.
+    Pixel-plane circular geometry, not exact celestial solid angle. Sky is
+    sampled at pixel centers, disjoint from every fractional aperture pixel.
+    Both sky fits use identical valid sky samples; no model selection.
+    """
+    import numpy as np
+
+    im = np.asarray(image, dtype=float)
+    mask = np.asarray(valid)
+    if im.ndim != 2 or mask.shape != im.shape or mask.dtype != np.bool_:
+        raise ValueError("Matching native image and boolean support required")
+    if not np.isfinite(im[mask]).all():
+        raise ValueError("Nonfinite value in declared support")
+    cx, cy = map(float, center_xy)
+    scale = float(fwhm_pix)
+    r = np.asarray(tuple(radii_fwhm), dtype=float)*scale
+    lo, hi = float(sky_inner_pix), float(sky_outer_pix)
+    if (not all(isfinite(x) for x in (cx,cy,scale,lo,hi)) or scale <= 0
+            or len(r)<2 or not np.isfinite(r).all() or np.any(r<=0)
+            or np.any(np.diff(r)<=0) or not r[-1]+np.sqrt(.5)<lo<hi
+            or type(quadrature) is not int or not 2<=quadrature<=64):
+        raise ValueError("Invalid or overlapping aperture and sky geometry")
+    ny,nx = im.shape
+    if min(cx+.5,cy+.5,nx-.5-cx,ny-.5-cy)<hi:
+        return dict(status="BLOCKED_STAMP_SUPPORT", science_adopted=False)
+    yy,xx=np.indices(im.shape,dtype=float)
+    x,y=xx-cx,yy-cy
+    rr=np.hypot(x,y)
+    theta=np.mod(np.arctan2(y,x),2*np.pi)
+    geom=(rr>=lo)&(rr<hi)
+    sky=geom&mask
+    sectors=[int((sky&(theta>=i*np.pi/4)&(theta<(i+1)*np.pi/4)).sum()) for i in range(8)]
+    ns=int(sky.sum())
+    out=dict(schema="desidera.native-stellar-growth/1",status="BLOCKED_SKY_SUPPORT",
+             center_xy=[cx,cy],fwhm_pix=scale,radii_pix=r.tolist(),
+             quadrature=quadrature,sky_radii_pix=[lo,hi],sky_pixels=ns,
+             sky_geometric_pixels=int(geom.sum()),sky_octants=sectors,
+             science_adopted=False,psf_validated=False,uncertainty_calibrated=False)
+    if ns<35 or ns<.5*geom.sum() or sum(v>0 for v in sectors)<4:
+        return out
+    design=np.stack((np.ones_like(x),x/hi,y/hi),axis=-1)
+    vals=im[sky]
+    coeff,_,rank,sing=np.linalg.lstsq(design[sky],vals,rcond=None)
+    if rank!=3 or sing[-1]<=0 or sing[0]/sing[-1]>1e6:
+        out["status"]="BLOCKED_SKY_RANK"
+        return out
+    med=float(np.median(vals))
+    out["sky"] = dict(median=med, mad_sigma=float(1.4826*np.median(abs(vals-med))),
+                      p01_p99=np.percentile(vals,[1,99]).tolist(),
+                      plane=[float(coeff[0]),float(coeff[1]/hi),float(coeff[2]/hi)],
+                      plane_condition=float(sing[0]/sing[-1]))
+    residuals={"constant":np.where(mask,im-med,0.),
+               "plane":np.where(mask,im-design@coeff,0.)}
+    offsets=(np.arange(quadrature)+.5)/quadrature-.5
+    rows=[]
+    for radius in r:
+        # Only boundary pixels require integration.
+        weights=(rr<=radius-np.sqrt(.5)).astype(float)
+        boundary=(rr>radius-np.sqrt(.5))&(rr<radius+np.sqrt(.5))
+        bx,by=x[boundary],y[boundary]
+        fraction=np.zeros(len(bx))
+        for dx in offsets:
+            for dy in offsets:
+                fraction+=((bx+dx)**2+(by+dy)**2<radius**2)
+        weights[boundary]=fraction/quadrature**2
+        if np.any((weights>0)&sky):
+            raise RuntimeError("Sky and aperture support overlap")
+        area=float(weights.sum())
+        support=float(weights[mask].sum())
+        rows.append(dict(radius_pix=float(radius),sampled_area_pix2=area,
+                         valid_area_pix2=support,
+                         full_support=bool(not np.any((weights>0)&~mask)),
+                         signed_flux={k:float(np.sum(weights*v)) for k,v in residuals.items()}))
+    out.update(status="MEASURED_DIAGNOSTIC",apertures=rows,
+               finite_aperture_ratios={})
+    for name in residuals:
+        flux=[v["signed_flux"][name] for v in rows]
+        # Never normalize partial support as an ordinary growth curve.
+        out["finite_aperture_ratios"][name]=(
+            [v/flux[-1] for v in flux[:-1]]
+            if all(t["full_support"] for t in rows) and all(v>0 for v in flux)
+            else None)
+    return out
