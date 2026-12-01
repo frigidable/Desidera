@@ -55,3 +55,75 @@ def test_common_flux_scale_and_sky_affine_invariance():
     b = assess((180.,196.,200.),sky_median=25.,sky_mad_sigma=2.,sky_quantiles=(19.,31.))
     assert a['finite_aperture_ratios'] == b['finite_aperture_ratios']
     assert a['sky_tail_mad_units'] == b['sky_tail_mad_units']
+
+
+import numpy as np
+from lsbpipe.photometry.psf_growth_qa import measure_native_stellar_growth
+
+
+def native_case():
+    yy,xx=np.indices((81,81),dtype=float)
+    im=5.+.02*(xx-40.2)-.01*(yy-39.8)
+    im[40,40]+=100.
+    return im,np.ones(im.shape,dtype=bool)
+
+
+def native(im,valid,**kw):
+    args=dict(center_xy=(40.2,39.8),fwhm_pix=5.,radii_fwhm=(1.,2.,3.),
+              sky_inner_pix=21.25,sky_outer_pix=23.75,quadrature=16)
+    args.update(kw)
+    return measure_native_stellar_growth(im,valid,**args)
+
+
+def test_native_plane_and_fractional_area():
+    im,m=native_case()
+    before=im.copy()
+    q=native(im,m)
+    assert q["status"]=="MEASURED_DIAGNOSTIC"
+    for row,r in zip(q["apertures"],(5.,10.,15.)):
+        assert row["full_support"]
+        assert abs(row["sampled_area_pix2"]-np.pi*r*r)<.2
+        assert row["signed_flux"]["plane"]==pytest.approx(100.,abs=1e-9)
+    assert q["finite_aperture_ratios"]["plane"]==pytest.approx([1.,1.])
+    np.testing.assert_array_equal(im,before)
+
+
+def test_native_missing_core_not_restored():
+    im,m=native_case()
+    m[40,40]=False
+    im[40,40]=np.nan
+    q=native(im,m)
+    assert q["finite_aperture_ratios"]["plane"] is None
+    assert not q["apertures"][0]["full_support"]
+    assert q["apertures"][0]["signed_flux"]["plane"]==pytest.approx(0.,abs=1e-9)
+
+
+def test_native_signed_negative_flux():
+    im,m=native_case()
+    im[40,40]-=200.
+    q=native(im,m)
+    assert q["apertures"][0]["signed_flux"]["plane"]==pytest.approx(-100.,abs=1e-9)
+    assert q["finite_aperture_ratios"]["plane"] is None
+
+
+def test_native_missing_sky_and_stamp():
+    im,m=native_case()
+    m[:]=False
+    assert native(im,m)["status"]=="BLOCKED_SKY_SUPPORT"
+    assert native(im,m,center_xy=(5.,5.))["status"]=="BLOCKED_STAMP_SUPPORT"
+
+
+@pytest.mark.parametrize("kw",[{"sky_inner_pix":15.},{"fwhm_pix":0.},{"quadrature":0}])
+def test_native_bad_geometry(kw):
+    im,m=native_case()
+    with pytest.raises(ValueError):
+        native(im,m,**kw)
+
+
+def test_native_reject_nonfinite_valid_and_nonboolean():
+    im,m=native_case()
+    im[40,40]=np.nan
+    with pytest.raises(ValueError):
+        native(im,m)
+    with pytest.raises(ValueError):
+        native(im,m.astype(int))
