@@ -1173,7 +1173,7 @@ def structure_basis(nodes,outer_re,q,area):
     return sersic_intensity(nodes,1./total(1.,outer_re,1.,q,area),outer_re,1.)
 
 
-def fit_structure(data,sigma,target,template,counts,profile,X,external,noise,node,area,
+def fit_structure(data,sigma,target,template,counts,profile,catalogue,external,noise,node,area,
                   start,outer_re,train):
     """Single Sersic or Sersic plus fixed-Re exponential, joint constant sky.
 
@@ -1184,7 +1184,9 @@ def fit_structure(data,sigma,target,template,counts,profile,X,external,noise,nod
     from benchmark_bk5n_robust_scale import transformed
     has=outer_re is not None
     train=np.asarray(train,bool)
-    if train.shape!=(len(data),) or train.sum()<24 or template.shape!=data.shape or profile.shape!=train.shape:
+    catalogue=np.asarray(catalogue,bool)
+    if (train.shape!=(len(data),) or train.sum()<24 or template.shape!=data.shape or
+            profile.shape!=train.shape or catalogue.shape!=train.shape or np.any(profile&~catalogue)):
         raise ValueError("Invalid structure training support")
     if any(not t["full_target_hull"] for t in external):
         return dict(status="BLOCKED_EXTERNAL_SKY_SUPPORT")
@@ -1245,7 +1247,7 @@ def fit_structure(data,sigma,target,template,counts,profile,X,external,noise,nod
     # On withheld rows nuisance is identically zero, by construction.
     test=~train
     scores={}
-    for name,m in (("all",test),("complement",test&~profile),("catalogue",test&profile)):
+    for name,m in (("all",test),("complement",test&~catalogue),("catalogue",test&catalogue)):
         scores[name]=dict(n_groups=int(m.sum()),n_pixels=int(counts[m].sum()),
             mean_abs_standardized=np.mean(abs(r[m]/sigma[m]),axis=0) if m.any() else None,
             rms_standardized=np.sqrt(np.mean((r[m]/sigma[m])**2,axis=0)) if m.any() else None,
@@ -1296,7 +1298,7 @@ def structure09_self_test():
               variance=np.full(len(si),1e-10),full_target_hull=True) for j in range(2)]
     start=dict(parameters=p,compact_flux_nMgy=compact,sky_coefficients_nMgy_pix=sky[:,None])
     fit=fit_structure(data,np.full_like(data,.0005),target,template,np.ones(len(ti),int),
-                      np.zeros(len(ti),bool),np.ones((len(ti),1)),ext,np.full(2,.0005),
+                      np.zeros(len(ti),bool),np.zeros(len(ti),bool),ext,np.full(2,.0005),
                       node,area,start,50.,np.ones(len(ti),bool))
     assert fit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
     np.testing.assert_allclose(fit["outer_flux_nMgy"],amp,rtol=1e-4,atol=1e-5)
@@ -1360,7 +1362,7 @@ def run_structure09(out,previous,sky_previous,scene,root,sc,kernels,node,entries
             for outer_re in (None,*STRUCT_OUTER_RE):
                 label="single" if outer_re is None else "outer_"+str(int(outer_re))
                 fit=fit_structure(data,scales["coherent_floor"],target,template,counts,mask,
-                                  np.ones((len(counts),1)),ext,noise,g,area,start,outer_re,train)
+                                  profile,ext,noise,g,area,start,outer_re,train)
                 fits[tag][label]=fit
                 print("STRUCT-09a",key,tag,label,fit["status"],flush=True)
             a=fits[tag]["single"]
