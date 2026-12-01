@@ -541,7 +541,7 @@ MEMBER_KNOT_SHA="e10c2e114f909c6258b2e14c26522369ba40a70f914aa0bb80c7964fcab41bc
 LOCAL_KNOT_RADIUS=24
 
 
-def local_psf_fit(image,ivar,use,kernel,xy,sky_degree,added_flux=0.):
+def local_psf_fit(image,ivar,use,kernel,xy,sky_degree,added_flux=0.,*,radius=LOCAL_KNOT_RADIUS,min_mass=1.-1e-10):
     """Signed local PSF amplitude with constant/affine nuisance on native pixels.
 
     added_flux is only the synthetic injection; no truth used by the estimator.
@@ -555,7 +555,9 @@ def local_psf_fit(image,ivar,use,kernel,xy,sky_degree,added_flux=0.):
             sky_degree not in (0,1) or not np.isfinite(added_flux)):
         raise ValueError("Invalid local PSF inputs")
     x,y=map(int,xy)
-    r=LOCAL_KNOT_RADIUS
+    r=radius
+    if not isinstance(r,int) or r<1 or not 0.<min_mass<=1.:
+        raise ValueError("Invalid local window or mass threshold")
     if min(x-r,y-r)<0 or x+r>=image.shape[1] or y+r>=image.shape[0]:
         return dict(status="BLOCKED_LOCAL_EDGE")
     sl=np.s_[y-r:y+r+1,x-r:x+r+1]
@@ -572,7 +574,7 @@ def local_psf_fit(image,ivar,use,kernel,xy,sky_degree,added_flux=0.):
     quad_n=np.bincount(quadrants[m],minlength=4)
     out=dict(status="BLOCKED_LOCAL_SUPPORT",n_pixels=int(m.sum()),n_geometric=int(disk.sum()),
              quadrant_counts=quad_n,retained_kernel_mass=mass,sky_degree=sky_degree)
-    if m.sum()<.5*disk.sum() or quad_n.min()<32 or mass<1.-1e-10:
+    if m.sum()<.5*disk.sum() or quad_n.min()<32 or mass<min_mass:
         return out
     d=image[sl][m]+added_flux*template[m]
     iv=ivar[sl][m]
@@ -680,6 +682,192 @@ def native_knot_trials(blocks,nodes,noise,off,truth,truthflux,node,area,use,part
     return dict(status="DIAGNOSTIC_NOT_ADOPTED",placements=placements)
 
 
+# SCENE-06d: known-position finite extended-source morphology stress.
+NATIVE_KNOT_SHA="a27c5fa5b17c16aa24bcded45d5cf265d4c7231a8589458f04d2453745c564f2"
+EXTENDED_RE_ARCSEC=1.05
+EXTENDED_RADIUS=64
+EXTENDED_MIN_MASS=.90
+EXTENDED_MODELS=("point","gaussian","exponential")
+
+
+def morphology_kernels(core,scale):
+    """Finite unit-mass discrete hypotheses, sampled intrinsic profiles.
+
+    Not a rendered Tractor model, calibrated PSF or infinite Sersic total.
+    Truncate both intrinsic extended profiles at 6 Re, then convolve.
+    """
+    if not np.isfinite(scale) or scale<=0:
+        raise ValueError("Invalid pixel scale")
+    re=EXTENDED_RE_ARCSEC/scale
+    h=int(np.ceil(6*re))
+    yy,xx=np.mgrid[-h:h+1,-h:h+1]
+    rr=np.hypot(xx,yy)/re
+    out={"point":{},"gaussian":{},"exponential":{}}
+    for b in FIT_BANDS:
+        k=np.asarray(core[b],float)
+        if k.ndim!=2 or any(v%2!=1 for v in k.shape) or not np.isfinite(k).all() or np.any(k<0) or not np.isclose(k.sum(),1.,rtol=0,atol=1e-12):
+            raise ValueError("Invalid frozen core")
+        out["point"][b]=k
+        for label,profile in (("gaussian",np.exp(-np.log(2.)*rr**2)),
+                              ("exponential",np.exp(-1.67834699001666*rr))):
+            a=np.where(rr<=6.,profile,0.)
+            a/=a.sum()
+            z=fftconvolve(a,k,mode="full")
+            if z.min()<-1e-12:
+                raise ValueError("Negative morphology convolution")
+            z=np.maximum(z,0.)
+            z/=z.sum()
+            if np.hypot(*(np.array(z.shape)//2))>EXTENDED_RADIUS:
+                raise ValueError("Finite morphology exceeds local radius")
+            out[label][b]=z
+    return out
+
+
+def morphology_raster(shape,xy,k):
+    x,y=map(int,xy)
+    hy,hx=np.array(k.shape)//2
+    if min(x-hx,y-hy)<0 or x+hx>=shape[1] or y+hy>=shape[0]:
+        raise ValueError("Morphology outside native crop")
+    a=np.zeros(shape)
+    a[y-hy:y+hy+1,x-hx:x+hx+1]=k
+    return a
+
+
+def morphology_blocks(blocks,use,partition,origin,xy,kernels):
+    """Sum exact sampled template on the observed strata; never renormalize holes."""
+    lookup={tuple(k):i for i,k in enumerate(blocks["keys"])}
+    counts=np.asarray(blocks["counts"])
+    sums=np.zeros((len(counts),2))
+    masses=[]
+    for j,b in enumerate(FIT_BANDS):
+        a=morphology_raster(use.shape,xy,kernels[b])
+        yy,xx=np.nonzero(use&(a>0))
+        v=a[yy,xx]
+        idx=np.array([lookup[((int(x)+origin[0])//TILE,(int(y)+origin[1])//TILE,int(st))]
+                      for x,y,st in zip(xx,yy,partition[yy,xx])],dtype=int)
+        np.add.at(sums[:,j],idx,v)
+        mass=float(v.sum())
+        np.testing.assert_allclose(sums[:,j].sum(),mass,rtol=0,atol=1e-12)
+        masses.append(mass)
+    return sums/counts[:,None],np.array(masses)
+
+
+def morphology_self_test():
+    ky,kx=np.mgrid[-15:16,-15:16]
+    k=np.exp(-(kx*kx+ky*ky)/8.)
+    k/=k.sum()
+    kernels=morphology_kernels({"g":k,"r":k},.262)
+    shape=(160,160);xy=(80,80)
+    yy,xx=np.indices(shape)
+    image=.001+.000001*xx-.000002*yy
+    use=np.ones(shape,bool)
+    ivar=np.full(shape,1e8)
+    true=kernels["exponential"]["g"]
+    flux=.05
+    d=image+flux*morphology_raster(shape,xy,true)
+    for name in EXTENDED_MODELS:
+        q=local_psf_fit(d,ivar,use,kernels[name]["g"],xy,1,
+                        radius=EXTENDED_RADIUS,min_mass=EXTENDED_MIN_MASS)
+        assert q["status"]=="LOCAL_SIGNED_PSF_DIAGNOSTIC"
+        if name=="exponential":
+            np.testing.assert_allclose(q["signed_flux_nMgy"],flux,atol=1e-10)
+    # Exact retained support, with missing central pixel, no mass restoration.
+    use[80,80]=False
+    part=np.zeros(shape,bool);part[:,:80]=True
+    keys=[];counts=[]
+    for y in range(0,160,TILE):
+        for x in range(0,160,TILE):
+            sl=np.s_[y:y+TILE,x:x+TILE]
+            for st in (0,1):
+                n=int((use[sl]&(part[sl]==st)).sum())
+                if n:
+                    keys.append((x//TILE,y//TILE,st));counts.append(n)
+    blocks=dict(keys=np.array(keys),counts=np.array(counts))
+    t,m=morphology_blocks(blocks,use,part,(0,0),xy,kernels["exponential"])
+    np.testing.assert_allclose(blocks["counts"]@t,m,atol=1e-12)
+    np.testing.assert_allclose(m,1.-true[true.shape[0]//2,true.shape[1]//2],atol=1e-12)
+    assert np.all(m<1.)
+    return True
+
+
+def extended_trials(blocks,nodes,noise,off,truth,truthflux,node,area,use,partition,origin,
+                    locations,backgrounds,injected,ivars,morph,archived,member_prior):
+    """Same exponential addition for all fitted morphology hypotheses."""
+    if locations["status"]!="PAIRED_GEOMETRIC_SUPPORT":
+        return dict(status=locations["status"],placements={})
+    sigma=conditional_sigma(blocks["counts"],blocks["formal"],noise,TILE,"frozen")
+    tau=2*sigma
+    flag=blocks["keys"][:,2]==1
+    base=blocks["signal"]+blocks["blank"]-off
+    smooth_images=[backgrounds[j]+injected[j] for j in range(2)]
+    placements={}
+    for name,loc in locations["locations"].items():
+        old=archived["placements"][name]
+        member=member_prior["placements"][name]
+        if loc!=old["location"] or loc!=member["location"]:
+            raise ValueError("Frozen morphology position differs")
+        xy=loc["xy_local_pix"]
+        flux=KNOT_FRACTION*np.asarray(truthflux)
+        assert_same(flux,old["truth_compact_flux_nMgy"])
+        templates={label:morphology_blocks(blocks,use,partition,origin,xy,k)
+                   for label,k in morph.items()}
+        assert_same(templates["point"][0],member["block_template_per_nMgy"])
+        target,tm=templates["exponential"]
+        result=dict(location=loc,truth_extended_flux_nMgy=flux,
+                    truth_observed_mass=tm,
+                    templates={k:dict(block_template_per_nMgy=v[0],observed_mass=v[1]) for k,v in templates.items()},
+                    recipes={})
+        for label in EXTENDED_MODELS:
+            template,mass=templates[label]
+            pair={}
+            result["recipes"][label]=pair
+            # Common gate: do not compare a truncated truth or allow a
+            # different model to bypass the fixed support requirement.
+            gate=all(np.all(m>=EXTENDED_MIN_MASS) for _,m in templates.values())
+            for case,addition in (("smooth",np.zeros(2)),("injected",flux)):
+                if not gate:
+                    pair[case]=dict(status="BLOCKED_COMMON_MORPHOLOGY_MASS")
+                    continue
+                local=[]
+                for j,b in enumerate(FIT_BANDS):
+                    image=smooth_images[j]+addition[j]*morphology_raster(use.shape,xy,morph["exponential"][b])
+                    q=local_psf_fit(image,ivars[j],use,morph[label][b],xy,1,
+                                    radius=EXTENDED_RADIUS,min_mass=EXTENDED_MIN_MASS)
+                    # The next audit needs coefficients and fit metrics,
+                    # not a copy of every individual residual pixel.
+                    q.pop("native_residual_nMgy_pix",None)
+                    local.append(q)
+                rec=dict(status="BLOCKED_LOCAL_COMPONENT",local=local)
+                pair[case]=rec
+                if any(v["status"]!="LOCAL_SIGNED_PSF_DIAGNOSTIC" for v in local):
+                    continue
+                assert_same([q["retained_kernel_mass"] for q in local],mass)
+                amp=np.array([v["positive_flux_nMgy"] for v in local])
+                d=base+target*addition
+                fit=fit_scene_strata(d-template*amp,sigma,tau,blocks["response"],nodes,flag,blocks["counts"],"profile_positive")
+                scene_metrics(fit,truth,truthflux,node,area)
+                rec.update(status=fit["recovery_status"],applied_component_flux_nMgy=amp,diffuse_fit=fit,
+                           observed_component_correction_nMgy=amp*mass)
+                if fit["recovery_status"]!="INTERIOR_FULL_RANK":
+                    continue
+                recovered=np.array([total(*v,node[2],area) for v in fit["recovered_parameters"]])
+                dm=-2.5*np.log10((recovered+amp)/(truthflux+addition))
+                rec.update(member_total_delta_magnitude=dm,member_total_delta_color_gr=float(dm[0]-dm[1]),
+                           foreground_diffuse_estimate_nMgy=recovered,member_total_estimate_nMgy=recovered+amp)
+                if case=="injected":
+                    rec["extended_relative_flux_error"]=amp/flux-1.
+            a,b=pair["smooth"],pair["injected"]
+            if all("local" in q and all(v["status"]=="LOCAL_SIGNED_PSF_DIAGNOSTIC" for v in q["local"]) for q in (a,b)):
+                av=np.array([v["signed_flux_nMgy"] for v in a["local"]])
+                bv=np.array([v["signed_flux_nMgy"] for v in b["local"]])
+                pair["paired_signed_flux_transfer"]=(bv-av)/flux
+                pair["paired_positive_flux_transfer"]=(np.maximum(bv,0)-np.maximum(av,0))/flux
+            if a["status"]==b["status"]=="INTERIOR_FULL_RANK":
+                pair["paired_diffuse_delta_magnitude"]=np.asarray(b["diffuse_fit"]["delta_magnitude"])-a["diffuse_fit"]["delta_magnitude"]
+        placements[name]=result
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED",placements=placements)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
@@ -691,8 +879,12 @@ def main():
     p.add_argument("--scene-contrast-report",type=Path,help="SCENE-06a: source-associated nuisance experiment")
     p.add_argument("--scene-nuisance-report",type=Path,help="SCENE-06b: known-position compact substructure stress")
     p.add_argument("--member-knot-report",type=Path,help="SCENE-06c: native local PSF and diffuse recovery")
+    p.add_argument("--native-knot-report",type=Path,help="SCENE-06d: extended-source morphology stress")
     a=p.parse_args()
+    extended=a.native_knot_report is not None
     local_knots=a.member_knot_report is not None
+    if extended and not local_knots:
+        raise ValueError("SCENE-06d requires SCENE-06c parents")
     knots=a.scene_nuisance_report is not None
     if local_knots and not knots:
         raise ValueError("SCENE-06c requires SCENE-06b parents")
@@ -776,6 +968,19 @@ def main():
         member_sites={(v["brick"],*v["center_xy_pix"]):v for v in member["positions"]}
         if len(member_sites)!=18:
             raise ValueError("Unexpected member site inventory")
+    if extended:
+        if sha(a.native_knot_report)!=NATIVE_KNOT_SHA:
+            raise ValueError("Frozen SCENE-06c differs")
+        native=read(a.native_knot_report,"robust-scale.json")
+        if (native["git_commit"]!="2deef9d54242c5dd3fae97819a8c365aa006e169" or
+                native["git_dirty"] or not native["originals_unchanged"] or
+                not native["local_knot_self_test_pass"] or native["n_local_knot_records"]!=288 or
+                native["science_adopted"] or native["covariance_calibrated"] or
+                native["parent_sha256"]!=dict(member["parent_sha256"],member_knot=MEMBER_KNOT_SHA)):
+            raise ValueError("Unexpected SCENE-06d lineage")
+        native_sites={(v["brick"],*v["center_xy_pix"]):v for v in native["positions"]}
+        if len(native_sites)!=18:
+            raise ValueError("Unexpected native knot inventory")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -863,6 +1068,10 @@ def main():
         out["parent_sha256"]["member_knot"]=MEMBER_KNOT_SHA
         out["local_knot_self_test_pass"]=local_knot_self_test()
         out["local_knot_policy"]="Frozen SCENE-06b positions and injected fluxes; 24px native circular support with full finite PSF, >=50% geometric coverage and >=32 pixels per quadrant. Signed local soft-L1 fit with constant or affine background, formal IVAR scale only; apply positive part as conditional compact correction in block space, then profile-positive diffuse fit. Smooth counterpart contains real field and is not source-free null. No membership inference, no use of truth in fit, no selection, no FITS modification, no calibration."
+    if extended:
+        out["parent_sha256"]["native_knot"]=NATIVE_KNOT_SHA
+        out["morphology_self_test_pass"]=morphology_self_test()
+        out["morphology_policy"]="Finite circular sampled exponential Re=1.05 arcsec truncated at 6Re, convolved with frozen core, 5% diffuse truth flux per band. Same geometry-only positions as 06b/c. Fit point, Gaussian Re=1.05 and matching exponential using same native 64px disk and affine nuisance. Require >=90% observed mass for all three shapes in both bands; no restoration or renormalization on retained support. All source totals conditional on finite template. Smooth and injected fitted separately. No physical membership, real Tractor profile, blind position, covariance calibration or method selection."
     for brick in BRICKS:
         print(brick,flush=True)
         # Keep full frames for one brick only, then copy no full-frame stacks.
@@ -935,6 +1144,10 @@ def main():
                     t["knot_locations"]=knot_locations(rad,use,partition,kernels)
                     if local_knots and t["knot_locations"]!=member_sites[(brick,cx,cy)]["knot_locations"]:
                         raise ValueError("Frozen SCENE-06b geometry differs")
+                    if extended:
+                        if t["knot_locations"]!=native_sites[(brick,cx,cy)]["knot_locations"]:
+                            raise ValueError("Frozen SCENE-06c geometry differs")
+                        morph=morphology_kernels(kernels,scale)
                 for label,re,idx,mag_g in TRUTHS:
                     mags=np.array([mag_g,mag_g-COLOR]);truthflux=10**((22.5-mags)/2.5)
                     pars=np.array([[v/total(1.,re,idx,node[2],area),re,idx] for v in truthflux])
@@ -994,9 +1207,17 @@ def main():
                                     me=member_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
                                     for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
                                         assert_same(er[field],me[field],exact=field in ("tile_id","counts"))
-                                    er["native_knot_trials"]=native_knot_trials(blocks,nodes,noise,off,pars,truthflux,node,area,
-                                        use,partition,kernels,(x0,y0),t["knot_locations"],backgrounds,injected,ivars,me["knot_trials"],pe["fits"])
-                                    print(label,"native knot",er["native_knot_trials"]["status"],flush=True)
+                                    if extended:
+                                        ne=native_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
+                                        for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
+                                            assert_same(er[field],ne[field],exact=field in ("tile_id","counts"))
+                                        er["extended_trials"]=extended_trials(blocks,nodes,noise,off,pars,truthflux,node,area,
+                                            use,partition,(x0,y0),t["knot_locations"],backgrounds,injected,ivars,morph,ne["native_knot_trials"],me["knot_trials"])
+                                        print(label,"extended",er["extended_trials"]["status"],flush=True)
+                                    else:
+                                        er["native_knot_trials"]=native_knot_trials(blocks,nodes,noise,off,pars,truthflux,node,area,
+                                            use,partition,kernels,(x0,y0),t["knot_locations"],backgrounds,injected,ivars,me["knot_trials"],pe["fits"])
+                                        print(label,"native knot",er["native_knot_trials"]["status"],flush=True)
                                 else:
                                     er["knot_trials"]=knot_trials(blocks,nodes,noise,off,pars,truthflux,node,area,
                                         use,partition,kernels,(x0,y0),t["knot_locations"],pe["fits"])
@@ -1075,7 +1296,17 @@ def main():
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
     if nfits!=(0 if knots else 288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
-    if local_knots:
+    if extended:
+        measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
+        trials=[c["estimators"]["P5.3"]["extended_trials"] for t in measured for c in t["cases"].values()]
+        pairs=[q for trial in trials for p in trial["placements"].values() for q in p["recipes"].values()]
+        rows=[q[k] for q in pairs for k in ("smooth","injected")]
+        if len(trials)!=36 or len(pairs)!=216 or len(rows)!=432:
+            raise RuntimeError("Frozen morphology census differs")
+        out.update(n_morphology_pairs=len(pairs),n_morphology_records=len(rows),
+                   morphology_status_counts={k:sum(q["status"]==k for q in rows) for k in sorted({q["status"] for q in rows})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=any("diffuse_fit" in q for q in rows))
+    elif local_knots:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["native_knot_trials"] for t in measured for c in t["cases"].values()]
         pairs=[q for trial in trials for p in trial["placements"].values() for q in p["recipes"].values()]
@@ -1116,7 +1347,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
