@@ -1948,8 +1948,8 @@ def total_score_response(data,sigma,target,template,profile,external,noise,start
     units=np.maximum(np.asarray(noise),1e-8)
     nt=len(data);sizes=[len(t["data"]) for t in external]
     offsets=[2*nt,2*nt+sizes[0]]
-    y=np.r_[data.ravel(),*[t["data"] for t in external]]
-    sig=np.r_[sigma.ravel(),*[np.sqrt(t["variance"]+noise[j]**2) for j,t in enumerate(external)]]
+    y=np.concatenate([data.ravel()]+[t["data"] for t in external])
+    sig=np.concatenate([sigma.ravel()]+[np.sqrt(t["variance"]+noise[j]**2) for j,t in enumerate(external)])
     z0=np.r_[np.log(np.asarray(start["parameters"])).ravel(),start["compact_flux_nMgy"],
              np.asarray(start["sky_coefficients_nMgy_pix"]).ravel()/units]
     if np.any(z0[6:8]<=1e-5) or np.any(z0[6:8]>=100.-1e-5):
@@ -2082,7 +2082,7 @@ def run_total10b(out,receipt,isophotes,scene,root,sc,entries,groups,counts,core,
         for key in ("records","data","design","variance","quadrant","full_target_hull"):
             np.testing.assert_equal(clean(external[b][key]),isophotes["sky07_external"][b][key])
     nt=len(counts)
-    v=np.r_[formal.ravel(),*[external[b]["variance"] for b in FIT_BANDS]]
+    v=np.concatenate([formal.ravel()]+[external[b]["variance"] for b in FIT_BANDS])
     gx=group_mean(east,groups,counts);gy=group_mean(north,groups,counts)
     pos=np.vstack((np.repeat(np.column_stack((gx,gy)),2,axis=0),
                    *[external[b]["design"][:,1:]*100. for b in FIT_BANDS]))
