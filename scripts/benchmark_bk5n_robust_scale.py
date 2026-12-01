@@ -1017,7 +1017,7 @@ def geometry_recovery_trials(blocks,nodes,noise,pars,truthflux,node,area,
         assert_same(variable_geometry_prediction(operators[j],pars[j],node),blocks["signal"][:,j])
     # Deliberately displaced truth, same integrated diffuse flux and size/index.
     # No changing the fit mask, starting geometry or catalogue stratum.
-    shifted=np.array(node,float)+np.array([4.,-3.,-.10,15.])
+    shifted=np.array(node,float)+np.array([3.,4.,.08,-20.])
     if not .25<shifted[2]<.95:
         raise ValueError("Shifted truth q outside experiment bounds")
     result={}
@@ -1324,7 +1324,7 @@ def main():
         out["parent_sha256"].update(scene_nuisance=SCENE_NUISANCE_SHA,joint_sky=JOINT_SKY_SHA,
                                     sky_recovery=SKY_RECOVERY_SHA,free_geometry=FREE_GEOMETRY_SHA)
         out["geom_recovery_self_test_pass"]=geom_recovery_self_test()
-        out["geom_recovery_policy"]="Frozen P5.3 native support, 9 sites x 4 truths, reference and shifted geometry (+4,-3 arcsec, q-.10, PA+15 deg), flux preserved by I0 normalization. Same fixed mask and source strata; recompute median sky on injected image. Fixed vs free shared gr geometry with separable frozen precision/transition and positive profile on catalogue strata. Same sparse native adjoint as GEOM-08a, exact response checks. Generic start and three free starts. No truth-assisted fit, no compact additions, no joint sky reoptimization or independent validation."
+        out["geom_recovery_policy"]="Frozen P5.3 native support, 9 sites x 4 truths, reference and shifted geometry (+3,+4 arcsec, q+.08, PA-20 deg), flux preserved by I0 normalization. Same fixed mask and source strata; recompute median sky on injected image. Fixed vs free shared gr geometry with separable frozen precision/transition and positive profile on catalogue strata. Same sparse native adjoint as GEOM-08a, exact response checks. Generic start and three free starts. No truth-assisted fit, no compact additions, no joint sky reoptimization or independent validation."
     elif sky_recovery:
         out["parent_sha256"].update(scene_nuisance=SCENE_NUISANCE_SHA,joint_sky=JOINT_SKY_SHA)
         out["sky_recovery_self_test_pass"]=sky_recovery_self_test()
