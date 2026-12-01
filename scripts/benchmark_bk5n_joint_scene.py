@@ -1151,11 +1151,11 @@ GEOM08C_SHA="a4d35acfa24e6f4ac2f2849a580be80c07f52fcb13db9d0471843bd66503fb11"
 STRUCT_OUTER_RE=(50.,80.)
 
 
-def radialize_adjoint(operator,node):
+def radialize_adjoint(operator,node,*,nested=None):
     """Exact 0.25 arcsec interpolation matrix for one frozen geometry."""
     from scipy.sparse import csr_matrix
     A,e,n=operator
-    rad,_=ellipse(e,n,node)
+    rad=ellipse(e,n,node)[0] if nested is None else nested.radius(e,n)
     step=.25
     nodes=np.arange(0,np.ceil(rad.max()/step)*step+step*1.004,step)
     r=rad/step;lo=np.floor(r).astype(int);alpha=r-lo
@@ -1381,6 +1381,153 @@ def run_structure09(out,previous,sky_previous,scene,root,sc,kernels,node,entries
                independent_validation=False)
 
 
+# STRUCT-09b: certified nested isophote hypotheses on unchanged native support.
+STRUCT09A_SHA="92a9a5ccd6068e9e9f9808d3d40851da773684c37eaf3d439b2399c8f494c81d"
+ISOPHOTE_HYPOTHESES=(("constant",0.,0.),("q_minus",-.08,0.),("q_plus",.08,0.),
+                     ("pa_minus",0.,-8.),("pa_plus",0.,8.))
+ISOPHOTE_TRANSITION=(15.,65.)
+
+
+def nested_hypothesis(node,dq,dpa):
+    from lsbpipe.photometry.radial_models import EllipseNode,NestedEllipse
+    inner=EllipseNode(*node)
+    outer=EllipseNode(node[0],node[1],node[2]+dq,node[3]+dpa)
+    return NestedEllipse(inner,outer,*ISOPHOTE_TRANSITION)
+
+
+def nested_flux_bookkeeping(fit,nested,area):
+    """Replace constant-q analytic totals by certified nested area integral.
+
+    The optimizer uses the same radial intensity samples; profile scale is
+    not necessarily the actual half-light radius when q varies.
+    """
+    from lsbpipe.photometry.radial_models import sersic_model_total
+    if fit.get("outer_re_arcsec") is not None:
+        raise ValueError("Nested test is single Sersic only")
+    p=np.asarray(fit["parameters"])
+    radii=np.asarray(fit["intrinsic_profile"]["radius_arcsec"])
+    totals=[];half=[];enclosed=[]
+    for v in p:
+        args=(v[0]/area,v[1],v[2])
+        q=sersic_model_total(nested,*args)
+        totals.append(q["model_total"]);half.append(q["model_half_light_arcsec"])
+        col=[]
+        for r in radii:
+            t=sersic_model_total(nested,*args,aperture_radius=float(r))
+            np.testing.assert_allclose(t["intrinsic_enclosed_flux"]+t["intrinsic_outer_tail"],
+                                       q["model_total"],rtol=1e-9,atol=1e-9)
+            col.append(t["intrinsic_enclosed_flux"])
+        enclosed.append(col)
+    totals=np.asarray(totals);enclosed=np.asarray(enclosed).T
+    fit.update(inner_total_nMgy=totals,galaxy_total_nMgy=totals,
+               galaxy_AB=22.5-2.5*np.log10(totals),model_half_light_arcsec=half,
+               profile_scale_arcsec=p[:,1])
+    fit["intrinsic_profile"].update(enclosed_flux_nMgy=enclosed,enclosed_fraction=enclosed/totals)
+    return fit
+
+
+def isophote_self_test():
+    from lsbpipe.photometry.radial_models import sersic_model_total
+    yy,xx=np.indices((91,93),dtype=float)
+    e=(xx-46)*1.6;n=(yy-45)*1.6
+    use=(np.hypot(e,n)<45)&((xx+yy)%7!=0)
+    _,groups,counts=make_groups(use,use,np.zeros_like(use),(0,0))
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    op=native_geometry_adjoint(groups,counts,k,e,n)
+    node=np.array([1.3,-.9,.67,33.]);p=np.array([.018,26.,.7]);area=1.6**2
+    for name,dq,dpa in ISOPHOTE_HYPOTHESES:
+        geom=nested_hypothesis(node,dq,dpa)
+        nodes,R=radialize_adjoint(op,node,nested=None if name=="constant" else geom)
+        rad=geom.radius(e,n)
+        # Compare direct FFT using identical radial sampling, on complete
+        # model grid. The operator never interpolates image measurements.
+        direct=fftconvolve(np.interp(rad,nodes,sersic_intensity(nodes,*p)),k,mode="same")
+        np.testing.assert_allclose(R@sersic_intensity(nodes,*p),group_mean(direct,groups,counts),
+                                   rtol=1e-10,atol=1e-12)
+        z=sersic_model_total(geom,p[0]/area,p[1],p[2],aperture_radius=75.)
+        np.testing.assert_allclose(z["intrinsic_enclosed_flux"]+z["intrinsic_outer_tail"],z["model_total"],rtol=1e-9)
+        if dq==0.:
+            np.testing.assert_allclose(z["model_total"],total(*p,node[2],area),rtol=1e-9)
+            np.testing.assert_allclose(z["model_half_light_arcsec"],p[1],rtol=1e-9)
+    return True
+
+
+def run_isophote09(out,prior,previous,scene,root,sc,kernels,node,entries,groups,counts,core,
+                   data,formal,scales,area,east,north,noise):
+    for old in (prior,previous,scene):
+        for key in ("support_sha256","candidate_source","group_keys","counts"):
+            np.testing.assert_equal(out[key],old[key])
+        for key,value in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+            np.testing.assert_allclose(value,old[key],rtol=1e-10,atol=1e-12)
+        for key,value in scales.items():
+            np.testing.assert_allclose(value,old["scales"][key],rtol=1e-10,atol=1e-12)
+    out["isophote09_self_test_pass"]=isophote_self_test()
+    ops=[native_geometry_adjoint(groups,counts,kernels[b],east,north) for b in FIT_BANDS]
+    external=sky_native_blocks(root,sc,kernels,node,entries,geometry_operators=True)
+    for b in FIT_BANDS:
+        for key in ("records","data","design","variance","quadrant","full_target_hull"):
+            np.testing.assert_equal(clean(external[b][key]),prior["sky07_external"][b][key])
+    out["sky07_external"]={b:{k:v for k,v in t.items() if k not in ("response","nodes","geometry_operators")}
+                          for b,t in external.items()}
+    out["compact_response"].update({k:np.asarray(prior["compact_response"][k]) for k in ("elliptical_exp","elliptical_dev")})
+    gx=group_mean(east,groups,counts);gy=group_mean(north,groups,counts)
+    quadrant=(gx>=0).astype(int)+2*(gy>=0).astype(int)
+    np.testing.assert_array_equal(quadrant,prior["structure09_quadrant"])
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    out["structure09_quadrant"]=quadrant
+    results={}
+    # Both central morphologies; restrict to the same profiled estimator.
+    # This is a fixed shape stress, not free fitting of radial geometry.
+    for name in ("elliptical_exp","elliptical_dev"):
+        key=name+":outer_profile:constant"
+        archived=prior["structure09_fits"][key]
+        g=np.asarray(archived["geometry_node"])
+        full=previous["geom08c_fits"][key]["full"]["fit"]
+        np.testing.assert_allclose(g,full["geometry_node"],rtol=0,atol=1e-12)
+        template=out["compact_response"][name]
+        np.testing.assert_allclose(template,scene["compact_response"][name],rtol=1e-10,atol=1e-12)
+        recipes={}
+        for label,dq,dpa in ISOPHOTE_HYPOTHESES:
+            nested=nested_hypothesis(g,dq,dpa)
+            shape=None if label=="constant" else nested
+            target=[radialize_adjoint(op,g,nested=shape) for op in ops]
+            ext=[]
+            for b in FIT_BANDS:
+                t=dict(external[b])
+                t["radial"]=[radialize_adjoint(op,g,nested=shape) for op in t["geometry_operators"]]
+                ext.append(t)
+            rows={}
+            for tag in ("full","0","1","2","3"):
+                train=np.ones(len(counts),bool) if tag=="full" else quadrant!=int(tag)
+                start=full if tag=="full" else dict(parameters=[[.015,45.,1.],[.028,45.,1.]],
+                         compact_flux_nMgy=[5.,5.],sky_coefficients_nMgy_pix=[[0.],[0.]])
+                fit=fit_structure(data,scales["coherent_floor"],target,template,counts,profile,profile,
+                                  ext,noise,g,area,start,None,train)
+                if fit["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                    if label=="constant":
+                        old=archived["fits"][tag]["single"]
+                        if old["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                            raise ValueError("Archived constant isophote fit blocked")
+                        for k in ("parameters","galaxy_AB","objective"):
+                            np.testing.assert_allclose(fit[k],old[k],rtol=2e-6,atol=2e-6)
+                    nested_flux_bookkeeping(fit,nested,area)
+                    if label!="constant" and recipes["constant"]["fits"][tag]["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                        old=recipes["constant"]["fits"][tag]
+                        fit.update(delta_magnitude_vs_constant=np.asarray(fit["galaxy_AB"])-old["galaxy_AB"],
+                                   delta_objective_vs_constant=fit["objective"]-old["objective"])
+                rows[tag]=fit
+                print("STRUCT-09b",key,label,tag,fit["status"],flush=True)
+            recipes[label]=dict(inner_node=g,outer_node=[g[0],g[1],g[2]+dq,g[3]+dpa],
+                                transition_arcsec=ISOPHOTE_TRANSITION,fits=rows)
+        results[key]=recipes
+    if sum(len(r["fits"]) for q in results.values() for r in q.values())!=50:
+        raise ValueError("Isophote experiment census differs")
+    out.update(isophote09_status="DIAGNOSTIC_NOT_ADOPTED",isophote09_fits=results,n_isophote09_attempts=50,
+               isophote09_policy="Fixed shared gr center; smoothstep nested ellipses between 15 and 65 arcsec, outer q shifted +/-0.08 or PA +/-8 degrees independently. Constant baseline and both central EXP/DEV, outer-profile, constant sky. Existing certified NestedEllipse and sersic_model_total, same native groups, exact radialized PSF response; reoptimize single Sersic, compact flux and sky, no extra halo. Full and four fixed target-quadrant omissions, geometry trained on full data, no independent validation. No free radial geometry, no adaptive support or science adoption.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -1398,8 +1545,12 @@ def main():
     p.add_argument("--free-geometry-report",type=Path,help="GEOM-08c frozen GEOM-08a")
     p.add_argument("--geometry-recovery-report",type=Path,help="GEOM-08c frozen GEOM-08b")
     p.add_argument("--joint-geometry-report",type=Path,help="STRUCT-09a frozen GEOM-08c")
+    p.add_argument("--radial-model-report",type=Path,help="STRUCT-09b frozen STRUCT-09a")
     a=p.parse_args()
+    isophote_run=a.radial_model_report is not None
     structure_run=a.joint_geometry_report is not None
+    if isophote_run and not structure_run:
+        raise ValueError("STRUCT-09b requires STRUCT-09a parents")
     joint_geom=a.free_geometry_report is not None
     if structure_run and not joint_geom:
         raise ValueError("STRUCT-09a requires GEOM-08c parents")
@@ -1548,6 +1699,16 @@ def main():
                 not structure_previous["geom08c_self_test_pass"] or not structure_previous["geom08c_response_replay_pass"] or
                 structure_previous["n_geom08c_attempts"]!=16):
             raise ValueError("Unexpected STRUCT-09a lineage")
+    if isophote_run:
+        if sha(a.radial_model_report)!=STRUCT09A_SHA:
+            raise ValueError("Frozen STRUCT-09a differs")
+        isophote_previous=read(a.radial_model_report,"joint-scene.json")
+        if (isophote_previous["git_commit"]!="b3768235ead219504b7f73e4e81029cdd79aba91" or
+                isophote_previous["parent_sha256"]!=dict(structure_previous["parent_sha256"],joint_geometry=GEOM08C_SHA) or
+                isophote_previous["git_dirty"] or not isophote_previous["originals_unchanged"] or
+                isophote_previous["science_adopted"] or isophote_previous["geometry_adopted"] or isophote_previous["covariance_calibrated"] or
+                not isophote_previous["structure09_self_test_pass"] or isophote_previous["n_structure09_attempts"]!=60):
+            raise ValueError("Unexpected STRUCT-09b lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -1626,7 +1787,11 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if structure_run:
+    if isophote_run:
+        out["parent_sha256"].update(isophote_previous["parent_sha256"],radial_models=STRUCT09A_SHA)
+        run_isophote09(out,isophote_previous,structure_previous,sky_previous,root,sc,kernels,node,entries,groups,counts,core,
+                       data,formal,scales,area,east,north,noise)
+    elif structure_run:
         out["parent_sha256"].update(structure_previous["parent_sha256"],joint_geometry=GEOM08C_SHA)
         run_structure09(out,structure_previous,geom_previous,sky_previous,root,sc,kernels,node,entries,groups,counts,core,
                         data,formal,scales,area,east,north,noise)
@@ -1684,7 +1849,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
