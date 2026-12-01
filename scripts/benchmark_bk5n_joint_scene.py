@@ -153,6 +153,152 @@ def group_self_test():
     np.testing.assert_allclose(response_matrix(rad,nodes,g,n,k)@v,group_mean(im,g,n),rtol=1e-10,atol=1e-12)
     np.testing.assert_allclose((group_mean(im,g,n)*n).sum(),im[use].sum(),rtol=1e-12)
 
+# CORE-03d: finite, artificial redistribution scenarios, not measured wings.
+STRESS_PARENT_SHA="009d2f28865b4b0a6ec24ffb665cf972c2fb039624388c9cb0be8a50239deca3"
+BRIDGE_SHA="411f5d8c29b8a942dc0f4d5329160920c1272d10277285b50dce9f365374bd84"
+BRIDGE_COMMIT="8cbfc7907aaf9a83ada538f0992bce1449d339d1"
+STRESS_RINGS=((4.,8.),(8.,22.))
+STRESS_CASES=tuple((f"{int(lo)}_{int(hi)}_both_{int(f*100)}pct",lo,hi,(f,f))
+                   for lo,hi in STRESS_RINGS for f in (.01,.03,.05)) + (
+                   ("8_22_g_5pct",8.,22.,(.05,0.)),
+                   ("8_22_r_5pct",8.,22.,(0.,.05)))
+
+
+def stress_ring_kernel(fwhm, lo, hi):
+    """Circular constant per-unit-area artificial component, native pixel centers."""
+    if not (np.isfinite(fwhm) and fwhm>0 and 0<lo<hi):
+        raise ValueError("Invalid stress-ring geometry")
+    half=int(np.ceil(hi*fwhm))
+    yy,xx=np.mgrid[-half:half+1,-half:half+1]
+    radius=np.hypot(xx,yy)/fwhm
+    k=((radius>=lo)&(radius<hi)).astype(float)
+    if k.sum()<=0:
+        raise ValueError("Empty stress ring")
+    k/=k.sum()
+    return k
+
+
+def stress_self_test():
+    k=stress_ring_kernel(2.,4.,8.)
+    assert k.shape==(33,33) and k[16,16]==0 and k.min()==0
+    np.testing.assert_allclose(k.sum(),1.,atol=1e-14)
+    np.testing.assert_array_equal(k,k[::-1,::-1])
+    yy,xx=np.indices((61,63),dtype=float)
+    rad=np.hypot(xx-31,yy-30)
+    use=(rad<8)&((xx+yy)%5!=0)
+    _,g,n=make_groups(use,rad<4,xx%3==0,(0,0))
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    v=np.exp(-nodes/12)
+    resp=response_matrix(rad,nodes,g,n,k)
+    np.testing.assert_allclose(resp@v,group_mean(fftconvolve(np.interp(rad,nodes,v),k,mode="same"),g,n),
+                               rtol=1e-10,atol=1e-12)
+    return True
+
+
+def run_psf_stress(out, previous, bridge, w, x0,y0,x1,y1, node, area,
+                   scale,cx,cy,source,groups,counts,core,nodes,response,
+                   models,data,formal,scales,skies,start,kernels):
+    # The original pixel measurements, geometry, masks, and weights never change.
+    if out["support_sha256"]!=previous["support_sha256"] or out["candidate_source"]!=previous["candidate_source"]:
+        raise ValueError("Frozen P7a support/source differs")
+    for name,value in (("group_keys",out["group_keys"]),("counts",counts)):
+        np.testing.assert_array_equal(value,previous[name])
+    for name,value in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+        np.testing.assert_allclose(value,previous[name],rtol=1e-10,atol=1e-12)
+    for name,value in out["compact_response"].items():
+        np.testing.assert_allclose(value,previous["compact_response"][name],rtol=1e-10,atol=1e-12)
+    for name,value in scales.items():
+        np.testing.assert_allclose(value,previous["scales"][name],rtol=1e-10,atol=1e-12)
+    for name,value in skies.items():
+        np.testing.assert_allclose(value,previous["skies"][name],rtol=1e-10,atol=1e-12)
+    stress_self_test()
+    baseline={}
+    def fit_grid(resp,mod,grid):
+        results={}
+        for name,template in mod.items():
+            for policy,sig in scales.items():
+                for sky,off in skies.items():
+                    key=name+":"+policy+":"+sky
+                    q=fit_scene(data-off,sig,resp,grid,template,start,counts,core,node,area)
+                    np.testing.assert_allclose(np.asarray(q["galaxy_support_nMgy"])+q["compact_support_nMgy"]+q["residual_signed_nMgy"],
+                                               q["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
+                    results[key]=q
+        return results
+    baseline=fit_grid(response,models,nodes)
+    if set(baseline)!=set(previous["target_fits"]):
+        raise ValueError("Frozen fit inventory differs")
+    for key,q in baseline.items():
+        old=previous["target_fits"][key]
+        if q["status"]!=old["status"] or q["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+            raise ValueError("Baseline fit status differs: "+key)
+        for field in ("parameters","compact_flux_nMgy","galaxy_AB","objective"):
+            np.testing.assert_allclose(q[field],old[field],rtol=2e-5,atol=2e-6,
+                                       err_msg=key+" "+field)
+    print("CORE-03d: all 18 baseline fits replayed",flush=True)
+    fwhm={b:float(bridge["bands"][b]["core_wing_bridge"]["fwhm_pix"]) for b in FIT_BANDS}
+    wing_kernels={(lo,hi):{b:stress_ring_kernel(fwhm[b],lo,hi) for b in FIT_BANDS}
+                  for lo,hi in STRESS_RINGS}
+    # Extend ONLY the analytic model grid. Never load, invent, or fit observed
+    # pixels outside the frozen crop. This avoids artificial truncation of
+    # light entering the measured support from outside the crop.
+    pad=max(k.shape[0]//2 for ks in wing_kernels.values() for k in ks.values())+2
+    yy,xx=np.mgrid[y0-pad:y1+pad,x0-pad:x1+pad]
+    ra,dec=w.all_pix2world(xx,yy,0)
+    east,north=offsets(ra,dec)
+    padded_rad,_=ellipse(east,north,node)
+    padded_groups=np.pad(groups,pad,constant_values=-1)
+    if padded_groups.shape!=padded_rad.shape or not np.isfinite(padded_rad).all():
+        raise ValueError("Invalid analytic model padding")
+    extended_nodes=np.arange(0,max(nodes[-1],np.ceil(padded_rad.max()*4)/4+.25)+.001,.25)
+    np.testing.assert_array_equal(extended_nodes[:len(nodes)],nodes)
+    base_response=[np.pad(v,((0,0),(0,len(extended_nodes)-len(nodes)))) for v in response]
+    wing_response={}
+    wing_templates={}
+    for ring,ks in wing_kernels.items():
+        rr=[response_matrix(padded_rad,extended_nodes,padded_groups,counts,ks[b]) for b in FIT_BANDS]
+        for j,b in enumerate(FIT_BANDS):
+            direct=fftconvolve(np.interp(padded_rad,extended_nodes,
+                       sersic_intensity(extended_nodes,*start[j])),ks[b],mode="same")
+            np.testing.assert_allclose(rr[j]@sersic_intensity(extended_nodes,*start[j]),
+                       group_mean(direct,padded_groups,counts),rtol=1e-10,atol=1e-12)
+        wing_response[ring]=rr
+        compact=compact_templates(padded_rad.shape,cx+pad,cy+pad,scale,float(source["shape_r_arcsec"]),ks)
+        wing_templates[ring]={name:np.column_stack([group_mean(v,padded_groups,counts) for v in vs])
+                             for name,vs in compact.items()}
+        print("CORE-03d: wing response",ring,flush=True)
+    results={}
+    for label,lo,hi,fractions in STRESS_CASES:
+        ring=(lo,hi)
+        resp=[(1.-f)*v+f*u for f,v,u in zip(fractions,base_response,wing_response[ring])]
+        for v in resp:
+            np.testing.assert_allclose(v.sum(axis=1),1.,rtol=1e-10,atol=1e-10)
+        mod={"galaxy_only":None}
+        for name in ("point","gaussian"):
+            mod[name]=models[name]*(1.-np.asarray(fractions)[None,:])+wing_templates[ring][name]*np.asarray(fractions)[None,:]
+        fits=fit_grid(resp,mod,extended_nodes)
+        deltas={}
+        for key,q in fits.items():
+            old=baseline[key]
+            if q["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                deltas[key]=dict(status="BLOCKED_FIT",delta_mag=None)
+                continue
+            dm=np.asarray(q["galaxy_AB"])-old["galaxy_AB"]
+            p=np.asarray(q["parameters"]); op=np.asarray(old["parameters"])
+            deltas[key]=dict(status="PAIRED_DIAGNOSTIC",delta_mag=dm,delta_color_gr=float(dm[0]-dm[1]),
+                relative_re_change=p[:,1]/op[:,1]-1.,delta_n=p[:,2]-op[:,2],
+                delta_compact_flux_nMgy=np.asarray(q["compact_flux_nMgy"])-old["compact_flux_nMgy"],
+                delta_objective=q["objective"]-old["objective"])
+        results[label]=dict(ring_fwhm=[lo,hi],fraction_by_band=dict(zip(FIT_BANDS,fractions)),fits=fits,paired_deltas=deltas)
+        print("CORE-03d:",label,sum(q["status"]=="DIAGNOSTIC_NOT_ADOPTED" for q in fits.values()),"/18",flush=True)
+    out.update(core03d_status="ARTIFICIAL_PSF_STRESS_NOT_ADOPTED",
+               wings_validated=False,spatial_transfer_validated=False,noise_covariance_calibrated=False,
+               core_only=True,baseline_replay_pass=True,stress_self_test_pass=True,
+               psf_stress_policy="Finite unit-mass core + artificial discrete uniform annulus. Not a calibrated physical PSF or confidence bound. Only analytic diffuse/compact model grid padded; core response exactly frozen. No additional neighbor-light model or refitted sky/geometry. No source membership or science adoption.",
+               fwhm_pix=fwhm,analytic_padding_pix=pad,band_order=list(FIT_BANDS),
+               n_baseline_fits=len(baseline),n_stress_fits=sum(len(v["fits"]) for v in results.values()),
+               target_fits=baseline,stress_cases=results)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -160,8 +306,13 @@ def main():
     p.add_argument("--target-report",type=Path,required=True)
     p.add_argument("--injection-report",type=Path,required=True)
     p.add_argument("--central-report",type=Path,required=True)
+    p.add_argument("--psf-stress-parent",type=Path,help="CORE-03d frozen P7a joint scene")
+    p.add_argument("--finite-bridge-report",type=Path,help="CORE-03c frozen scale and provenance")
     a=p.parse_args()
     root=a.directory.resolve(strict=True)
+    stress=a.psf_stress_parent is not None
+    if stress != (a.finite_bridge_report is not None):
+        raise ValueError("Both CORE-03d reports required together")
     paths={k:getattr(a,k+"_report") for k in ("download","scene","aperture","moffat","geometry")}
     hashes={k:sha(v) for k,v in paths.items()}
     if hashes!={"download":DOWNLOAD_SHA,"scene":SCENE_SHA,"aperture":AP_SHA,"moffat":MOFFAT_SHA,"geometry":GEO_SHA}:
@@ -207,6 +358,21 @@ def main():
     if len(entries)!=22 or len(receipt["results"])!=22: raise ValueError("Unexpected original census")
     for rel,e in entries.items():
         if e["state"]!="DOWNLOADED" or sha(root/rel)!=e["sha256"]: raise ValueError("Input differs: "+rel)
+    if stress:
+        if sha(a.psf_stress_parent)!=STRESS_PARENT_SHA or sha(a.finite_bridge_report)!=BRIDGE_SHA:
+            raise ValueError("Frozen CORE-03d parents differ")
+        previous=read(a.psf_stress_parent,"joint-scene.json")
+        bridge=read(a.finite_bridge_report,"psf-wings.json")
+        if (previous["git_commit"]!="ce554a5f7f85f46b6fbc83c4d9fb70a87a9da261" or
+                previous["parent_sha256"]!=dict(hashes,target=P4_SHA,injection=P5_SHA,central=P6_SHA) or
+                not previous["synthetic_self_test_pass"] or bridge["git_commit"]!=BRIDGE_COMMIT or
+                bridge["parent_sha256"]["download"]!=hashes["download"] or
+                bridge["parent_sha256"]["moffat"]!=hashes["moffat"] or
+                any(q["git_dirty"] or q["science_adopted"] or not q["originals_unchanged"] or
+                    tuple(q["target"])!=TARGET or q["brick"]!=BRICK or
+                    (q["release"],q["region"])!=(RELEASE,REGION) for q in (previous,bridge)) or
+                any(bridge[k] is not False for k in ("wings_validated","spatial_transfer_validated","noise_covariance_calibrated"))):
+            raise ValueError("Unexpected frozen stress lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -285,35 +451,41 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    # Same-family pure-signal closure plus mismatched compact templates. No real-background accuracy claim.
-    truth_gal=np.column_stack([response[j]@sersic_intensity(nodes,*start[j]) for j in range(2)])
-    truth_flux=np.array([2.,5.])
-    for truth,tt in models.items():
-        truth_data=truth_gal+(tt*truth_flux if tt is not None else 0.)
-        case=out["synthetic"][truth]={}
+    if stress:
+        out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,finite_bridge=BRIDGE_SHA)
+        run_psf_stress(out,previous,bridge,w,x0,y0,x1,y1,node,area,scale,cx,cy,source,groups,
+                       counts,core,nodes,response,models,data,formal,scales,skies,start,kernels)
+    else:
+        # Same-family pure-signal closure plus mismatched compact templates. No real-background accuracy claim.
+        truth_gal=np.column_stack([response[j]@sersic_intensity(nodes,*start[j]) for j in range(2)])
+        truth_flux=np.array([2.,5.])
+        for truth,tt in models.items():
+            truth_data=truth_gal+(tt*truth_flux if tt is not None else 0.)
+            case=out["synthetic"][truth]={}
+            for name,template in models.items():
+                for policy,sig in scales.items():
+                    q=fit_scene(truth_data,sig,response,nodes,template,start,counts,core,node,area)
+                    case[name+":"+policy]=q
+                    if truth==name:
+                        if q["status"]!="DIAGNOSTIC_NOT_ADOPTED":raise RuntimeError("Synthetic closure fit blocked")
+                        np.testing.assert_allclose(q["parameters"],start,rtol=1e-5,atol=1e-8)
+                        np.testing.assert_allclose(q["compact_flux_nMgy"],truth_flux if tt is not None else [0.,0.],rtol=1e-5,atol=1e-7)
+            print("synthetic",truth,flush=True)
+        out["synthetic_self_test_pass"]=True
         for name,template in models.items():
             for policy,sig in scales.items():
-                q=fit_scene(truth_data,sig,response,nodes,template,start,counts,core,node,area)
-                case[name+":"+policy]=q
-                if truth==name:
-                    if q["status"]!="DIAGNOSTIC_NOT_ADOPTED":raise RuntimeError("Synthetic closure fit blocked")
-                    np.testing.assert_allclose(q["parameters"],start,rtol=1e-5,atol=1e-8)
-                    np.testing.assert_allclose(q["compact_flux_nMgy"],truth_flux if tt is not None else [0.,0.],rtol=1e-5,atol=1e-7)
-        print("synthetic",truth,flush=True)
-    out["synthetic_self_test_pass"]=True
-    for name,template in models.items():
-        for policy,sig in scales.items():
-            for sky,off in skies.items():
-                q=fit_scene(data-off,sig,response,nodes,template,start,counts,core,node,area)
-                np.testing.assert_allclose(np.asarray(q["galaxy_support_nMgy"])+q["compact_support_nMgy"]+q["residual_signed_nMgy"],q["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
-                out["target_fits"][name+":"+policy+":"+sky]=q
-                print(name,policy,sky,q["status"],flush=True)
+                for sky,off in skies.items():
+                    q=fit_scene(data-off,sig,response,nodes,template,start,counts,core,node,area)
+                    np.testing.assert_allclose(np.asarray(q["galaxy_support_nMgy"])+q["compact_support_nMgy"]+q["residual_signed_nMgy"],q["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
+                    out["target_fits"][name+":"+policy+":"+sky]=q
+                    print(name,policy,sky,q["status"],flush=True)
     for rel,e in entries.items():
         if sha(root/rel)!=e["sha256"]:raise RuntimeError("Original changed: "+rel)
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-bk5n-joint-scene-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("joint-scene.json",json.dumps(clean(out),indent=2,allow_nan=False))
