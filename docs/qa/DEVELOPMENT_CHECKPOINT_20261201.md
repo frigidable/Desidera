@@ -127,3 +127,73 @@ if ($LASTEXITCODE -eq 0) {
 }
 ```
 Return pytest summary and core-01b-frozen-receipts-*.json or traceback. Next CORE-01b source/regression inventory, then CORE-01c scientific status/dependency integration. CORE-02 stellar calibration/PSF follows core readiness. Existing PSF/z/accuracy/uncertainty/science holds unchanged.
+
+
+## 10. CORE-01b execution — local frozen receipt graph confirmed; numerical regression next
+
+Receipt core-01b-frozen-receipts-20261201T0018402086749Z.json, 32457 bytes, SHA-256 1125575b4520554b332c0842dbd2603c8b5206a29c42beb87b060b763a4c8b4a. Independently rehashed every one of the 38 mounted historical files; all agree, exact sizes and 28 ZIP CRC checks. Reconstructed each original JSON's declared parent mapping and commit/status, exact equality with report. All 175 references resolve and graph acyclic, two declared roots, 98085033 bytes. Report manifest raw SHA256 2cd1e815104d4d8b261c8c15306228098978517cdd325fd74873e1d8e890d0b6 differs from earlier LF hash only due to Windows CRLF. Independently reconstructed all rows from the original files and both exact hashes: LF 9039dcfdc962bed5034dbd358e284e05e82de1aec27e0a191880823337116c47 (Git blob b8410afae1b7c14249dedc23a83392989f3d6ed4); CRLF 2cd1e815104d4d8b261c8c15306228098978517cdd325fd74873e1d8e890d0b6. Preserve raw-byte fingerprints; no need to rewrite manifest or change checkout configuration. Local report has no execution commit of validator or pytest results; command previously supplied gated report execution on pytest exit 0, but observed counts and skips not independently established. No new FITS validation or numerical rerun. CORE-01b RECEIPT_GRAPH_PASS (both local and independent audit). Historical result immutability is not current-code numerical equivalence.
+
+### CORE-01b numerical regression baseline — READY NOT RUN
+
+Select an explicit headless suite from the current source, not all GUI/network tests or new object-specific drivers. Fetched and inspected these exact existing test files; source blobs at this checkpoint:
+
+| Scope | Test file | Git blob |
+|---|---|---|
+| CORE-01a integrity and support | test_observation_evidence.py | b53c9d29fbfac1027a137d98c3791c3be48ad387 |
+| CORE-01b receipt graph | test_frozen_receipts.py | 7ac1a0bc39c9c01951a5ecdca704f196be0c390e |
+| Native units, WCS and masks | test_photometry_contracts.py | 8723e537b8ce1f5f36b2318b3559d1be92a7a8b5 |
+| CCD overlap | test_observation_lineage.py | 219ad8a9f06e59db64604b118d227b2e1b4e48c3 |
+| Assets, cache key, dataset combinations | test_dataset_registry.py | ec8c2e3c48c5776a97a9f37469c33493820c5af1 |
+| Uncertainty propagation | test_uncertainty_budget.py | e057c2eadd03304deb6e75c8609b0e1c5b5aa3f2 |
+| Stellar contamination, annular inference | test_stellar_annular_diagnostics.py | 6675af1cf4ace077be2ca0590f7f802b2b187867 |
+| Radial models | test_radial_models.py | 2f8196d825b6cbe01c4249ad74d33160fab03795 |
+| Native annular diagnostics | test_native_annular_diagnostic.py | 7b7b87b3a5f82c326eb426281b065f69220633cf |
+| Block covariance | test_block_covariance.py | 61f164ffe119abe1b36cc9dcd7e71192d0c99a09 |
+| Geometry inference | test_geometry_inference.py | ad6fc01d14d60d1b56b94ca24c034993f84e9a90 |
+| Native workflow | test_native_workflow.py | 9caa41adc851e9b45ccde5e46b51fd6feaa201e4 |
+| Asymptotic diagnostic | test_asymptotic_diagnostic.py | 82abd2c71934b7c7d1099e343cf13b4e98fe6529 |
+| Pixel injection | test_pixel_injection.py | 2a379f4a36afd9d9afdafaf95eda40f42d50ce9e |
+
+These tests are selected because they cover existing numerical operators and data contracts, including regression cases documented in NGC2146sat annular diagnostics. They are not full real-data replays of that galaxy or KDG61. No current test success claim. PySide-dependent joint-launch/review suites are excluded from this increment. A source path named tests/test_workflow_dependencies.py did not exist; inspect actual DAG test names when starting CORE-01c, rather than invent coverage. No numerical changes or full-suite acceptance. Run from clean authorized branch, capture exact commit, interpreter, versions and module import path plus actual JUnit XML, exit status and all skipped/failed cases. Test outputs in existing BK5N project root. No new survey acquisitions, no new source directories. Require astropy and photutils import preflight so missing scientific optional dependencies are not confused with a passing skipped suite. If an exact checkout or dependency preflight fails, stop; if any test fails, keep XML/log and diagnose before further core changes. Use existing tests, no duplicate framework. Original FITS real-data regression remains separately pending; no holdouts touched.
+
+```powershell
+Set-Location "C:\Users\frigi\Documents\PhD\Desidera"
+git pull --ff-only origin science/bk5n
+if ($LASTEXITCODE -ne 0) { throw "Git update failed" }
+if (git status --porcelain) { throw "Require clean checkout" }
+$root = "C:\Users\frigi\DESIDERAProjects\BK5N"
+$stamp = [DateTime]::UtcNow.ToString("yyyyMMddTHHmmssfffffffZ")
+$base = Join-Path $root "core-01b-regression-$stamp"
+$commit = git rev-parse HEAD
+$envinfo = python -c "import sys,json,numpy,scipy,astropy,photutils,pytest,lsbpipe; print(json.dumps(dict(python=sys.version,executable=sys.executable,numpy=numpy.__version__,scipy=scipy.__version__,astropy=astropy.__version__,photutils=photutils.__version__,pytest=pytest.__version__,lsbpipe=lsbpipe.__file__)))"
+if ($LASTEXITCODE -ne 0) { throw "Scientific dependency preflight failed" }
+$tests = @(
+    "tests/test_observation_evidence.py"
+    "tests/test_frozen_receipts.py"
+    "tests/test_photometry_contracts.py"
+    "tests/test_observation_lineage.py"
+    "tests/test_dataset_registry.py"
+    "tests/test_uncertainty_budget.py"
+    "tests/test_stellar_annular_diagnostics.py"
+    "tests/test_radial_models.py"
+    "tests/test_native_annular_diagnostic.py"
+    "tests/test_block_covariance.py"
+    "tests/test_geometry_inference.py"
+    "tests/test_native_workflow.py"
+    "tests/test_asymptotic_diagnostic.py"
+    "tests/test_pixel_injection.py"
+)
+python -m pytest -q -ra --junitxml="$base.xml" @tests 2>&1 | Tee-Object -FilePath "$base.log"
+$code = $LASTEXITCODE
+[ordered]@{
+    git_commit = $commit
+    git_commit_after = (git rev-parse HEAD)
+    git_dirty_after = [bool](git status --porcelain)
+    environment = ($envinfo | ConvertFrom-Json)
+    tests = $tests
+    pytest_exit_code = $code
+} | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$base.json"
+Write-Host "pytest exit code: $code; reports: $base.*"
+```
+
+Return XML and JSON and log if any fail/skip. Next audit actual per-test outcomes and exact source commit, then address CORE-01c using existing workflow DAG and science-adoption gate. Keep existing science holds; neither a receipt graph nor a green synthetic suite can establish predictive accuracy. No new algorithms changed at this checkpoint.
