@@ -494,7 +494,7 @@ def run_scene06e(out,previous,source,groups,counts,core,nodes,response,models,da
 TARGET_SCENE_SHA="82f0f8be1f9305823f48456606c13bfea2a77e155cae4445806ccbeacf70f467"
 
 
-def sky_native_blocks(root,sc,kernels,node,entries):
+def sky_native_blocks(root,sc,kernels,node,entries,*,geometry_operators=False):
     """Replay P2.0 sky blocks and build exact finite-PSF diffuse responses.
 
     Use owned pixels on both bricks, never interpolate measurements.
@@ -577,7 +577,13 @@ def sky_native_blocks(root,sc,kernels,node,entries):
                 v=sersic_intensity(nodes,.02,30.,.8)
                 direct=fftconvolve(np.interp(rad,nodes,v),kernels[b],mode="same")
                 np.testing.assert_allclose(response@v,group_mean(direct,padded,counts),rtol=1e-10,atol=1e-12)
-                pieces.append(dict(nodes=nodes,response=response,variance=var))
+                piece=dict(nodes=nodes,response=response,variance=var)
+                if geometry_operators:
+                    op=native_geometry_adjoint(padded,counts,kernels[b],ep,np_)
+                    np.testing.assert_allclose(variable_geometry_prediction(op,[.02,30.,.8],node),
+                                               response@v,rtol=1e-10,atol=1e-12)
+                    piece["geometry_operator"]=op
+                pieces.append(piece)
             records.extend(rr)
             del frame,data,iv,groups,safe
         prior=next(t for t in row["pooled_trials"] if t["mask_fwhm"]==3 and t["guard_arcsec"]==120.)
@@ -609,11 +615,14 @@ def sky_native_blocks(root,sc,kernels,node,entries):
                        variance=np.concatenate([p["variance"] for p in pieces]),
                        data=np.array([v["mean_nMgy_pix"] for v in records]),
                        design=X,quadrant=q,full_target_hull=hull_ok)
+        if geometry_operators:
+            result[b]["geometry_operators"]=[p["geometry_operator"] for p in pieces]
     return result
 
 
 def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area,
-                  X,sky,noise,degree,profile,omit=None,*,target_separable=False,include_external_galaxy=True):
+                  X,sky,noise,degree,profile,omit=None,*,target_separable=False,include_external_galaxy=True,
+                  geometry_operators=None,geometry_start=None):
     """Conditional shared sky, finite galaxy, central source, outer nuisance.
 
     Target loss stays joint gr soft-L1. External blocks are single-band,
@@ -641,22 +650,37 @@ def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area
     has=template is not None
     ncomp=2 if has else 0
     base=6+ncomp
-    lo=np.r_[np.log([.0001,5.,.35]*2),[0.]*ncomp,[-np.inf]*(2*k)]
-    hi=np.r_[np.log([2.,120.,4.]*2),[100.]*ncomp,[np.inf]*(2*k)]
+    end=base+2*k
+    free=geometry_operators is not None
+    node=np.asarray(node,float)
+    if free and (len(geometry_operators)!=2 or not .25<node[2]<.95 or
+                 not include_external_galaxy or any("geometry_operators" not in t for t,_,_ in training)):
+        raise ValueError("Invalid joint geometry operators")
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.]*ncomp,[-np.inf]*(2*k),
+             [-15.,-15.,.25,-90.] if free else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.]*ncomp,[np.inf]*(2*k),
+             [15.,15.,.95,90.] if free else []]
+    def geometry(z):
+        return np.array([node[0]+z[end],node[1]+z[end+1],z[end+2],node[3]+z[end+3]]) if free else node
     coeff=np.zeros((2,k))
     for j,(t,m,sig) in enumerate(training):
         coeff[j]=np.linalg.lstsq(t["design"][m,:k],t["data"][m],rcond=None)[0]/units[j]
     def parts(z):
         p=np.exp(z[:6].reshape(2,3))
-        c=z[base:].reshape(2,k)*units[:,None]
-        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        c=z[base:end].reshape(2,k)*units[:,None]
+        gn=geometry(z)
+        gal=np.column_stack([variable_geometry_prediction(geometry_operators[j],p[j],gn) if free else
+                             response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
         comp=template*z[6:base] if has else np.zeros_like(gal)
         bg=X@c.T
         res=data-gal-comp-bg
         nuisance=np.zeros_like(res);nuisance[profile]=np.maximum(res[profile],0.)
         ext=[]
         for j,(t,m,sig) in enumerate(training):
-            g=t["response"]@sersic_intensity(t["nodes"],*p[j]) if include_external_galaxy else np.zeros(len(t["data"]))
+            if free:
+                g=np.concatenate([variable_geometry_prediction(op,p[j],gn) for op in t["geometry_operators"]])
+            else:
+                g=t["response"]@sersic_intensity(t["nodes"],*p[j]) if include_external_galaxy else np.zeros(len(t["data"]))
             b=t["design"][:,:k]@c[j]
             ext.append((g,b,t["data"]-g-b))
         return p,c,gal,comp,bg,nuisance,res-nuisance,ext
@@ -667,10 +691,23 @@ def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area
             v.append(transformed(-r[m],sig[m],2*sig[m]))
         return np.concatenate(v)
     trials=[]
-    for a0 in ((.1,5.,20.) if has else (0.,)):
-        z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel()]
-        trials.append(least_squares(objective,z0,bounds=(lo,hi),max_nfev=300,
-                                    ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    if free:
+        g0=np.array([0.,0.,node[2],0.])
+        if geometry_start is None:
+            g1=np.array([3.,-3.,max(.3,node[2]-.07),12.])
+        else:
+            gn=np.asarray(geometry_start,float)
+            g1=np.array([gn[0]-node[0],gn[1]-node[1],gn[2],(gn[3]-node[3]+90)%180-90])
+        for a0,shift in ((5.,g0),(5.,g1)):
+            z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel(),shift]
+            z0=np.minimum(np.maximum(z0,lo+1e-8),hi-1e-8)
+            trials.append(least_squares(objective,z0,bounds=(lo,hi),x_scale="jac",max_nfev=300,
+                                        ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    else:
+        for a0 in ((.1,5.,20.) if has else (0.,)):
+            z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel()]
+            trials.append(least_squares(objective,z0,bounds=(lo,hi),max_nfev=300,
+                                        ftol=1e-8,xtol=1e-8,gtol=1e-8))
     f=min(trials,key=lambda v:v.cost)
     p,c,gal,comp,bg,nuisance,res,ext=parts(f.x)
     norm=np.linalg.norm(f.jac,axis=0)
@@ -678,8 +715,10 @@ def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area
     singular=np.linalg.svd(J,compute_uv=False)
     rank=int(np.linalg.matrix_rank(J))
     boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5) or
-                  (has and np.any(100-f.x[6:base]<1e-5)))
-    flux=np.array([total(*v,node[2],area) for v in p])
+                  (has and np.any(100-f.x[6:base]<1e-5)) or
+                  (free and np.any((np.minimum(f.x[end:]-lo[end:],hi[end:]-f.x[end:])<1e-5)|(f.active_mask[end:]!=0))))
+    gn=geometry(f.x)
+    flux=np.array([total(*v,gn[2],area) for v in p])
     obs=counts@data
     sums=[counts@v for v in (gal,comp,bg,nuisance,res)]
     np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
@@ -694,7 +733,7 @@ def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area
                          test_mae=float(np.mean(abs(r[test]))) if test.any() else None,
                          test_signed_mean=float(np.mean(r[test])) if test.any() else None,
                          test_standardized_rms=float(np.sqrt(np.mean((r[test]/sig[test])**2))) if test.any() else None)
-    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
+    result=dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
                 success=bool(f.success),boundary=boundary,jacobian_rank=rank,n_parameters=len(f.x),
                 scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
                 scaled_singular_values=singular,parameters=p,sky_coefficients_nMgy_pix=c,
@@ -705,6 +744,12 @@ def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area
                 sky_support_nMgy=sums[2],nuisance_support_nMgy=sums[3],residual_signed_nMgy=sums[4],
                 target_sky_mean_nMgy_pix=bg,target_galaxy_mean_nMgy_pix=gal,target_compact_mean_nMgy_pix=comp,
                 target_nuisance_mean_nMgy_pix=nuisance,target_residual_nMgy_pix=res,external=ext_rows)
+    if free:
+        result.update(geometry_node=gn,
+                      geometry_delta=[gn[0]-node[0],gn[1]-node[1],gn[2]-node[2],(gn[3]-node[3]+90)%180-90],
+                      all_start_success=[bool(v.success) for v in trials],nfev=f.nfev,
+                      active_or_near_bounds=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0))
+    return result
 
 
 def sky07_self_test():
@@ -978,6 +1023,129 @@ def run_geom08(out,previous,scene,groups,counts,core,nodes,response,data,formal,
                independent_validation=False)
 
 
+# GEOM-08c: release geometry and residual sky simultaneously.
+GEOM08A_SHA="b6c1fef87188d3095c743cf5f4a2d6635d3cdc6a27e3b88dad072160c1ff23c8"
+GEOM08B_SHA="49a09cbbd59767ec5a04dfe490b8005f64798d8899e63449b63b6245c0c4a39d"
+
+
+def geom08c_self_test():
+    yy,xx=np.indices((91,93),dtype=float)
+    e=(xx-46)*1.5;n=(yy-45)*1.5
+    rr=np.hypot(e,n)
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    true=np.array([1.3,-.9,.61,33.]);node=np.array([0.,0.,.7,20.])
+    p=np.array([[.018,12.,.7],[.032,12.,.7]])
+    use=rr<22
+    _,groups,counts=make_groups(use,use,np.zeros_like(use),(0,0))
+    op=native_geometry_adjoint(groups,counts,k,e,n)
+    gal=np.column_stack([variable_geometry_prediction(op,v,true) for v in p])
+    X=np.column_stack((np.ones(len(counts)),group_mean(e,groups,counts)/100.,group_mean(n,groups,counts)/100.))
+    c=np.array([[.0002,.00003,-.00004],[-.0001,.00004,.00005]])
+    safe=(rr>38)&(rr<58)
+    # Use small exact 4px groups for the sky, not a few coarse 64px groups.
+    _,sg,scount=make_groups(safe,safe,np.zeros_like(safe),(0,0))
+    sop=native_geometry_adjoint(sg,scount,k,e,n)
+    E=np.column_stack((np.ones(len(scount)),group_mean(e,sg,scount)/100.,group_mean(n,sg,scount)/100.))
+    quad=(E[:,1]>=0).astype(int)+2*(E[:,2]>=0).astype(int)
+    sky={}
+    for j,b in enumerate(FIT_BANDS):
+        sky[b]=dict(data=variable_geometry_prediction(sop,p[j],true)+E@c[j],
+                    variance=np.full(len(E),1e-10),design=E,quadrant=quad,
+                    full_target_hull=True,geometry_operators=[sop])
+    fit=joint_sky_fit(gal+X@c.T,np.full_like(gal,.0005),None,None,None,p,counts,
+                      np.zeros(len(counts),bool),node,1.5**2,X,sky,np.full(2,.0005),
+                      "plane",np.zeros(len(counts),bool),geometry_operators=[op,op])
+    if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+        raise RuntimeError("Synthetic joint geometry/sky blocked")
+    np.testing.assert_allclose(fit["geometry_node"],true,rtol=1e-4,atol=1e-4)
+    np.testing.assert_allclose(fit["parameters"],p,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(fit["sky_coefficients_nMgy_pix"],c,rtol=1e-4,atol=1e-9)
+    return True
+
+
+def run_geom08c(out,previous,geom,scene,root,sc,kernels,node,entries,groups,counts,core,nodes,response,
+                 data,formal,scales,area,east,north,noise):
+    for old in (previous,geom,scene):
+        if out["support_sha256"]!=old["support_sha256"] or out["candidate_source"]!=old["candidate_source"]:
+            raise ValueError("Frozen joint geometry identity differs")
+        for key in ("group_keys","counts"):
+            np.testing.assert_array_equal(out[key],old[key])
+        for key,value in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+            np.testing.assert_allclose(value,old[key],rtol=1e-10,atol=1e-12)
+        for key,value in scales.items():
+            np.testing.assert_allclose(value,old["scales"][key],rtol=1e-10,atol=1e-12)
+    out["geom08c_self_test_pass"]=geom08c_self_test()
+    ops=[native_geometry_adjoint(groups,counts,kernels[b],east,north) for b in FIT_BANDS]
+    sky=sky_native_blocks(root,sc,kernels,node,entries,geometry_operators=True)
+    X=np.column_stack((np.ones(len(counts)),group_mean(east,groups,counts)/100.,group_mean(north,groups,counts)/100.))
+    np.testing.assert_allclose(X,previous["sky07_target_design"],rtol=1e-10,atol=1e-12)
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    for b in FIT_BANDS:
+        t=sky[b];old=previous["sky07_external"][b]
+        if len(t["records"])!=len(old["records"]) or t["full_target_hull"]!=old["full_target_hull"]:
+            raise ValueError("External sky census differs")
+        for a,r in zip(t["records"],old["records"]):
+            for key in ("brick","tile_x_pix","tile_y_pix","quadrant","n"):
+                if a[key]!=r[key]:
+                    raise ValueError("External group identity differs")
+            for key in ("x_pix","y_pix","mean_nMgy_pix","median_nMgy_pix","design"):
+                np.testing.assert_allclose(a[key],r[key],rtol=1e-10,atol=1e-12)
+        for key in ("variance","data","design","quadrant"):
+            np.testing.assert_allclose(t[key],old[key],rtol=1e-10,atol=1e-12)
+    out["sky07_external"]={b:{k:v for k,v in t.items() if k not in ("response","nodes","geometry_operators")} for b,t in sky.items()}
+    out["sky07_target_design"]=X
+    out["compact_response"].update({k:np.asarray(previous["compact_response"][k]) for k in ("elliptical_exp","elliptical_dev")})
+    results={}
+    for key,rows in previous["sky07_fits"].items():
+        name,prof,degree=key.split(":")
+        mask=profile if prof=="outer_profile" else np.zeros(len(counts),bool)
+        template=out["compact_response"][name]
+        for old in (geom,scene):
+            np.testing.assert_allclose(template,old["compact_response"][name],rtol=1e-10,atol=1e-12)
+        # Compare all full recipes; held-out quadrants for the two DEV
+        # outer-profile background models only, fixed before running.
+        tags=["full"]+([str(q) for q in range(4)] if name=="elliptical_dev" and prof=="outer_profile" else [])
+        results[key]={}
+        for tag in tags:
+            old=rows[tag]
+            if old["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                raise ValueError("Archived fixed geometry reference blocked")
+            p=np.asarray(old["parameters"])
+            for j,b in enumerate(FIT_BANDS):
+                new=variable_geometry_prediction(ops[j],p[j],node)
+                np.testing.assert_allclose(new,np.asarray(old["target_galaxy_mean_nMgy_pix"])[:,j],rtol=1e-10,atol=1e-12)
+                new=np.concatenate([variable_geometry_prediction(op,p[j],node) for op in sky[b]["geometry_operators"]])
+                np.testing.assert_allclose(new,old["external"][b]["galaxy_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+            # Heldout fits use only their own fixed-geometry training fit,
+            # never the full-data geometry estimate as a starting point.
+            gs=geom["geom08_fits"][key]["free"]["geometry_node"] if tag=="full" else None
+            fit=joint_sky_fit(data,scales["coherent_floor"],response,nodes,template,p,counts,core,node,area,
+                               X,sky,noise,degree,mask,omit=None if tag=="full" else int(tag),
+                               geometry_operators=ops,geometry_start=gs)
+            rec=dict(fit=fit,reference_fixed_geometry_objective=old["objective"])
+            results[key][tag]=rec
+            if fit["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                dm=np.asarray(fit["galaxy_AB"])-old["galaxy_AB"]
+                rec.update(delta_magnitude_vs_fixed_geometry=dm,delta_color_gr_vs_fixed_geometry=float(dm[0]-dm[1]),
+                           delta_sky_coefficients_vs_fixed_geometry=np.asarray(fit["sky_coefficients_nMgy_pix"])-old["sky_coefficients_nMgy_pix"],
+                           delta_objective_vs_fixed_geometry=fit["objective"]-old["objective"])
+                if tag=="full":
+                    gf=geom["geom08_fits"][key]["free"]
+                    rec["delta_magnitude_vs_fixed_sky"]=np.asarray(fit["galaxy_AB"])-gf["galaxy_AB"]
+                    dg=np.asarray(fit["geometry_node"])-gf["geometry_node"];dg[3]=(dg[3]+90)%180-90
+                    rec["delta_geometry_vs_fixed_sky"]=dg
+                else:
+                    rec["heldout_test_mae_change"]={b:fit["external"][b]["test_mae"]-old["external"][b]["test_mae"] for b in FIT_BANDS}
+            print("GEOM-08c",key,tag,fit["status"],flush=True)
+    if len(results)!=8 or sum(map(len,results.values()))!=16:
+        raise ValueError("Joint geometry census differs")
+    out.update(geom08c_status="DIAGNOSTIC_NOT_ADOPTED",geom08c_response_replay_pass=True,
+               geom08c_fits=results,n_geom08c_attempts=16,geom08c_reference_node=node,
+               geom08c_policy="Frozen P7a target support, 06e finite EXP/DEV, 07a external native sky measurements and conditional losses/scales. Geometry-independent adjoints for target and both external bricks; joint shared gr centroid/q/PA, diffuse parameters, compact amplitude and constant/plane sky. Eight full recipes, two DEV outer-profile recipes with four omitted external quadrants each. Same bounds as 08a, two geometry starts; heldout starts use only corresponding 07a training fit and fixed perturbation. No remasking, cross-brick offset, independent calibration or adopted photometry.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -992,8 +1160,13 @@ def main():
     p.add_argument("--target-scene-report",type=Path,help="SKY-07a frozen SCENE-06e")
     p.add_argument("--joint-sky-report",type=Path,help="GEOM-08a frozen SKY-07a")
     p.add_argument("--sky-recovery-report",type=Path,help="GEOM-08a frozen SKY-07b")
+    p.add_argument("--free-geometry-report",type=Path,help="GEOM-08c frozen GEOM-08a")
+    p.add_argument("--geometry-recovery-report",type=Path,help="GEOM-08c frozen GEOM-08b")
     a=p.parse_args()
+    joint_geom=a.free_geometry_report is not None
     geom_run=a.joint_sky_report is not None
+    if joint_geom!=(a.geometry_recovery_report is not None) or (joint_geom and not geom_run):
+        raise ValueError("GEOM-08c requires GEOM-08a/b and SKY-07a/b parents")
     if geom_run!=(a.sky_recovery_report is not None):
         raise ValueError("Both GEOM-08a reports required together")
     sky_run=a.target_scene_report is not None
@@ -1112,6 +1285,19 @@ def main():
                 any(q["git_dirty"] or q["science_adopted"] or q["covariance_calibrated"] or not q["originals_unchanged"] or
                     tuple(q["target"])!=TARGET or (q["release"],q["region"])!=(RELEASE,REGION) for q in (geom_previous,recovery))):
             raise ValueError("Unexpected GEOM-08a lineage")
+    if joint_geom:
+        if sha(a.free_geometry_report)!=GEOM08A_SHA or sha(a.geometry_recovery_report)!=GEOM08B_SHA:
+            raise ValueError("Frozen GEOM-08c parents differ")
+        free_geometry=read(a.free_geometry_report,"joint-scene.json")
+        geom_recovery=read(a.geometry_recovery_report,"robust-scale.json")
+        if (free_geometry["git_commit"]!="a6e393f8e6634cc40e27e454d25e3b9df2dc3958" or
+                free_geometry["parent_sha256"]!=dict(geom_previous["parent_sha256"],joint_sky=JOINT_SKY_PARENT_SHA,sky_recovery=SKY_RECOVERY_PARENT_SHA) or
+                free_geometry["n_geom08_attempts"]!=16 or not free_geometry["geom08_self_test_pass"] or not free_geometry["geom08_baseline_response_pass"] or
+                geom_recovery["git_commit"]!="e2fbf2824b657c9da18f78325210d4097f1b01a9" or
+                geom_recovery["parent_sha256"]!=dict(recovery["parent_sha256"],sky_recovery=SKY_RECOVERY_PARENT_SHA,free_geometry=GEOM08A_SHA) or
+                geom_recovery["n_geom_recovery_attempts"]!=144 or not geom_recovery["geom_recovery_self_test_pass"] or
+                any(q["git_dirty"] or q["science_adopted"] or q["covariance_calibrated"] or not q["originals_unchanged"] for q in (free_geometry,geom_recovery))):
+            raise ValueError("Unexpected GEOM-08c lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -1190,7 +1376,13 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if geom_run:
+    if joint_geom:
+        out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA,
+                                   target_scene=TARGET_SCENE_SHA,joint_sky=JOINT_SKY_PARENT_SHA,sky_recovery=SKY_RECOVERY_PARENT_SHA,
+                                   free_geometry=GEOM08A_SHA,geometry_recovery=GEOM08B_SHA)
+        run_geom08c(out,geom_previous,free_geometry,sky_previous,root,sc,kernels,node,entries,groups,counts,core,nodes,response,
+                    data,formal,scales,area,east,north,noise)
+    elif geom_run:
         out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA,
                                    target_scene=TARGET_SCENE_SHA,joint_sky=JOINT_SKY_PARENT_SHA,sky_recovery=SKY_RECOVERY_PARENT_SHA)
         run_geom08(out,geom_previous,sky_previous,groups,counts,core,nodes,response,data,formal,scales,node,area,east,north,kernels)
@@ -1238,7 +1430,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
