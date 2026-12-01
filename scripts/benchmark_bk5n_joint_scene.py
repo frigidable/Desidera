@@ -1860,7 +1860,7 @@ def total10a_self_test():
 
 
 def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,north,rad,use,union,fine,
-                 images,ivars,kernels,source,xy,jac):
+                 images,ivars,kernels,source,xy,jac,*,restore=False):
     for old in (prior,isophotes,scene):
         for key in ("support_sha256","candidate_source","group_keys","counts"):
             np.testing.assert_equal(out[key],old[key])
@@ -1877,6 +1877,9 @@ def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,nor
     np.testing.assert_allclose(m["formal_cumulative_variance_nMgy2"][-1],(counts**2)@np.asarray(out["formal_mean_variance"]),rtol=1e-10,atol=1e-9)
     np.testing.assert_equal(m["cumulative_counts"][-1],out["observed_pixels"])
     results={}
+    restoration={}
+    if restore:
+        out["total10c_self_test_pass"]=total10c_self_test()
     for name,n in (("elliptical_exp",1.),("elliptical_dev",4.)):
         key=name+":outer_profile:constant"
         archived=prior["flexible09_fits"][key]
@@ -1895,9 +1898,14 @@ def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,nor
         models={"sersic":old["fits"]["full"]}
         models.update({k:v["full"] for k,v in archived["recipes"].items()})
         rows={}
+        restoration[key]={}
+        if restore:
+            donor_geometry=restoration_geometry(rad,east,north,g,area)
         for label,fit in models.items():
             if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":
                 rows[label]=dict(status="BLOCKED_PARENT_FIT")
+                if restore:
+                    restoration[key][label]=dict(status="BLOCKED_PARENT_FIT")
                 continue
             if label=="sersic":
                 profiles=[sersic_intensity(nodes,*p) for p in fit["parameters"]]
@@ -1924,6 +1932,12 @@ def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,nor
                              fixed_sky_nMgy_pix=sky,compact_flux_nMgy=fit["compact_flux_nMgy"],
                              intrinsic_model_enclosed_flux_at_own_geometry_nMgy=intrinsic,
                              supports=values)
+            if restore:
+                corrected=np.stack([images[b]-sky[j]-compact[j] for j,b in enumerate(FIT_BANDS)],axis=-1)
+                model=np.stack(galaxy,axis=-1)
+                restoration[key][label]=dict(status="DIAGNOSTIC_NOT_ADOPTED",geometry_node=g,
+                    supports={k:restore_aperture(donor_geometry,v,use,corrected,model,values[k])
+                              for k,v in supports.items()})
         results[key]=rows
     if sum(map(len,results.values()))!=14:
         raise ValueError("Unexpected aperture model census")
@@ -1932,6 +1946,10 @@ def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,nor
                total10a_measurements=measurements,total10a_model_comparisons=results,n_total10a_models=14,
                total10a_policy="Frozen P4 a<75 native pixel-center apertures in common original reference geometry, identical gr pixels. All, outer-catalogue complement (retain fine core), and full catalogue complement; no missing flux restored. Direct signed ring/cumulative flux and independent-pixel formal IVAR covariance only. Compare two central morphologies, each prior single Sersic and six flexible full profiles with fixed fitted constant sky and compact flux; replay pixel models into native group means. No pixel allocation/subtraction of profiled nuisance; corrected measurement remains contaminated. Compare convolved model on identical support; intrinsic curves in each model's own geometry stored separately, not direct aperture flux. No asymptotic estimate, calibrated S/N, covariance or science adoption.",
                independent_validation=False)
+    if restore:
+        out.update(total10c_status="DIAGNOSTIC_NOT_ADOPTED",total10c_restoration=restoration,
+            n_total10c_models=sum(map(len,restoration.values())),
+            total10c_policy="Full geometric P4 pixel-center a<75 aperture. Distinguish invalid/Gaia-masked support from deliberately excluded catalogue strata. Keep signed sky/compact-corrected donor pixels unchanged; no group nuisance allocated. Fill by finite PSF diffuse model, direct unweighted 2.5 arcsec isophotal-bin donor mean (>=32 donors, >=30% bin coverage, >=4 occupied octants), or nearest native 180-degree reflection about fitted galaxy center (distance <=0.8 native pixel scale, donor must be retained). For the latter two, unresolved pixels explicitly fall back to the same diffuse model, with distinct flux/count accounting and pure-method completeness. Donor geometry is fitted model geometry, aperture geometry frozen P4. Compare all 14 archived models and three supports, no refitting, no input mutation, no new IVAR for filled pixels, no independent validation, calibrated covariance, membership or asymptotic total. Restoration is a conditional diagnostic, not adopted.")
 
 
 # TOTAL-10b: conditional influence and exact aperture/fit-data overlap.
@@ -2159,6 +2177,152 @@ def run_total10b(out,receipt,isophotes,scene,root,sc,entries,groups,counts,core,
                independent_validation=False)
 
 
+# TOTAL-10c: explicit conditional missing-light restoration, no data imputation.
+TOTAL10B_SHA="80b511b4fcf0c5603402aa3edfeb76acd580cdd2015d0c67419c13d81aec0313"
+RESTORATION_BIN_ARCSEC=2.5
+RESTORATION_METHODS=("model","isophote_then_model","symmetry_then_model")
+
+
+def restoration_geometry(rad,east,north,node,area):
+    """Fixed aperture, model-specific radial donor bins and reflection map."""
+    from scipy.spatial import cKDTree
+    geom=rad<TOTAL_EDGES[-1]
+    if not geom.any() or np.any(geom[0]) or np.any(geom[-1]) or np.any(geom[:,0]) or np.any(geom[:,-1]):
+        raise ValueError("Restoration aperture touches crop boundary")
+    r, _=ellipse(east,north,node)
+    # Octants in tangent plane about the same fitted center. This is a
+    # coverage check, not an assumption that isophotes are circular.
+    phi=np.mod(np.arctan2(north-node[1],east-node[0]),2*np.pi)
+    octant=np.minimum(7,np.floor(phi/(np.pi/4.)).astype(int))
+    ix=np.flatnonzero(geom)
+    xy=np.column_stack((east.ravel()[ix],north.ravel()[ix]))
+    dist,nearest=cKDTree(xy).query(2*np.asarray(node[:2])-xy,k=1)
+    reflection=np.full(rad.size,-1,int)
+    ok=dist<=.8*np.sqrt(area)
+    reflection[ix[ok]]=ix[nearest[ok]]
+    bins=np.floor(r/RESTORATION_BIN_ARCSEC).astype(int)
+    return dict(geom=geom,ring=np.searchsorted(TOTAL_EDGES,rad,side="right")-1,
+                bins=bins,octant=octant,reflection=reflection.reshape(rad.shape))
+
+
+def restore_aperture(geometry,keep,original_use,corrected,model,archived):
+    """Integrate observed and reconstructed light separately.
+
+    Do not overwrite any FITS pixel, assign IVAR, or use excluded pixel
+    values as donors. A failed donor gate is explicit model fallback.
+    """
+    geom=geometry["geom"];ring=geometry["ring"];bins=geometry["bins"]
+    keep=np.asarray(keep,bool);original_use=np.asarray(original_use,bool)
+    if (keep.shape!=geom.shape or corrected.shape!=geom.shape+(2,) or model.shape!=corrected.shape
+            or np.any(keep&~original_use) or np.any(original_use&~geom)
+            or not np.isfinite(corrected[keep]).all() or not np.isfinite(model[geom]).all()):
+        raise ValueError("Invalid restoration inputs")
+    k=len(TOTAL_EDGES)-1
+    def sums(values,mask):
+        return np.column_stack([np.bincount(ring[mask],weights=values[...,j][mask],minlength=k)
+                                for j in range(2)])
+    def census(mask):
+        return np.bincount(ring[mask],minlength=k)
+    missing=geom&~keep
+    invalid=geom&~original_use
+    catalogue=original_use&~keep
+    observed=sums(corrected,keep)
+    np.testing.assert_allclose(observed,archived["corrected_ring_flux_nMgy"],rtol=1e-10,atol=1e-9)
+    np.testing.assert_allclose(sums(model,keep),archived["model_diffuse_ring_flux_nMgy"],rtol=1e-10,atol=1e-9)
+    np.testing.assert_array_equal(census(keep)+census(invalid)+census(catalogue),census(geom))
+    nb=int(bins[geom].max())+1
+    n_geom=np.bincount(bins[geom],minlength=nb)
+    n_donor=np.bincount(bins[keep],minlength=nb)
+    oc=np.bincount(8*bins[keep]+geometry["octant"][keep],minlength=8*nb).reshape(nb,8)
+    coverage=np.divide(n_donor,n_geom,out=np.zeros(nb),where=n_geom>0)
+    good=(n_donor>=32)&(coverage>=.30)&((oc>0).sum(axis=1)>=4)
+    means=np.column_stack([np.divide(np.bincount(bins[keep],weights=corrected[...,j][keep],minlength=nb),
+                                    n_donor,out=np.zeros(nb),where=n_donor>0) for j in range(2)])
+    # Outside geom bins may exceed nb; never index them.
+    iso=np.zeros_like(keep)
+    iso[missing]=good[bins[missing]]
+    ip=np.zeros_like(corrected)
+    ip[iso]=means[bins[iso]]
+    ref=geometry["reflection"]
+    sym=np.zeros_like(keep)
+    eligible=missing&(ref>=0)
+    sym[eligible]=keep.ravel()[ref[eligible]]
+    sp=np.zeros_like(corrected)
+    sp[sym]=corrected.reshape(-1,2)[ref[sym]]
+    result={}
+    for name,donor,values in (("model",np.zeros_like(keep),np.zeros_like(corrected)),
+                              ("isophote_then_model",iso,ip),("symmetry_then_model",sym,sp)):
+        fallback=missing&~donor
+        nf=census(fallback);nd=census(donor)
+        np.testing.assert_array_equal(nf+nd,census(missing))
+        filled_data=sums(values,donor)
+        filled_model=sums(model,fallback)
+        filled=filled_data+filled_model
+        restored=observed+filled
+        cum=np.cumsum(restored,axis=0)
+        frac=np.divide(np.cumsum(filled,axis=0),cum,out=np.zeros_like(cum),where=cum!=0)
+        # Fraction is signed and undefined for zero total; no clipping.
+        fractions=[[float(frac[i,j]) if cum[i,j]!=0 else None for j in range(2)] for i in range(k)]
+        mags=[[float(22.5-2.5*np.log10(x)) if x>0 else None for x in v] for v in cum]
+        colors=[float(-2.5*np.log10(v[0]/v[1])) if np.all(v>0) else None for v in cum]
+        pure=np.cumsum(observed+filled_data,axis=0)
+        pure_values=[[float(x) for x in pure[i]] if np.sum(nf[:i+1])==0 else None for i in range(k)]
+        # Separately audit each physical category of missing support.
+        categories={}
+        for label,mask in (("original_excluded",invalid),("catalogue_excluded",catalogue)):
+            categories[label]=dict(donor_ring_counts=census(mask&donor),
+                model_ring_counts=census(mask&fallback),
+                donor_ring_flux_nMgy=sums(values,mask&donor),
+                model_ring_flux_nMgy=sums(model,mask&fallback))
+        np.testing.assert_allclose(sum(np.asarray(v["donor_ring_flux_nMgy"])+v["model_ring_flux_nMgy"] for v in categories.values()),filled,atol=1e-9,rtol=1e-10)
+        result[name]=dict(observed_ring_flux_nMgy=observed,donor_ring_counts=nd,model_ring_counts=nf,
+            donor_ring_flux_nMgy=filled_data,model_ring_flux_nMgy=filled_model,
+            restored_ring_flux_nMgy=restored,restored_cumulative_flux_nMgy=cum,
+            restored_cumulative_AB=mags,restored_cumulative_color_gr=colors,
+            signed_restored_light_fraction=fractions,pure_donor_cumulative_flux_nMgy=pure_values,
+            pure_donor_complete=bool(not fallback.any()),missing_categories=categories)
+    return dict(geometric_ring_counts=census(geom),observed_ring_counts=census(keep),
+                original_excluded_ring_counts=census(invalid),catalogue_excluded_ring_counts=census(catalogue),
+                model_full_ring_flux_nMgy=sums(model,geom),
+                isophote_diagnostics=dict(bin_width_arcsec=RESTORATION_BIN_ARCSEC,
+                    geometric_count=n_geom,donor_count=n_donor,donor_octant_count=(oc>0).sum(axis=1),
+                    coverage=coverage,passed=good,donor_mean_nMgy_pix=means),
+                methods=result)
+
+
+def total10c_self_test():
+    yy,xx=np.indices((181,181),dtype=float)
+    e=xx-90.;n=yy-90.;rad=np.hypot(e,n)
+    node=np.array([0.,0.,1.,0.])
+    geom=rad<75.
+    original=geom&~((e>20)&(e<24)&(n>0)&(n<10))
+    keep=original&~((e>8)&(e<18)&(n>5)&(n<15))
+    # Exactly constant light in each donor bin, including a signed band;
+    # all reflected donors have the exact same radial intensity.
+    model=np.stack((.01+np.floor(rad/2.5)*.0001,-.002+rad*0),axis=-1)
+    corrected=model.copy()
+    corrected[~keep]=np.nan
+    geometry=restoration_geometry(rad,e,n,node,1.)
+    def sums(values):
+        return np.column_stack([np.bincount(geometry["ring"][keep],weights=values[...,j][keep],minlength=8) for j in range(2)])
+    a=dict(corrected_ring_flux_nMgy=sums(corrected),model_diffuse_ring_flux_nMgy=sums(model))
+    out=restore_aperture(geometry,keep,original,corrected,model,a)
+    for name,v in out["methods"].items():
+        np.testing.assert_allclose(v["restored_cumulative_flux_nMgy"][-1],model[geom].sum(axis=0),rtol=1e-10,atol=1e-9)
+        assert v["restored_cumulative_color_gr"][-1] is None
+        if name!="model":
+            assert np.sum(v["donor_ring_counts"])>0
+    # A fully covered symmetric mask pair deliberately removes donors;
+    # fallback must remain explicit rather than using masked measurements.
+    more=keep&~((e< -8)&(e> -18)&(n< -5)&(n> -15))
+    corrected[~more]=np.nan
+    keep=more
+    a=dict(corrected_ring_flux_nMgy=sums(corrected),model_diffuse_ring_flux_nMgy=sums(model))
+    out=restore_aperture(geometry,keep,original,corrected,model,a)
+    assert np.sum(out["methods"]["symmetry_then_model"]["model_ring_counts"])>0
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -2180,8 +2344,12 @@ def main():
     p.add_argument("--isophote-report",type=Path,help="STRUCT-09c frozen STRUCT-09b")
     p.add_argument("--flexible-profile-report",type=Path,help="TOTAL-10a frozen STRUCT-09c")
     p.add_argument("--native-aperture-report",type=Path,help="TOTAL-10b frozen TOTAL-10a")
+    p.add_argument("--aperture-covariance-report",type=Path,help="TOTAL-10c frozen TOTAL-10b")
     a=p.parse_args()
+    restoration_run=a.aperture_covariance_report is not None
     covariance_run=a.native_aperture_report is not None
+    if restoration_run and not covariance_run:
+        raise ValueError("TOTAL-10c requires TOTAL-10a/b parents")
     total_run=a.flexible_profile_report is not None
     if covariance_run and not total_run:
         raise ValueError("TOTAL-10b requires TOTAL-10a parents")
@@ -2382,6 +2550,18 @@ def main():
                 aperture_previous["science_adopted"] or aperture_previous["geometry_adopted"] or aperture_previous["covariance_calibrated"] or
                 not aperture_previous["total10a_self_test_pass"] or aperture_previous["n_total10a_models"]!=14):
             raise ValueError("Unexpected TOTAL-10b lineage")
+    if restoration_run:
+        if sha(a.aperture_covariance_report)!=TOTAL10B_SHA:
+            raise ValueError("Frozen TOTAL-10b differs")
+        restoration_previous=read(a.aperture_covariance_report,"joint-scene.json")
+        if (restoration_previous["git_commit"]!="c910fc0ae788ec8cf2e5b128c25328530899b326" or
+                restoration_previous["parent_sha256"]!=dict(aperture_previous["parent_sha256"],native_apertures=TOTAL10A_SHA) or
+                restoration_previous["git_dirty"] or not restoration_previous["originals_unchanged"] or
+                restoration_previous["science_adopted"] or restoration_previous["geometry_adopted"] or restoration_previous["covariance_calibrated"] or
+                not restoration_previous["total10b_self_test_pass"] or
+                len(restoration_previous["total10b_fits"])!=2 or
+                any(q["score_response"]["status"]!="CONDITIONAL_SCORE_RESPONSE" for q in restoration_previous["total10b_fits"].values())):
+            raise ValueError("Unexpected TOTAL-10c lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -2460,7 +2640,20 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if covariance_run:
+    if restoration_run:
+        out["parent_sha256"].update(restoration_previous["parent_sha256"],aperture_covariance=TOTAL10B_SHA)
+        ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
+                                 np.array([cy,cy,cy-.5,cy+.5])+y0,0)
+        e_j,n_j=offsets(ra_j,dec_j)
+        jac=np.array([[e_j[1]-e_j[0],e_j[3]-e_j[2]],[n_j[1]-n_j[0],n_j[3]-n_j[2]]])
+        run_total10a(out,total_previous,flexible_previous,sky_previous,groups,counts,core,node,area,east,north,rad,use,union,fine,
+                     images,ivars,kernels,source,(cx,cy),jac,restore=True)
+        for key in ("support_sha256","group_keys","counts","raw_mean_nMgy_pix","formal_mean_variance","compact_response","scales","skies"):
+            np.testing.assert_equal(clean(out[key]),restoration_previous[key])
+        for key in ("total10a_measurements","total10a_model_comparisons"):
+            np.testing.assert_equal(clean(out[key]),aperture_previous[key])
+        out["total10c_aperture_replay_pass"]=True
+    elif covariance_run:
         out["parent_sha256"].update(aperture_previous["parent_sha256"],native_apertures=TOTAL10A_SHA)
         ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
                                  np.array([cy,cy,cy-.5,cy+.5])+y0,0)
@@ -2542,7 +2735,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="total-10c-mask-restoration" if restoration_run else "total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
