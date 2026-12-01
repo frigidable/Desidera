@@ -1642,8 +1642,9 @@ def flexible_profile_fit(data,sigma,target,template,counts,profile,external,nois
                           signed_flux_nMgy=counts[m]@r[m] if m.any() else None)
     enclosed=flexible_enclosed(intensity,node[2],area)
     # Never form magnitudes/colours from nonpositive signed estimates.
-    color=[float(-2.5*np.log10(g/r)) if g>0 and r>0 else None for g,r in intensity]
-    mu=[[float(22.5-2.5*np.log10(v/area)) if v>0 else None for v in row] for row in intensity]
+    # Numerical floor only, not a significance or calibrated S/N gate.
+    color=[float(-2.5*np.log10(g/r)) if g>1e-10 and r>1e-10 else None for g,r in intensity]
+    mu=[[float(22.5-2.5*np.log10(v/area)) if v>1e-10 else None for v in row] for row in intensity]
     return dict(status=status,success=bool(f.success),nfev=f.nfev,mode=mode,taper_radius_arcsec=taper,
                 knot_radius_arcsec=PROFILE_KNOTS,intensity_nMgy_pix=intensity,
                 surface_brightness_AB_mag_arcsec2=mu,color_gr=color,
@@ -1760,6 +1761,179 @@ def run_flexible09(out,prior,radial_prior,scene,root,sc,kernels,node,entries,gro
                independent_validation=False)
 
 
+# TOTAL-10a: matched observed-only native ring and aperture sums.
+FLEXIBLE09_SHA="ff39e060de65ba7eefb1df93855d489757d9627065eeec83a8d5876b9c45f15e"
+TOTAL_EDGES=np.array([0.,5.,10.,20.,30.,40.,50.,60.,75.])
+
+
+def observed_aperture_sums(rad,keep,images,ivars,area):
+    """Signed native pixel-center apertures; no area restoration.
+
+    Covariance is ONLY independent-pixel formal IVAR, conditional on the
+    mask and geometry. No sky-fit or compact-fit error is included.
+    """
+    rad=np.asarray(rad,float);keep=np.asarray(keep,bool)
+    if rad.shape!=keep.shape or not np.isfinite(rad).all() or np.any(rad<0) or not np.isfinite(area) or area<=0:
+        raise ValueError("Invalid observed aperture geometry")
+    if np.any(keep&(rad>=TOTAL_EDGES[-1])):
+        raise ValueError("Observed aperture support extends past reference")
+    geom=rad<TOTAL_EDGES[-1]
+    if np.any(geom[0]) or np.any(geom[-1]) or np.any(geom[:,0]) or np.any(geom[:,-1]):
+        raise ValueError("Geometric aperture touches crop boundary")
+    ring=np.searchsorted(TOTAL_EDGES,rad,side="right")-1
+    k=len(TOTAL_EDGES)-1
+    n=np.bincount(ring[keep],minlength=k)
+    ng=np.bincount(ring[geom],minlength=k)
+    if np.any(ng<=0) or len(n)!=k or np.any(n>ng):
+        raise ValueError("Invalid aperture ring census")
+    sums=[];var=[]
+    for b in FIT_BANDS:
+        v=np.asarray(images[b]);iv=np.asarray(ivars[b])
+        if v.shape!=rad.shape or iv.shape!=rad.shape or not np.isfinite(v[keep]).all() or not np.isfinite(iv[keep]).all() or np.any(iv[keep]<=0):
+            raise ValueError("Invalid retained aperture pixels")
+        sums.append(np.bincount(ring[keep],weights=v[keep],minlength=k))
+        var.append(np.bincount(ring[keep],weights=1./iv[keep],minlength=k))
+    flux=np.array(sums).T;variance=np.array(var).T
+    cv=np.cumsum(variance,axis=0)
+    return dict(ring_counts=n,geometric_ring_counts=ng,ring_observed_area_arcsec2=n*area,
+                ring_coverage=n/ng,cumulative_counts=np.cumsum(n),
+                cumulative_coverage=np.cumsum(n)/np.cumsum(ng),
+                raw_ring_flux_nMgy=flux,raw_cumulative_flux_nMgy=np.cumsum(flux,axis=0),
+                formal_ring_variance_nMgy2=variance,formal_cumulative_variance_nMgy2=cv,
+                formal_cumulative_covariance_nMgy2={b:np.minimum.outer(cv[:,j],cv[:,j]) for j,b in enumerate(FIT_BANDS)})
+
+
+def aperture_model_sums(rad,keep,measurement,galaxy,compact,sky,area):
+    """Compare model predictions and measurements on identical pixels.
+
+    No positive nuisance component distributed inside a group; residual
+    therefore retains unmodeled source contamination and signed noise.
+    """
+    ring=np.searchsorted(TOTAL_EDGES,rad,side="right")-1
+    k=len(TOTAL_EDGES)-1
+    def sums(arr):
+        return np.column_stack([np.bincount(ring[keep],weights=v[keep],minlength=k) for v in arr])
+    n=measurement["ring_counts"]
+    g=sums(galaxy);p=sums(compact);bg=n[:,None]*sky
+    corrected=measurement["raw_ring_flux_nMgy"]-bg-p
+    residual=corrected-g
+    cum=np.cumsum(corrected,axis=0)
+    variance=measurement["formal_cumulative_variance_nMgy2"]
+    mean=np.divide(corrected,n[:,None],out=np.zeros_like(corrected),where=n[:,None]>0)
+    # Flux signs always retained; formal S/N is conditional white-only.
+    # No significance claims or surface-brightness extrapolation.
+    sn=np.divide(cum,np.sqrt(variance),out=np.zeros_like(cum),where=variance>0)
+    mag=[[float(22.5-2.5*np.log10(v)) if v>0 else None for v in row] for row in cum]
+    color=[float(-2.5*np.log10(v[0]/v[1])) if np.all(v>0) else None for v in cum]
+    mu=[[float(22.5-2.5*np.log10(v/area)) if n[i]>0 and v>0 else None for v in row]
+        for i,row in enumerate(mean)]
+    np.testing.assert_allclose(measurement["raw_ring_flux_nMgy"],corrected+bg+p,rtol=1e-10,atol=1e-9)
+    np.testing.assert_allclose(corrected,g+residual,rtol=1e-10,atol=1e-9)
+    return dict(sky_ring_flux_nMgy=bg,compact_ring_flux_nMgy=p,model_diffuse_ring_flux_nMgy=g,
+                corrected_ring_flux_nMgy=corrected,corrected_cumulative_flux_nMgy=cum,
+                model_diffuse_cumulative_flux_nMgy=np.cumsum(g,axis=0),
+                signed_residual_ring_flux_nMgy=residual,signed_residual_cumulative_flux_nMgy=np.cumsum(residual,axis=0),
+                conditional_corrected_aperture_AB=mag,conditional_corrected_aperture_color_gr=color,
+                conditional_observed_mean_surface_brightness_AB_mag_arcsec2=mu,
+                formal_white_only_cumulative_sn=sn)
+
+
+def total10a_self_test():
+    yy,xx=np.indices((181,181),dtype=float)
+    rad=np.hypot(xx-90.,yy-90.)
+    keep=(rad<75.)&((xx+yy)%5!=0)
+    galaxy=[.002*np.exp(-rad/22.),.004*np.exp(-rad/22.)]
+    compact=[.005*np.exp(-rad**2/4.),.01*np.exp(-rad**2/4.)]
+    sky=np.array([.0001,-.0002])
+    images={b:galaxy[j]+compact[j]+sky[j] for j,b in enumerate(FIT_BANDS)}
+    ivars={b:np.full(rad.shape,1e8*(j+1)) for j,b in enumerate(FIT_BANDS)}
+    m=observed_aperture_sums(rad,keep,images,ivars,1.)
+    r=aperture_model_sums(rad,keep,m,galaxy,compact,sky,1.)
+    np.testing.assert_allclose(r["signed_residual_ring_flux_nMgy"],0.,atol=1e-10)
+    np.testing.assert_allclose(r["corrected_cumulative_flux_nMgy"][-1],[v[keep].sum() for v in galaxy],atol=1e-10)
+    for j,b in enumerate(FIT_BANDS):
+        C=m["formal_cumulative_covariance_nMgy2"][b]
+        L=np.tril(np.ones(C.shape))
+        np.testing.assert_allclose(C,(L*m["formal_ring_variance_nMgy2"][:,j])@L.T,atol=1e-12)
+        np.testing.assert_allclose(C[-1,-1],np.sum(1/ivars[b][keep]),atol=1e-12)
+    return True
+
+
+def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,north,rad,use,union,fine,
+                 images,ivars,kernels,source,xy,jac):
+    for old in (prior,isophotes,scene):
+        for key in ("support_sha256","candidate_source","group_keys","counts"):
+            np.testing.assert_equal(out[key],old[key])
+        for key in ("raw_mean_nMgy_pix","formal_mean_variance"):
+            np.testing.assert_allclose(out[key],old[key],rtol=1e-10,atol=1e-12)
+    out["total10a_self_test_pass"]=total10a_self_test()
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    supports={"all":use,"outer_complement":use&~(union&~fine),"catalogue_complement":use&~union}
+    np.testing.assert_equal(supports["outer_complement"][use],~profile[groups[use]])
+    measurements={k:observed_aperture_sums(rad,v,images,ivars,area) for k,v in supports.items()}
+    m=measurements["all"]
+    np.testing.assert_allclose(m["raw_cumulative_flux_nMgy"][-1],counts@np.asarray(out["raw_mean_nMgy_pix"]),rtol=1e-10,atol=1e-9)
+    np.testing.assert_allclose(m["formal_cumulative_variance_nMgy2"][-1],(counts**2)@np.asarray(out["formal_mean_variance"]),rtol=1e-10,atol=1e-9)
+    np.testing.assert_equal(m["cumulative_counts"][-1],out["observed_pixels"])
+    results={}
+    for name,n in (("elliptical_exp",1.),("elliptical_dev",4.)):
+        key=name+":outer_profile:constant"
+        archived=prior["flexible09_fits"][key]
+        g=np.asarray(archived["geometry_node"])
+        old=isophotes["isophote09_fits"][key]["constant"]
+        np.testing.assert_array_equal(g,old["inner_node"])
+        qa,templates=finite_elliptical_template(use.shape,*xy,jac,source,n,kernels)
+        if templates is None:
+            raise ValueError("Frozen compact template blocked")
+        block_template=np.column_stack([group_mean(v,groups,counts) for v in templates])
+        np.testing.assert_allclose(block_template,prior["compact_response"][name],rtol=1e-10,atol=1e-12)
+        np.testing.assert_allclose(block_template,scene["compact_response"][name],rtol=1e-10,atol=1e-12)
+        out["compact_response"][name]=block_template
+        rr,_=ellipse(east,north,g)
+        nodes=np.arange(0,np.ceil(rr.max()*4)/4+.251,.25)
+        models={"sersic":old["fits"]["full"]}
+        models.update({k:v["full"] for k,v in archived["recipes"].items()})
+        rows={}
+        for label,fit in models.items():
+            if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                rows[label]=dict(status="BLOCKED_PARENT_FIT")
+                continue
+            if label=="sersic":
+                profiles=[sersic_intensity(nodes,*p) for p in fit["parameters"]]
+                expected=fit["inner_mean_nMgy_pix"]
+                intrinsic=np.vstack((np.zeros((1,2)),np.asarray(fit["intrinsic_profile"]["enclosed_flux_nMgy"])[:8]))
+            else:
+                intensity=np.asarray(fit["intensity_nMgy_pix"])
+                profiles=(flexible_radial_basis(nodes,fit["taper_radius_arcsec"])@intensity).T
+                expected=fit["galaxy_mean_nMgy_pix"]
+                intrinsic=fit["model_enclosed_flux_nMgy"]
+            galaxy=[fftconvolve(np.interp(rr,nodes,profiles[j]),kernels[b],mode="same") for j,b in enumerate(FIT_BANDS)]
+            compact=[templates[j]*fit["compact_flux_nMgy"][j] for j in range(2)]
+            np.testing.assert_allclose(np.column_stack([group_mean(v,groups,counts) for v in galaxy]),expected,rtol=1e-10,atol=1e-12)
+            np.testing.assert_allclose(np.column_stack([group_mean(v,groups,counts) for v in compact]),fit["compact_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+            sky=np.asarray(fit["sky_coefficients_nMgy_pix"]).ravel()
+            values={k:aperture_model_sums(rad,v,measurements[k],galaxy,compact,sky,area) for k,v in supports.items()}
+            a=values["all"]
+            np.testing.assert_allclose(a["model_diffuse_cumulative_flux_nMgy"][-1],counts@np.asarray(expected),rtol=1e-10,atol=1e-9)
+            # Residual here includes archived nuisance, which is not a
+            # measured pixel-resolved contamination template.
+            np.testing.assert_allclose(a["signed_residual_cumulative_flux_nMgy"][-1],
+                                       np.asarray(fit["residual_signed_nMgy"])+fit["nuisance_support_nMgy"],rtol=1e-10,atol=1e-9)
+            rows[label]=dict(status="DIAGNOSTIC_NOT_ADOPTED",model_geometry_node=g,
+                             fixed_sky_nMgy_pix=sky,compact_flux_nMgy=fit["compact_flux_nMgy"],
+                             intrinsic_model_enclosed_flux_at_own_geometry_nMgy=intrinsic,
+                             supports=values)
+        results[key]=rows
+    if sum(map(len,results.values()))!=14:
+        raise ValueError("Unexpected aperture model census")
+    out.update(total10a_status="DIAGNOSTIC_NOT_ADOPTED",total10a_reference_node=node,
+               total10a_pixel_area_arcsec2=area,total10a_edges_arcsec=TOTAL_EDGES,
+               total10a_measurements=measurements,total10a_model_comparisons=results,n_total10a_models=14,
+               total10a_policy="Frozen P4 a<75 native pixel-center apertures in common original reference geometry, identical gr pixels. All, outer-catalogue complement (retain fine core), and full catalogue complement; no missing flux restored. Direct signed ring/cumulative flux and independent-pixel formal IVAR covariance only. Compare two central morphologies, each prior single Sersic and six flexible full profiles with fixed fitted constant sky and compact flux; replay pixel models into native group means. No pixel allocation/subtraction of profiled nuisance; corrected measurement remains contaminated. Compare convolved model on identical support; intrinsic curves in each model's own geometry stored separately, not direct aperture flux. No asymptotic estimate, calibrated S/N, covariance or science adoption.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -1779,8 +1953,12 @@ def main():
     p.add_argument("--joint-geometry-report",type=Path,help="STRUCT-09a frozen GEOM-08c")
     p.add_argument("--radial-model-report",type=Path,help="STRUCT-09b frozen STRUCT-09a")
     p.add_argument("--isophote-report",type=Path,help="STRUCT-09c frozen STRUCT-09b")
+    p.add_argument("--flexible-profile-report",type=Path,help="TOTAL-10a frozen STRUCT-09c")
     a=p.parse_args()
+    total_run=a.flexible_profile_report is not None
     flexible_run=a.isophote_report is not None
+    if total_run and not flexible_run:
+        raise ValueError("TOTAL-10a requires STRUCT-09c parents")
     isophote_run=a.radial_model_report is not None
     if flexible_run and not isophote_run:
         raise ValueError("STRUCT-09c requires STRUCT-09b parents")
@@ -1955,6 +2133,16 @@ def main():
                 flexible_previous["science_adopted"] or flexible_previous["geometry_adopted"] or flexible_previous["covariance_calibrated"] or
                 not flexible_previous["isophote09_self_test_pass"] or flexible_previous["n_isophote09_attempts"]!=50):
             raise ValueError("Unexpected STRUCT-09c lineage")
+    if total_run:
+        if sha(a.flexible_profile_report)!=FLEXIBLE09_SHA:
+            raise ValueError("Frozen STRUCT-09c differs")
+        total_previous=read(a.flexible_profile_report,"joint-scene.json")
+        if (total_previous["git_commit"]!="8f805fdc2da2028ce1c05f00a7b8831b2b33ddb0" or
+                total_previous["parent_sha256"]!=dict(flexible_previous["parent_sha256"],isophotes=STRUCT09B_SHA) or
+                total_previous["git_dirty"] or not total_previous["originals_unchanged"] or
+                total_previous["science_adopted"] or total_previous["geometry_adopted"] or total_previous["covariance_calibrated"] or
+                not total_previous["flexible09_self_test_pass"] or total_previous["n_flexible09_attempts"]!=60):
+            raise ValueError("Unexpected TOTAL-10a lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -2033,7 +2221,15 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if flexible_run:
+    if total_run:
+        out["parent_sha256"].update(total_previous["parent_sha256"],flexible_profiles=FLEXIBLE09_SHA)
+        ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
+                                 np.array([cy,cy,cy-.5,cy+.5])+y0,0)
+        e_j,n_j=offsets(ra_j,dec_j)
+        jac=np.array([[e_j[1]-e_j[0],e_j[3]-e_j[2]],[n_j[1]-n_j[0],n_j[3]-n_j[2]]])
+        run_total10a(out,total_previous,flexible_previous,sky_previous,groups,counts,core,node,area,east,north,rad,use,union,fine,
+                     images,ivars,kernels,source,(cx,cy),jac)
+    elif flexible_run:
         out["parent_sha256"].update(flexible_previous["parent_sha256"],isophotes=STRUCT09B_SHA)
         run_flexible09(out,flexible_previous,isophote_previous,sky_previous,root,sc,kernels,node,entries,groups,counts,core,
                        data,formal,scales,area,east,north,noise)
@@ -2099,7 +2295,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
