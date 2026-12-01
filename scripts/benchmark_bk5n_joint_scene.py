@@ -1934,6 +1934,231 @@ def run_total10a(out,prior,isophotes,scene,groups,counts,core,node,area,east,nor
                independent_validation=False)
 
 
+# TOTAL-10b: conditional influence and exact aperture/fit-data overlap.
+TOTAL10A_SHA="ae4fd75175b724b4b8a6daa460fa3f34418102be19646f81f54d9d50c23784b7"
+
+
+def total_score_response(data,sigma,target,template,profile,external,noise,start):
+    """Fixed geometry, active-stratum local score derivative for single Sersic.
+
+    Data order: target rows interleaved gr, then external g, external r.
+    Parameter order: six log Sersic parameters, two compact fluxes,
+    two sky coefficients scaled by noise. No likelihood interpretation.
+    """
+    units=np.maximum(np.asarray(noise),1e-8)
+    nt=len(data);sizes=[len(t["data"]) for t in external]
+    offsets=[2*nt,2*nt+sizes[0]]
+    y=np.r_[data.ravel(),*[t["data"] for t in external]]
+    sig=np.r_[sigma.ravel(),*[np.sqrt(t["variance"]+noise[j]**2) for j,t in enumerate(external)]]
+    z0=np.r_[np.log(np.asarray(start["parameters"])).ravel(),start["compact_flux_nMgy"],
+             np.asarray(start["sky_coefficients_nMgy_pix"]).ravel()/units]
+    if np.any(z0[6:8]<=1e-5) or np.any(z0[6:8]>=100.-1e-5):
+        return dict(status="BLOCKED_COMPACT_BOUNDARY")
+    def pred(z):
+        mu=np.zeros(len(y));J=np.zeros((len(y),10))
+        for j in range(2):
+            sl=slice(3*j,3*j+3);p=z[sl]
+            it=np.arange(j,2*nt,2);ie=np.arange(offsets[j],offsets[j]+sizes[j])
+            def evaluate(a):
+                pp=np.exp(a)
+                nodes,R=target[j]
+                g=R@sersic_intensity(nodes,*pp)
+                e=np.concatenate([R@sersic_intensity(nodes,*pp) for nodes,R in external[j]["radial"]])
+                return np.r_[g,e]
+            ii=np.r_[it,ie];mu[ii]=evaluate(p)
+            for k in range(3):
+                delta=np.zeros(3);delta[k]=1e-5
+                J[ii,3*j+k]=(evaluate(p+delta)-evaluate(p-delta))/(2e-5)
+            mu[it]+=template[:,j]*z[6+j];J[it,6+j]=template[:,j]
+            mu[ii]+=units[j]*z[8+j];J[ii,8+j]=units[j]
+        return mu,J
+    def score(z,details=False):
+        mu,J=pred(z)
+        r=(mu-y)/sig
+        active=np.ones(len(y),bool)
+        active[:2*nt]=(~profile[:,None]|(r[:2*nt].reshape(nt,2)>0)).ravel()
+        r=np.where(active,r,0.)
+        J=J/sig[:,None]*active[:,None]
+        rt=r[:2*nt].reshape(nt,2);h=np.sqrt(1.+np.sum(rt**2,axis=1)/4.)
+        w=r.copy();w[:2*nt]=(rt/h[:,None]).ravel()
+        w[2*nt:]/=np.sqrt(1.+r[2*nt:]**2/4.)
+        sc=J.T@w
+        if not details:
+            return sc,active
+        # J^T D, including the off-diagonal derivative of joint soft-L1.
+        D=np.eye(2)[None,:,:]/h[:,None,None]-rt[:,:,None]*rt[:,None,:]/(4*h[:,None,None]**3)
+        JT_D=np.empty((10,len(y)))
+        JT_D[:,:2*nt]=np.einsum("nik,nij->nkj",J[:2*nt].reshape(nt,2,10),D).transpose(1,0,2).reshape(10,2*nt)
+        JT_D[:,2*nt:]=J[2*nt:].T/(1+r[2*nt:]**2/4.)**1.5
+        return sc,active,JT_D*active[None,:]/sig[None,:],mu,r
+    sc,active,Q,mu,r=score(z0,True)
+    hess=[];switches=0
+    for step in (1e-4,5e-5):
+        H=np.empty((10,10))
+        for k in range(10):
+            delta=np.zeros(10);delta[k]=step
+            a,ma=score(z0+delta);b,mb=score(z0-delta)
+            H[:,k]=(a-b)/(2*step)
+            switches+=int(np.sum(ma!=active)+np.sum(mb!=active))
+        hess.append(H)
+    H=hess[-1];scale=np.sqrt(np.maximum(np.abs(np.diag(H)),1e-30))
+    normal=H/scale[:,None]/scale[None,:]
+    sym=(normal+normal.T)/2
+    eigen=np.linalg.eigvalsh(sym)
+    asym=float(np.linalg.norm(normal-normal.T)/max(np.linalg.norm(sym),1e-30))
+    rel=float(np.linalg.norm((hess[0]-H)/scale[:,None]/scale[None,:])/max(np.linalg.norm(sym),1e-30))
+    info=dict(hessian_scaled_eigenvalues=eigen,relative_hessian_asymmetry=asym,
+              relative_hessian_step_change=rel,active_switch_count=switches,
+              active_target_rows=active[:2*nt].reshape(nt,2).sum(axis=0))
+    if eigen[0]<=0 or eigen[-1]/eigen[0]>1e10 or asym>1e-3 or rel>1e-3 or switches:
+        return dict(status="BLOCKED_SCORE_HESSIAN",**info)
+    H=(H+H.T)/2
+    stationarity=float(np.max(abs(np.linalg.solve(H,sc))))
+    info["max_abs_newton_step"]=stationarity
+    if stationarity>1e-3:
+        return dict(status="BLOCKED_SCORE_STATIONARITY",**info)
+    A=np.linalg.solve(H,Q)
+    # Check archived forward model before any covariance propagation.
+    expected=np.asarray(start["inner_mean_nMgy_pix"])+start["compact_mean_nMgy_pix"]+np.asarray(start["sky_coefficients_nMgy_pix"]).ravel()
+    np.testing.assert_allclose(mu[:2*nt].reshape(nt,2),expected,rtol=1e-10,atol=1e-12)
+    return dict(status="CONDITIONAL_SCORE_RESPONSE",influence=A,parameters_scaled=z0,
+                sky_units_nMgy_pix=units,**info)
+
+
+def aperture_covariance_propagation(V,W,v,A,B,M,coherent):
+    """Exact linearized white overlap plus optional group-coherent stresses."""
+    P=B@A
+    correction=(P*v[None,:])@P.T
+    cross=W@P.T
+    white=V+correction-cross-cross.T
+    result=dict(raw_white=V,fitted_correction_white=correction,raw_correction_cross_white=cross,
+                corrected_white=(white+white.T)/2)
+    for name,K in coherent.items():
+        C=(M-P)@K@(M-P).T
+        result[name]=result["corrected_white"]+(C+C.T)/2
+    for name,C in result.items():
+        if name=="raw_correction_cross_white":
+            continue
+        if not np.isfinite(C).all() or np.linalg.eigvalsh((C+C.T)/2)[0]<-1e-8*max(1.,np.max(abs(C))):
+            raise ValueError("Non-PSD covariance: "+name)
+    return result
+
+
+def total10b_self_test():
+    # Pixel-space oracle with overlapping ring sums and fitted corrections.
+    # Three independent pixels, two fitted means, one external datum.
+    L=np.array([[1.,0.,0.,0.],[1.,1.,1.,0.]])
+    D=np.array([[.5,.5,0.,0.],[0.,0.,1.,0.],[0.,0.,0.,1.]])
+    var=np.array([.5,.8,1.2,.3]);V=(L*var)@L.T;W=(L*var)@D.T
+    v=np.diag((D*var)@D.T)
+    A=np.array([[.4,.1,.5]]);B=np.array([[1.],[3.]])
+    M=np.array([[1.,0.,0.],[2.,1.,0.]])
+    K=np.array([[1.,.2,.1],[.2,1.,.3],[.1,.3,1.]])
+    got=aperture_covariance_propagation(V,W,v,A,B,M,{"stress":K})
+    exact=L-B@A@D
+    np.testing.assert_allclose(got["corrected_white"],(exact*var)@exact.T,atol=1e-12)
+    np.testing.assert_allclose(got["stress"],got["corrected_white"]+(M-B@A)@K@(M-B@A).T,atol=1e-12)
+    return True
+
+
+def run_total10b(out,receipt,isophotes,scene,root,sc,entries,groups,counts,core,node,area,east,north,rad,
+                 use,union,fine,images,ivars,kernels,source,xy,jac,data,formal,scales,noise):
+    from scipy.spatial.distance import cdist
+    for old in (receipt,isophotes,scene):
+        for key in ("support_sha256","candidate_source","group_keys","counts"):
+            np.testing.assert_equal(out[key],old[key])
+        for key,value in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+            np.testing.assert_allclose(value,old[key],rtol=1e-10,atol=1e-12)
+    out["total10b_self_test_pass"]=total10b_self_test()
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    supports={"all":use,"outer_complement":use&~(union&~fine),"catalogue_complement":use&~union}
+    measurements={k:observed_aperture_sums(rad,m,images,ivars,area) for k,m in supports.items()}
+    for key,m in measurements.items():
+        np.testing.assert_equal(clean(m),receipt["total10a_measurements"][key])
+    ops=[native_geometry_adjoint(groups,counts,kernels[b],east,north) for b in FIT_BANDS]
+    external=sky_native_blocks(root,sc,kernels,node,entries,geometry_operators=True)
+    for b in FIT_BANDS:
+        for key in ("records","data","design","variance","quadrant","full_target_hull"):
+            np.testing.assert_equal(clean(external[b][key]),isophotes["sky07_external"][b][key])
+    nt=len(counts)
+    v=np.r_[formal.ravel(),*[external[b]["variance"] for b in FIT_BANDS]]
+    gx=group_mean(east,groups,counts);gy=group_mean(north,groups,counts)
+    pos=np.vstack((np.repeat(np.column_stack((gx,gy)),2,axis=0),
+                   *[external[b]["design"][:,1:]*100. for b in FIT_BANDS]))
+    band=np.r_[np.tile([0,1],nt),np.zeros(len(external["g"]["data"]),int),np.ones(len(external["r"]["data"]),int)]
+    same=band[:,None]==band[None,:]
+    amplitude=noise[band,None]*noise[band][None,:]
+    spatial=np.exp(-cdist(pos,pos)/33.536)
+    # Explicit uncalibrated group-level stress; common offset within each
+    # native group, shared across target and external positions via kernel.
+    coherent={"white_plus_group_independent":np.diag(noise[band]**2),
+              "white_plus_exp33p5_rho0":amplitude*spatial*same,
+              "white_plus_exp33p5_rho0p7":amplitude*spatial*np.where(same,1.,.7)}
+    result={}
+    for name,n in (("elliptical_exp",1.),("elliptical_dev",4.)):
+        key=name+":outer_profile:constant"
+        archived=isophotes["isophote09_fits"][key]["constant"]
+        g=np.asarray(archived["inner_node"]);fit=archived["fits"]["full"]
+        qa,templates=finite_elliptical_template(use.shape,*xy,jac,source,n,kernels)
+        if templates is None:
+            raise ValueError("Frozen compact template blocked")
+        template=np.column_stack([group_mean(im,groups,counts) for im in templates])
+        np.testing.assert_allclose(template,receipt["compact_response"][name],rtol=1e-10,atol=1e-12)
+        out["compact_response"][name]=template
+        target=[radialize_adjoint(op,g) for op in ops]
+        ext=[]
+        for b in FIT_BANDS:
+            t=dict(external[b]);t["radial"]=[radialize_adjoint(op,g) for op in t["geometry_operators"]];ext.append(t)
+        info=total_score_response(data,scales["coherent_floor"],target,template,profile,ext,noise,fit)
+        rows={}
+        result[key]=dict(score_response=info,supports=rows)
+        if info["status"]!="CONDITIONAL_SCORE_RESPONSE":
+            continue
+        A=info["influence"];units=info["sky_units_nMgy_pix"]
+        for support,keep in supports.items():
+            m=measurements[support]
+            radii=TOTAL_EDGES[1:]
+            V=np.zeros((16,16));W=np.zeros((16,len(v)));M=np.zeros_like(W);B=np.zeros((16,10))
+            for j,b in enumerate(FIT_BANDS):
+                V[j::2,j::2]=m["formal_cumulative_covariance_nMgy2"][b]
+                iv=ivars[b]
+                for i,r in enumerate(radii):
+                    mask=keep&(rad<r);ids=groups[mask]
+                    k=2*i+j
+                    W[k,j:2*nt:2]=np.bincount(ids,weights=1./iv[mask],minlength=nt)/counts
+                    M[k,j:2*nt:2]=np.bincount(ids,minlength=nt)
+                    B[k,6+j]=templates[j][mask].sum()
+                    B[k,8+j]=mask.sum()*units[j]
+            old=receipt["total10a_model_comparisons"][key]["sersic"]["supports"][support]
+            np.testing.assert_allclose(B[0::2,6]*fit["compact_flux_nMgy"][0],np.cumsum(np.asarray(old["compact_ring_flux_nMgy"])[:,0]),atol=1e-9)
+            np.testing.assert_allclose(B[1::2,7]*fit["compact_flux_nMgy"][1],np.cumsum(np.asarray(old["compact_ring_flux_nMgy"])[:,1]),atol=1e-9)
+            if support=="all":
+                np.testing.assert_allclose(W[-2,0:2*nt:2],counts*formal[:,0],rtol=1e-10,atol=1e-12)
+                np.testing.assert_allclose(W[-1,1:2*nt:2],counts*formal[:,1],rtol=1e-10,atol=1e-12)
+            cov=aperture_covariance_propagation(V,W,v,A,B,M,coherent)
+            flux=np.asarray(old["corrected_cumulative_flux_nMgy"])
+            summaries={}
+            for label,C in cov.items():
+                if label in ("raw_correction_cross_white","fitted_correction_white"):
+                    continue
+                sd=np.sqrt(np.maximum(np.diag(C),0.)).reshape(8,2)
+                color=[]
+                for i in range(8):
+                    if np.all(flux[i]>0):
+                        grad=2.5/np.log(10)*np.array([-1/flux[i,0],1/flux[i,1]])
+                        color.append(float(np.sqrt(max(0.,grad@C[2*i:2*i+2,2*i:2*i+2]@grad))))
+                    else:
+                        color.append(None)
+                summaries[label]=dict(flux_sd_nMgy=sd,linearized_color_sd_mag=color)
+            rows[support]=dict(status="CONDITIONAL_NOT_CALIBRATED",raw_fitdata_cross_white=W,
+                               aperture_group_counts=M,correction_parameter_jacobian=B,
+                               covariance_nMgy2=cov,summary=summaries)
+    out.update(total10b_status="DIAGNOSTIC_NOT_ADOPTED",total10b_fits=result,total10b_data_variance_white=v,
+               total10b_policy="Two frozen constant-geometry single Sersic outer-profile fits, EXP/DEV. Exact native aperture/group overlap and external formal IVAR; full local score Hessian by finite differences with stationarity/active-set/PSD gates, conditional first-order sky and compact subtraction influence (including diffuse parameter coupling). No covariance of geometry, PSF, model choice, membership, nonlocal source residual or calibration. White formal propagation plus explicit group-level coherent stresses independent or exp33.536 arcsec with rho=0 or .7, same fixed conditional scales; not estimated/calibrated noise. Interleaved gr covariance at eight aperture radii. No missing flux or asymptotic estimate.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -1954,8 +2179,12 @@ def main():
     p.add_argument("--radial-model-report",type=Path,help="STRUCT-09b frozen STRUCT-09a")
     p.add_argument("--isophote-report",type=Path,help="STRUCT-09c frozen STRUCT-09b")
     p.add_argument("--flexible-profile-report",type=Path,help="TOTAL-10a frozen STRUCT-09c")
+    p.add_argument("--native-aperture-report",type=Path,help="TOTAL-10b frozen TOTAL-10a")
     a=p.parse_args()
+    covariance_run=a.native_aperture_report is not None
     total_run=a.flexible_profile_report is not None
+    if covariance_run and not total_run:
+        raise ValueError("TOTAL-10b requires TOTAL-10a parents")
     flexible_run=a.isophote_report is not None
     if total_run and not flexible_run:
         raise ValueError("TOTAL-10a requires STRUCT-09c parents")
@@ -2143,6 +2372,16 @@ def main():
                 total_previous["science_adopted"] or total_previous["geometry_adopted"] or total_previous["covariance_calibrated"] or
                 not total_previous["flexible09_self_test_pass"] or total_previous["n_flexible09_attempts"]!=60):
             raise ValueError("Unexpected TOTAL-10a lineage")
+    if covariance_run:
+        if sha(a.native_aperture_report)!=TOTAL10A_SHA:
+            raise ValueError("Frozen TOTAL-10a differs")
+        aperture_previous=read(a.native_aperture_report,"joint-scene.json")
+        if (aperture_previous["git_commit"]!="db5d38e0b34f3edfd9cf882db7dfff9ee82eb576" or
+                aperture_previous["parent_sha256"]!=dict(total_previous["parent_sha256"],flexible_profiles=FLEXIBLE09_SHA) or
+                aperture_previous["git_dirty"] or not aperture_previous["originals_unchanged"] or
+                aperture_previous["science_adopted"] or aperture_previous["geometry_adopted"] or aperture_previous["covariance_calibrated"] or
+                not aperture_previous["total10a_self_test_pass"] or aperture_previous["n_total10a_models"]!=14):
+            raise ValueError("Unexpected TOTAL-10b lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -2221,7 +2460,15 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if total_run:
+    if covariance_run:
+        out["parent_sha256"].update(aperture_previous["parent_sha256"],native_apertures=TOTAL10A_SHA)
+        ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
+                                 np.array([cy,cy,cy-.5,cy+.5])+y0,0)
+        e_j,n_j=offsets(ra_j,dec_j)
+        jac=np.array([[e_j[1]-e_j[0],e_j[3]-e_j[2]],[n_j[1]-n_j[0],n_j[3]-n_j[2]]])
+        run_total10b(out,aperture_previous,flexible_previous,sky_previous,root,sc,entries,groups,counts,core,node,area,east,north,rad,
+                     use,union,fine,images,ivars,kernels,source,(cx,cy),jac,data,formal,scales,noise)
+    elif total_run:
         out["parent_sha256"].update(total_previous["parent_sha256"],flexible_profiles=FLEXIBLE09_SHA)
         ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
                                  np.array([cy,cy,cy-.5,cy+.5])+y0,0)
@@ -2295,7 +2542,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
