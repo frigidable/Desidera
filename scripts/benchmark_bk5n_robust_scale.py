@@ -868,6 +868,125 @@ def extended_trials(blocks,nodes,noise,off,truth,truthflux,node,area,use,partiti
     return dict(status="DIAGNOSTIC_NOT_ADOPTED",placements=placements)
 
 
+# SKY-07b: matched real-background injection recovery with/without diffuse sky tail.
+JOINT_SKY_SHA="29961788bdc3cf7f4bcb7b698a7914bf56e16e4b1b95ec57e31ad4c1e606dd0a"
+
+
+def native_sky_design(use,partition,xx,yy,e,n,keys,counts):
+    """Mean tangent-plane basis on exact retained pixels, aligned by tile ID."""
+    columns=[xx[use]//TILE,yy[use]//TILE]
+    if partition is not None:
+        columns.append(partition[use].astype(int))
+    u,inv=np.unique(np.column_stack(columns),axis=0,return_inverse=True)
+    lookup={tuple(k):i for i,k in enumerate(u)}
+    take=np.array([lookup[tuple(k)] for k in keys])
+    c=np.bincount(inv)
+    np.testing.assert_array_equal(c[take],counts)
+    xy=np.column_stack([np.bincount(inv,weights=v[use])/c/100. for v in (e,n)])
+    return np.column_stack((np.ones(len(take)),xy[take]))
+
+
+def sky_recovery_trials(blocks,nodes,noise,truth,truthflux,node,area,
+                        rad,use,partition,sky,xx,yy,e,n,backgrounds,injected,ivars,kernels,origin,local,prior):
+    from benchmark_bk5n_joint_scene import joint_sky_fit
+    from scipy.spatial import Delaunay,QhullError
+    if np.any(use&sky) or any(v is None for v in local):
+        raise ValueError("Invalid frozen sky recovery support")
+    sb=block_system(rad,nodes,sky,backgrounds,injected,ivars,kernels,origin)
+    keep=np.flatnonzero(sb["counts"]>=.5*TILE*TILE)
+    lookup={tuple(sb["keys"][i]):i for i in keep}
+    ids=[tuple(k) for k in local[0]["tile_ids"]]
+    if set(ids)!=set(lookup) or len(ids)!=len(lookup):
+        raise ValueError("Frozen median sky tile inventory differs")
+    ix=np.array([lookup[k] for k in ids])
+    Xs=native_sky_design(sky,None,xx,yy,e,n,sb["keys"][ix],sb["counts"][ix])
+    X=native_sky_design(use,partition,xx,yy,e,n,blocks["keys"],blocks["counts"])
+    quad=(Xs[:,1]>=0).astype(int)+2*(Xs[:,2]>=0).astype(int)
+    # Check all observed target pixels against convex hull of sky block centers.
+    try:
+        hull=bool(np.all(Delaunay(Xs[:,1:]).find_simplex(np.column_stack((e[use],n[use]))/100.)>=0))
+    except QhullError:
+        hull=False
+    ext={}
+    info=dict(tile_ids=sb["keys"][ix],counts=sb["counts"][ix],design=Xs,quadrant=quad,
+              full_target_hull=hull,bands={})
+    for j,b in enumerate(FIT_BANDS):
+        assert_same(sb["keys"][ix],local[j]["tile_ids"],exact=True)
+        data=sb["blank"][ix,j]+sb["signal"][ix,j]
+        assert_same(data,local[j]["means"])
+        assert_same(np.median(data),local[j]["offset"])
+        resp=sb["response"][j][ix]
+        true_tail=resp@sersic_intensity(nodes,*truth[j])
+        assert_same(true_tail,sb["signal"][ix,j])
+        ext[b]=dict(data=data,variance=sb["formal"][ix,j],design=Xs,quadrant=quad,
+                    nodes=nodes,response=resp,full_target_hull=hull)
+        info["bands"][b]=dict(raw_mean_nMgy_pix=data,blank_mean_nMgy_pix=sb["blank"][ix,j],
+                              truth_tail_mean_nMgy_pix=true_tail,formal_mean_variance=ext[b]["variance"],
+                              truth_tail_median_nMgy_pix=float(np.median(true_tail)),
+                              truth_tail_max_nMgy_pix=float(np.max(true_tail)),
+                              truth_tail_observed_flux_nMgy=float(sb["counts"][ix]@true_tail))
+    sigma=conditional_sigma(blocks["counts"],blocks["formal"],noise,TILE,"frozen")
+    data=blocks["signal"]+blocks["blank"]
+    core=np.zeros(len(data),bool)
+    flag=blocks["keys"][:,2]==1
+    fits={}
+    # Predeclared generic starting point, not injected truth or archived best fit.
+    start=np.array([[.015,45.,1.],[.028,45.,1.]])
+    for name in ("symmetric","outer_profile"):
+        mask=flag if name=="outer_profile" else core
+        for degree in ("constant","plane"):
+            for tail in (False,True):
+                key=name+":"+degree+":"+("tail_model" if tail else "tail_omitted")
+                f=joint_sky_fit(data,sigma,blocks["response"],nodes,None,start,blocks["counts"],
+                                core,node,area,X,ext,noise,degree,mask,
+                                target_separable=True,include_external_galaxy=tail)
+                f["recovery_status"]="INTERIOR_FULL_RANK" if f["status"]=="DIAGNOSTIC_NOT_ADOPTED" else f["status"]
+                if f["recovery_status"]=="INTERIOR_FULL_RANK":
+                    f["recovered_parameters"]=f["parameters"]
+                    scene_metrics(f,truth,truthflux,node,area)
+                    f["predicted_external_tail_nMgy_pix"]=[ext[b]["response"]@sersic_intensity(nodes,*f["parameters"][j]) for j,b in enumerate(FIT_BANDS)]
+                    old=prior["profile_positive" if name=="outer_profile" else "baseline"]
+                    if old["recovery_status"]=="INTERIOR_FULL_RANK":
+                        f["paired_delta_magnitude_vs_06a"]=np.asarray(f["delta_magnitude"])-old["delta_magnitude"]
+                fits[key]=f
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED",external=info,target_design=X,fits=fits)
+
+
+def sky_recovery_self_test():
+    from benchmark_bk5n_joint_scene import joint_sky_fit
+    yy,xx=np.mgrid[0:128,0:128];use=np.ones(xx.shape,bool);use[0:7,0:9]=False
+    part=xx%3==0
+    keys=[];counts=[];expected=[]
+    for y in range(0,128,TILE):
+        for x in range(0,128,TILE):
+            sl=np.s_[y:y+TILE,x:x+TILE]
+            for st in (0,1):
+                m=use[sl]&(part[sl]==st)
+                keys.append((x//TILE,y//TILE,st));counts.append(m.sum())
+                expected.append([1.,xx[sl][m].mean()/100.,yy[sl][m].mean()/100.])
+    np.testing.assert_allclose(native_sky_design(use,part,xx,yy,xx,yy,keys,counts),expected,atol=1e-12)
+    nodes=np.arange(0.,151.)
+    R=np.eye(len(nodes));p=np.array([[.018,26.,.7],[.032,26.,.7]])
+    c=np.array([.0002,-.0001])
+    X=np.ones((80,3));X[:,1:]=0.
+    phi=np.arange(40)*2*np.pi/40
+    E=np.column_stack((np.ones(40),1.2*np.cos(phi),1.2*np.sin(phi)))
+    q=(E[:,1]>=0).astype(int)+2*(E[:,2]>=0).astype(int)
+    data=np.column_stack([R[:80]@sersic_intensity(nodes,*v) for v in p])+c
+    ext={}
+    for j,b in enumerate(FIT_BANDS):
+        resp=R[90:130]
+        ext[b]=dict(data=resp@sersic_intensity(nodes,*p[j])+c[j],variance=np.full(40,1e-10),
+                    design=E,quadrant=q,nodes=nodes,response=resp,full_target_hull=True)
+    f=joint_sky_fit(data,np.full_like(data,.0005),[R[:80]]*2,nodes,None,p,np.ones(80,int),
+                    np.zeros(80,bool),[0.,0.,.7,0.],.262**2,X,ext,np.full(2,.0005),
+                    "constant",np.zeros(80,bool),target_separable=True,include_external_galaxy=True)
+    assert f["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(f["parameters"],p,rtol=1e-5,atol=1e-8)
+    np.testing.assert_allclose(np.asarray(f["sky_coefficients_nMgy_pix"])[:,0],c,rtol=1e-5,atol=1e-9)
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
@@ -880,7 +999,11 @@ def main():
     p.add_argument("--scene-nuisance-report",type=Path,help="SCENE-06b: known-position compact substructure stress")
     p.add_argument("--member-knot-report",type=Path,help="SCENE-06c: native local PSF and diffuse recovery")
     p.add_argument("--native-knot-report",type=Path,help="SCENE-06d: extended-source morphology stress")
+    p.add_argument("--joint-sky-report",type=Path,help="SKY-07b frozen SKY-07a")
     a=p.parse_args()
+    sky_recovery=a.joint_sky_report is not None
+    if sky_recovery and (a.scene_nuisance_report is None or a.member_knot_report is not None or a.native_knot_report is not None):
+        raise ValueError("SKY-07b requires SCENE-06a parents but not knot/morphology modes")
     extended=a.native_knot_report is not None
     local_knots=a.member_knot_report is not None
     if extended and not local_knots:
@@ -981,6 +1104,18 @@ def main():
         native_sites={(v["brick"],*v["center_xy_pix"]):v for v in native["positions"]}
         if len(native_sites)!=18:
             raise ValueError("Unexpected native knot inventory")
+    if sky_recovery:
+        if sha(a.joint_sky_report)!=JOINT_SKY_SHA:
+            raise ValueError("Frozen SKY-07a differs")
+        sky_prior=read(a.joint_sky_report,"joint-scene.json")
+        if (sky_prior["git_commit"]!="f0133d647a4668eea061ba090aff5465e2fa486f" or
+                sky_prior["git_dirty"] or not sky_prior["originals_unchanged"] or
+                not sky_prior["sky07_self_test_pass"] or not sky_prior["sky07_external_replay_pass"] or
+                sky_prior["n_sky07_attempts"]!=40 or sky_prior["science_adopted"] or
+                sky_prior["covariance_calibrated"] or tuple(sky_prior["target"])!=TARGET or
+                (sky_prior["release"],sky_prior["region"])!=(RELEASE,REGION) or
+                any(sky_prior["parent_sha256"][k]!=v for k,v in dict(hashes,target=P4_SHA,injection=P5_SHA).items())):
+            raise ValueError("Unexpected SKY-07b lineage")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -1060,7 +1195,11 @@ def main():
         out["local_influence_self_test_pass"]=influence_self_test()
         out["influence_policy"]="Fixed P5.3 archived separable soft-L1 solutions; frozen precision, frozen/white transition, zero/local constant sky. Numerical full score Hessian and implicit derivative in log parameters; formal independent native IVAR only, fixed-order median sky derivative. No spatial-kernel extrapolation, refit selection, bias correction, parameter covariance calibration or science adoption."
         out["sensitivity_keys"]=list(SENSITIVITY_KEYS)
-    if knots:
+    if sky_recovery:
+        out["parent_sha256"].update(scene_nuisance=SCENE_NUISANCE_SHA,joint_sky=JOINT_SKY_SHA)
+        out["sky_recovery_self_test_pass"]=sky_recovery_self_test()
+        out["sky_recovery_policy"]="Frozen nine-site four-truth P5.3 injections and 95-120 arcsec local sky masks; exact >=50%-covered native sky tiles from archived median estimator. Disjoint sky/target supports, exact convolved diffuse response in both, target separable frozen precision/transition (as 06a), scalar external soft-L1 coherent-floor scale (as 07a). Constant/plane, symmetric/profile, modeled/omitted galaxy tail. Same data and masks across recipes; no truth used in fit start or sky inference. Full target support inside external tile-center hull required; retain blocked cases. Retrospective, no independent calibration or selection."
+    elif knots:
         out["parent_sha256"]["scene_nuisance"]=SCENE_NUISANCE_SHA
         out["knot_self_test_pass"]=knot_self_test()
         out["knot_policy"]="Known integer position finite core PSF compact injection at 5% of diffuse truth flux per band. Geometry-only paired locations in fixed radial bin, >=90% flux in designated catalogue/complement stratum, full observed support. Same photons interpreted as foreground or member; no membership inference. Exact native block integration, known-position template idealized same-family test, no detection or upstream transfer. Compare diffuse-only, complement, profiled and explicit compact. No nuisance-as-member flux, no selection."
@@ -1138,7 +1277,7 @@ def main():
                 for key in ("support_sha256","partition_sha256","sky_sha256","observed_pixels","partition_pixels","native_grid"):
                     if t[key]!=oldsite[key]:raise ValueError("T02a site replay differs: "+key)
                 print(cx,cy,"occupancy",t["partition_fraction"],flush=True)
-                if knots:
+                if knots and not sky_recovery:
                     if knot_sites[(brick,cx,cy)]["status"]!="EVALUATED_NOT_ADOPTED":
                         raise ValueError("Frozen SCENE-06a site differs")
                     t["knot_locations"]=knot_locations(rad,use,partition,kernels)
@@ -1196,7 +1335,14 @@ def main():
                             ae=ac["estimators"][estimator]
                             for field in ("tile_id","counts"):assert_same(er[field],ae[field],exact=True)
                             for field in ("block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):assert_same(er[field],ae[field])
-                            if estimator=="P5.3" and knots:
+                            if estimator=="P5.3" and sky_recovery:
+                                pe=knot_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
+                                for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
+                                    assert_same(er[field],pe[field],exact=field in ("tile_id","counts"))
+                                er["sky_recovery"]=sky_recovery_trials(blocks,nodes,noise,pars,truthflux,node,area,
+                                    rad,use,partition,sky,xx,yy,e,n,backgrounds,injected,ivars,kernels,(x0,y0),local,pe["fits"])
+                                print(label,"sky recovery",[(k,v["recovery_status"]) for k,v in er["sky_recovery"]["fits"].items()],flush=True)
+                            elif estimator=="P5.3" and knots:
                                 pe=knot_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
                                 for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
                                     assert_same(er[field],pe[field],exact=field in ("tile_id","counts"))
@@ -1296,7 +1442,15 @@ def main():
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
     if nfits!=(0 if knots else 288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
-    if extended:
+    if sky_recovery:
+        measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
+        trials=[c["estimators"]["P5.3"]["sky_recovery"] for t in measured for c in t["cases"].values()]
+        rows=[f for q in trials for f in q["fits"].values()]
+        if len(trials)!=36 or len(rows)!=288:
+            raise RuntimeError("Frozen sky recovery census differs")
+        out.update(n_sky_recovery_attempts=len(rows),sky_recovery_status_counts={k:sum(f["recovery_status"]==k for f in rows) for k in sorted({f["recovery_status"] for f in rows})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=any("parameters" in q for q in rows))
+    elif extended:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["extended_trials"] for t in measured for c in t["cases"].values()]
         pairs=[q for trial in trials for p in trial["placements"].values() for q in p["recipes"].values()]
@@ -1347,7 +1501,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:

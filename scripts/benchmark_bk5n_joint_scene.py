@@ -613,7 +613,7 @@ def sky_native_blocks(root,sc,kernels,node,entries):
 
 
 def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area,
-                  X,sky,noise,degree,profile,omit=None):
+                  X,sky,noise,degree,profile,omit=None,*,target_separable=False,include_external_galaxy=True):
     """Conditional shared sky, finite galaxy, central source, outer nuisance.
 
     Target loss stays joint gr soft-L1. External blocks are single-band,
@@ -656,13 +656,13 @@ def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area
         nuisance=np.zeros_like(res);nuisance[profile]=np.maximum(res[profile],0.)
         ext=[]
         for j,(t,m,sig) in enumerate(training):
-            g=t["response"]@sersic_intensity(t["nodes"],*p[j])
+            g=t["response"]@sersic_intensity(t["nodes"],*p[j]) if include_external_galaxy else np.zeros(len(t["data"]))
             b=t["design"][:,:k]@c[j]
             ext.append((g,b,t["data"]-g-b))
         return p,c,gal,comp,bg,nuisance,res-nuisance,ext
     def objective(z):
         *_,res,ext=parts(z)
-        v=[joint_transform(-res/sigma).ravel()]
+        v=[(transformed(-res,sigma,2*sigma) if target_separable else joint_transform(-res/sigma)).ravel()]
         for (t,m,sig),(_,_,r) in zip(training,ext):
             v.append(transformed(-r[m],sig[m],2*sig[m]))
         return np.concatenate(v)
