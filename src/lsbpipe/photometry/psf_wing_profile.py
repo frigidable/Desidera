@@ -1272,11 +1272,12 @@ def _p18_sky_sector_deletion(pixels, usable, radius, octants, fwhm,
 
 def audit_catalog_shape_neighbor_and_sky_sensitivity(
     frame, catalog_matcher, core_geometry, p17_qa, *,
-    protected_mask=None
+    protected_mask=None, allow_incomplete_catalog_census=False
 ):
     """P18: no re-ranking, no PSF fit, no sky error bars.
 
-    Uses exact P17 fixed 48 star IDs and the native Tractor morphology
+    Uses exact P17 fixed 48 star IDs (or an explicitly opted-in, exhausted
+    catalog census with a distinct incomplete status) and native Tractor morphology
     already read from that same DR11 brick. Records an additional
     conditional mask profile plus disjoint sky and leave-one-octant-out
     diagnostics; selection and mask geometry never use wing residuals.
@@ -1306,9 +1307,35 @@ def audit_catalog_shape_neighbor_and_sky_sensitivity(
     if (not isinstance(p17_qa, dict) or
             p17_qa.get("schema") != P17_SCHEMA or
             p17_qa.get("status") !=
-            "FIXED_EXPANDED_COHORT_MASK_FEASIBILITY_ONLY" or
-            len(p17_qa.get("per_star", [])) != P17_COHORT_LIMIT):
+            "FIXED_EXPANDED_COHORT_MASK_FEASIBILITY_ONLY"):
         return dict(report, status="NO_VALID_FIXED_P17_COHORT")
+    stars = p17_qa.get("per_star", [])
+    n = len(stars)
+    incomplete = n != P17_COHORT_LIMIT
+    if incomplete:
+        if not allow_incomplete_catalog_census:
+            return dict(report, status="NO_VALID_FIXED_P17_COHORT")
+        # No refills, no rank/role changes, and no truncated complete census.
+        roles = ["P16C_LEGACY_EXPLORATORY" if rank <= 16 else
+                 "NEW_CATALOG_HOLDOUT" if rank % 4 == 0 else
+                 "NEW_CATALOG_EXPLORATORY" for rank in range(1, n+1)]
+        if (not 16 <= n < P17_COHORT_LIMIT or
+                p17_qa.get("n_catalog_only_eligible_before_limit") != n or
+                p17_qa.get("n_catalog_selected") != n or
+                p17_qa.get("n_legacy_p16c_stars") != 16 or
+                p17_qa.get("n_legacy_baseline_reproduced") != 16 or
+                p17_qa.get("n_new_identity_holdout") != roles.count("NEW_CATALOG_HOLDOUT") or
+                p17_qa.get("n_new_exploratory") != roles.count("NEW_CATALOG_EXPLORATORY") or
+                [s.get("catalog_rank") for s in stars] != list(range(1, n+1)) or
+                [s.get("cohort_role") for s in stars] != roles or
+                any(s.get("gaia_source_id") is None or s.get("source_id") is None
+                    or s.get("predeclared_before_new_profile_reads") is not True for s in stars) or
+                len({s["gaia_source_id"] for s in stars}) != n or
+                len({s["source_id"] for s in stars}) != n):
+            return dict(report, status="INVALID_INCOMPLETE_CATALOG_CENSUS")
+        report.update(original_48_star_gate_passed=False,
+                      incomplete_catalog_census_only=True,
+                      n_planned=48, n_available=n, n_missing=48-n)
     if (catalog_matcher is None or
             getattr(catalog_matcher, "source_sha256", None) !=
             p17_qa.get("native_catalog_sha256") or
@@ -1498,7 +1525,8 @@ def audit_catalog_shape_neighbor_and_sky_sensitivity(
         output.append(item)
     return dict(
         report,
-        status="FIXED_P17_COHORT_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY",
+        status=("INCOMPLETE_P17_CENSUS_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY"
+                if incomplete else "FIXED_P17_COHORT_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY"),
         native_catalog_sha256=p17_qa["native_catalog_sha256"],
         n_fixed_star_identities=len(output),
         n_new_identity_holdout=sum(

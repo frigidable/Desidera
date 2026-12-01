@@ -25,7 +25,7 @@ from lsbpipe.photometry.psf_brick_wings import audit_brick_joint_wings_sky_spati
 JOINT_SHA="4ebb21eca6476fab265088c995062e4b3b45d071f89d8fa5a44628fa1f5d3c4b"
 JOINT_COMMIT="6eec4c4bcd13ec83ab1245a98d30b69c86c5b4d4"
 FROZEN_MODULES={
-    "psf_wing_profile.py":"06885bec88da34e4d38fbd3fdfa310f0c642353b",
+    "psf_wing_profile.py":"3a65d4f48a4145861bc8fe80d313a39a901e6a41",
     "psf_brick_wings.py":"72b7d4ee2952fe63d08dfdca2f25f5bb7d0f07b8",
     "psf_core_wings_validation.py":"6273a05febd9a27c4dddf4177165d0f32939201b",
     "psf_tractor_gaia.py":"8556b7540c701d8575c1ae1e46d933f934b71714",
@@ -36,10 +36,23 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","baseline-report","moffat-report","noise-report","factorial-report","joint-report"):
         p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--frozen-wings-report",type=Path,
+                   help="CORE-03a: exact T04a census replay, partial P18 diagnostic only")
     a=p.parse_args();root=a.directory.resolve(strict=True)
     hashes={k:sha(getattr(a,k+"_report")) for k in ("download","baseline","moffat","noise","factorial","joint")}
     if hashes!={"download":DOWNLOAD_SHA,"baseline":BASE_SHA,"moffat":MOFFAT_SHA,"noise":NOISE_SHA,"factorial":FACTOR_SHA,"joint":JOINT_SHA}:
         raise ValueError("Frozen receipt hash mismatch")
+    frozen=None
+    if a.frozen_wings_report is not None:
+        if sha(a.frozen_wings_report)!="f01d7a4f1b00caf5661a4fe440f206e0083748e0c0990fb7f91625a6e4243036":
+            raise ValueError("Frozen T04a report differs")
+        frozen=read(a.frozen_wings_report,"psf-wings.json")
+        if (frozen["parent_sha256"]!=hashes or
+                frozen["git_commit"]!="8c9d1381755510d10b105a7847c78d825a83bc28" or
+                frozen["git_dirty"] or not frozen["originals_unchanged"] or
+                any(frozen[k] is not False for k in ("science_adopted","wings_validated",
+                    "spatial_transfer_validated","noise_covariance_calibrated"))):
+            raise ValueError("Unexpected frozen T04a lineage")
     joint=read(a.joint_report,"psf-joint-radius.json")
     base=read(a.baseline_report,"psf0-report.json")
     moff=read(a.moffat_report,"psf0-report.json")
@@ -70,6 +83,9 @@ def main():
         anchor_policy="Frozen P1.1 Moffat 31px finite-core measured FWHM, not a physical wing normalization or new T03b selected model. Full original P1 cohort excluded from bright probe selection, including T03b blocked stars.",
         wing_policy="Unchanged P16C 16 prospective, P16D same IDs, P17 first 48, P18 shape-aware masks, P20 joint profile/sky nuisance, blank controls and quadrant predictions. Preserve all incomplete cohort/support statuses. No refills, altered gates or adopted PSF.",
         bands={})
+    if frozen is not None:
+        out["frozen_t04a_sha256"]=sha(a.frozen_wings_report)
+        out["wing_policy"]="CORE-03a: exact archived P16C/D/P17 census, partial P18 diagnostic; original 48-star P20 gate unchanged. No refills or adoption."
     for b in BANDS:
         old=base["bands"][b].get("report",base["bands"][b].get("diagnostics"))
         ref=moff["bands"][b]["report"]
@@ -90,14 +106,33 @@ def main():
         if matcher.source_sha256!=entries[rel]["sha256"]: raise ValueError("Catalog differs")
         protected=_target_exclusion(frame,TARGET,TARGET_GUARD)
         q=out["bands"][b]=dict(core_geometry=geom,n_excluded_original_stars=len(stars),catalog_sha256=matcher.source_sha256)
-        print(b,"P16C",flush=True)
-        q["p16c"]=audit_disjoint_bright_gaia_wing_probes(frame,stars,matcher,geom,protected_mask=protected)
-        print(b,"P16D",flush=True)
-        q["p16d"]=audit_fixed_bright_gaia_neighbor_sky_stress(frame,matcher,q["p16c"],geom,protected_mask=protected)
-        print(b,"P17",flush=True)
-        q["p17"]=audit_extended_bright_gaia_mask_experiment(frame,stars,matcher,geom,q["p16c"],protected_mask=protected)
+        if frozen is None:
+            print(b,"P16C",flush=True)
+            q["p16c"]=audit_disjoint_bright_gaia_wing_probes(frame,stars,matcher,geom,protected_mask=protected)
+            print(b,"P16D",flush=True)
+            q["p16d"]=audit_fixed_bright_gaia_neighbor_sky_stress(frame,matcher,q["p16c"],geom,protected_mask=protected)
+            print(b,"P17",flush=True)
+            q["p17"]=audit_extended_bright_gaia_mask_experiment(frame,stars,matcher,geom,q["p16c"],protected_mask=protected)
+        else:
+            prior=frozen["bands"][b]
+            if (prior["catalog_sha256"]!=matcher.source_sha256 or
+                    prior["n_excluded_original_stars"]!=len(stars) or
+                    prior["core_geometry"]!=geom):
+                raise ValueError("Frozen T04a anchor or catalog differs")
+            for tag in ("p16c","p16d","p17"):
+                q[tag]=prior[tag]
+            if len(q["p17"]["per_star"])!={"g":37,"r":45,"z":43}[b]:
+                raise ValueError("Frozen P17 census differs")
+            print(b,"P16C/D/P17 archived",flush=True)
         print(b,"P18",flush=True)
-        q["p18"]=audit_catalog_shape_neighbor_and_sky_sensitivity(frame,matcher,geom,q["p17"],protected_mask=protected)
+        q["p18"]=audit_catalog_shape_neighbor_and_sky_sensitivity(
+            frame,matcher,geom,q["p17"],protected_mask=protected,
+            allow_incomplete_catalog_census=frozen is not None)
+        if frozen is not None:
+            if (q["p18"]["status"]!="INCOMPLETE_P17_CENSUS_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY" or
+                    [s["gaia_source_id"] for s in q["p18"]["per_star"]]!=
+                    [s["gaia_source_id"] for s in q["p17"]["per_star"]]):
+                raise ValueError("Incomplete P18 census replay failed")
         print(b,"P20",flush=True)
         q["p20"]=audit_brick_joint_wings_sky_spatial(frame,matcher,geom,q["p17"],q["p18"],protected_mask=protected)
         for tag in ("p16c","p16d","p17","p18","p20"):
@@ -110,7 +145,8 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-bk5n-psf-wings-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="core-03a-partial-p18" if frozen is not None else "benchmark-bk5n-psf-wings"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("psf-wings.json",json.dumps(clean(out),indent=2,allow_nan=False))
