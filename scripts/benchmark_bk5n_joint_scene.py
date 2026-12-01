@@ -2323,6 +2323,199 @@ def total10c_self_test():
     return True
 
 
+# TOTAL-10d: artificial masks, training-only diffuse fit, known-truth stress.
+TOTAL10C_SHA="b53b23634a7beae7589f63ff1ef9d82f12dcab228ff5c81b2378d15efeefc55e"
+
+
+def mask_recovery_fit(data,design,sigma):
+    """Fit signed retained group means only, independently by band."""
+    p=[];details=[]
+    for j,(nodes,R) in enumerate(design):
+        y=data[:,j];w=sigma[:,j]
+        def fun(z):
+            return (R@sersic_intensity(nodes,*np.exp(z))-y)/w
+        lo=np.log([.0001,5.,.35]);hi=np.log([2.,120.,4.])
+        trials=[least_squares(fun,np.log(start),bounds=(lo,hi),loss="soft_l1",
+                             f_scale=2.,x_scale="jac",max_nfev=250,
+                             ftol=1e-9,xtol=1e-9,gtol=1e-9)
+                for start in ([.015,25.,.7],[.03,45.,1.2])]
+        f=min(trials,key=lambda v:v.cost)
+        J=f.jac/np.maximum(np.linalg.norm(f.jac,axis=0),1e-30)
+        rank=int(np.linalg.matrix_rank(J))
+        boundary=bool(np.any(f.active_mask) or np.any(np.minimum(f.x-lo,hi-f.x)<1e-5))
+        good=bool(f.success and rank==3 and not boundary)
+        p.append(np.exp(f.x))
+        details.append(dict(success=bool(f.success),rank=rank,boundary=boundary,usable=good,
+                            objective=float(2*f.cost),all_start_objectives=[float(2*v.cost) for v in trials]))
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if all(v["usable"] for v in details) else "BLOCKED_TRAINING_FIT",
+                parameters=np.asarray(p),bands=details)
+
+
+def mask_recovery_self_test():
+    nodes=np.arange(0.,100.25,.25)
+    R=np.eye(len(nodes))[::4]
+    p=np.array([[.018,24.,.8],[.032,28.,.9]])
+    y=np.column_stack([R@sersic_intensity(nodes,*v) for v in p])
+    f=mask_recovery_fit(y,[(nodes,R)]*2,np.full_like(y,.0005))
+    assert f["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(f["parameters"],p,rtol=1e-5,atol=1e-8)
+    return True
+
+
+def recovery_ring_sum(values,mask,geometry):
+    return np.column_stack([np.bincount(geometry["ring"][mask],weights=values[...,j][mask],minlength=8)
+                            for j in range(2)])
+
+
+def recovery_truth_metrics(estimate,truth,reference):
+    estimate=np.asarray(estimate);truth=np.asarray(truth);reference=np.asarray(reference)
+    delta=estimate-truth
+    # Error relative to positive reference aperture flux, not a division
+    # by potentially zero or negative measured withheld flux.
+    relative=delta.sum(axis=0)/reference
+    return dict(signed_ring_error_nMgy=delta,signed_total_error_nMgy=delta.sum(axis=0),
+                absolute_ring_error_sum_nMgy=np.abs(delta).sum(axis=0),
+                relative_error_to_reference_aperture=relative)
+
+
+def run_mask_recovery(out,prior,isophotes,scene,groups,counts,core,area,east,north,rad,use,union,fine,
+                      images,ivars,kernels,source,xy,jac,noise):
+    for old in (prior,isophotes,scene):
+        for key in ("support_sha256","candidate_source","group_keys","counts"):
+            np.testing.assert_equal(out[key],old[key])
+        for key in ("raw_mean_nMgy_pix","formal_mean_variance"):
+            np.testing.assert_allclose(out[key],old[key],rtol=1e-10,atol=1e-12)
+    out["total10d_self_test_pass"]=mask_recovery_self_test()
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    supports={"outer_complement":use&~(union&~fine),"catalogue_complement":use&~union}
+    results={}
+    for name,n in (("elliptical_exp",1.),("elliptical_dev",4.)):
+        key=name+":outer_profile:constant"
+        ar=isophotes["isophote09_fits"][key]["constant"]
+        g=np.asarray(ar["inner_node"]);old=ar["fits"]["full"]
+        qa,templates=finite_elliptical_template(use.shape,*xy,jac,source,n,kernels)
+        if templates is None:
+            raise ValueError("Frozen compact template blocked")
+        block_template=np.column_stack([group_mean(v,groups,counts) for v in templates])
+        np.testing.assert_allclose(block_template,prior["compact_response"][name],rtol=1e-10,atol=1e-12)
+        out["compact_response"][name]=block_template
+        geometry=restoration_geometry(rad,east,north,g,area)
+        geom=geometry["geom"]
+        rr,_=ellipse(east,north,g);e=east-g[0];nn=north-g[1]
+        nodes=np.arange(0,np.ceil(rr.max()*4)/4+.251,.25)
+        old_model=np.stack([fftconvolve(np.interp(rr,nodes,sersic_intensity(nodes,*old["parameters"][j])),
+                                       kernels[b],mode="same") for j,b in enumerate(FIT_BANDS)],axis=-1)
+        np.testing.assert_allclose(np.column_stack([group_mean(old_model[...,j],groups,counts) for j in range(2)]),
+                                   old["inner_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+        sky=np.asarray(old["sky_coefficients_nMgy_pix"]).ravel()
+        real=np.stack([images[b]-sky[j]-templates[j]*old["compact_flux_nMgy"][j]
+                       for j,b in enumerate(FIT_BANDS)],axis=-1)
+        # Fixed pre-existing correction: real holdout is conditional on
+        # full-data sky/compact/geometry, NOT independent validation.
+        masks={"central":np.hypot(e,nn)<8.,
+               "offset":np.hypot(e-20.,nn-15.)<12.,
+               "opposite_pair":(np.hypot(e-20.,nn-15.)<12.)|(np.hypot(e+20.,nn+15.)<12.),
+               "sector":(e>=0)&(nn>=0)&(rr>=10.)}
+        scenes={"real_conditional":(real,None)}
+        if name=="elliptical_dev":
+            # Truth intentionally differs from archived target and fitting
+            # start. Asymmetry is not represented in the fallback family.
+            p=np.array([[.016,23.,.85],[.029,28.,.9]])
+            base=[np.interp(rr,nodes,sersic_intensity(nodes,*v)) for v in p]
+            theta=np.arctan2(nn,e)
+            for label in ("smooth","asymmetric"):
+                intrinsic=[]
+                for j,v in enumerate(base):
+                    if label=="asymmetric":
+                        v=v*(1.+(.35 if j==0 else .20)*np.cos(theta-.6))
+                        v=v+(.003 if j==0 else .002)*np.exp(-.5*((e-20.)**2+(nn-15.)**2)/4.**2)
+                    intrinsic.append(v)
+                truth=np.stack([fftconvolve(v,kernels[b],mode="same")
+                                for v,b in zip(intrinsic,FIT_BANDS)],axis=-1)
+                scenes[label+"_noiseless"]=(truth,truth)
+                scenes[label+"_residual_stress"]=(truth+(real-old_model),truth)
+        recipes={}
+        for support,base_keep in supports.items():
+            ref_real=recovery_ring_sum(real,base_keep,geometry)
+            np.testing.assert_allclose(ref_real,
+                prior["total10c_restoration"][key]["sersic"]["supports"][support]["methods"]["model"]["observed_ring_flux_nMgy"],
+                rtol=1e-10,atol=1e-9)
+            masks_out={}
+            for mask_name,mask in masks.items():
+                hidden=base_keep&mask;keep=base_keep&~mask
+                if np.any(keep&hidden) or not np.array_equal(keep|hidden,base_keep):
+                    raise ValueError("Artificial mask partition differs")
+                # Reuse original group partition restricted to training,
+                # reindex and recompute group means/IVAR. No hidden values.
+                ids,inv=np.unique(groups[keep],return_inverse=True)
+                gg=np.full(use.shape,-1,int);gg[keep]=inv
+                cc=np.bincount(inv,minlength=len(ids))
+                record=dict(n_train_pixels=int(keep.sum()),n_hidden_pixels=int(hidden.sum()),
+                            n_originally_excluded_pixels=int((geom&~base_keep).sum()),
+                            training_sha256=native_boolean_mask_sha256(keep),
+                            hidden_sha256=native_boolean_mask_sha256(hidden),
+                            n_train_groups=len(cc),scenes={})
+                masks_out[mask_name]=record
+                if hidden.sum()<32 or len(cc)<24:
+                    for label in scenes:
+                        record["scenes"][label]=dict(status="BLOCKED_MASK_SUPPORT")
+                    continue
+                ops=[native_geometry_adjoint(gg,cc,kernels[b],east,north) for b in FIT_BANDS]
+                design=[radialize_adjoint(op,g) for op in ops]
+                variance=np.column_stack([np.bincount(inv,weights=1./ivars[b][keep],minlength=len(cc))/cc**2
+                                          for b in FIT_BANDS])
+                sigma=np.sqrt(variance+np.asarray(noise)[None,:]**2)
+                for label,(values,truth) in scenes.items():
+                    retained=np.full(real.shape,np.nan);retained[keep]=values[keep]
+                    means=np.column_stack([group_mean(retained[...,j],gg,cc) for j in range(2)])
+                    f=mask_recovery_fit(means,design,sigma)
+                    q=dict(status=f["status"],training_fit=f)
+                    record["scenes"][label]=q
+                    if f["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                        continue
+                    model=np.stack([fftconvolve(np.interp(rr,nodes,sersic_intensity(nodes,*f["parameters"][j])),
+                                               kernels[b],mode="same") for j,b in enumerate(FIT_BANDS)],axis=-1)
+                    np.testing.assert_allclose(np.column_stack([group_mean(model[...,j],gg,cc) for j in range(2)]),
+                            np.column_stack([R@sersic_intensity(nd,*f["parameters"][j]) for j,(nd,R) in enumerate(design)]),
+                            rtol=1e-10,atol=1e-12)
+                    archive=dict(corrected_ring_flux_nMgy=recovery_ring_sum(retained,keep,geometry),
+                                 model_diffuse_ring_flux_nMgy=recovery_ring_sum(model,keep,geometry))
+                    restored=restore_aperture(geometry,keep,base_keep,retained,model,archive)
+                    # Only now access hidden real pixels for scoring.
+                    reference=values if truth is None else truth
+                    hidden_flux=recovery_ring_sum(reference,hidden,geometry)
+                    base_flux=recovery_ring_sum(reference,base_keep,geometry).sum(axis=0)
+                    q.update(hidden_reference_ring_flux_nMgy=hidden_flux,reference_base_aperture_flux_nMgy=base_flux,
+                             restoration=restored,metrics={})
+                    if np.any(base_flux<=0):
+                        q["status"]="BLOCKED_NONPOSITIVE_REFERENCE"
+                        continue
+                    for method,v in restored["methods"].items():
+                        cat=v["missing_categories"]["catalogue_excluded"]
+                        estimate=np.asarray(cat["donor_ring_flux_nMgy"])+cat["model_ring_flux_nMgy"]
+                        metrics=recovery_truth_metrics(estimate,hidden_flux,base_flux)
+                        if truth is not None:
+                            truth_full=recovery_ring_sum(truth,geom,geometry)
+                            true_missing=recovery_ring_sum(truth,geom&~keep,geometry)
+                            filled=np.asarray(v["donor_ring_flux_nMgy"])+v["model_ring_flux_nMgy"]
+                            metrics["all_missing"]=recovery_truth_metrics(filled,true_missing,truth_full.sum(axis=0))
+                            metrics["full_aperture"]=recovery_truth_metrics(v["restored_ring_flux_nMgy"],truth_full,truth_full.sum(axis=0))
+                            rec=np.asarray(v["restored_cumulative_flux_nMgy"])[-1]
+                            metrics["full_aperture_delta_mag"]=-2.5*np.log10(rec/truth_full.sum(axis=0)) if np.all(rec>0) else None
+                        q["metrics"][method]=metrics
+                    print("TOTAL-10d",name,support,mask_name,label,q["status"],flush=True)
+            recipes[support]=masks_out
+        results[key]=dict(geometry_node=g,supports=recipes)
+    attempts=[v for q in results.values() for sup in q["supports"].values() for mask in sup.values() for v in mask["scenes"].values()]
+    if len(attempts)!=48:
+        raise ValueError("Unexpected artificial mask census")
+    out.update(total10d_status="DIAGNOSTIC_NOT_ADOPTED",total10d_recovery=results,n_total10d_attempts=len(attempts),
+               total10d_status_counts={k:sum(v["status"]==k for v in attempts) for k in sorted({v["status"] for v in attempts})},
+               total10d_policy="Four fixed artificial masks (central 8 arcsec, offset circle 12 arcsec at east20 north15, opposite pair, positive east/north sector outside elliptical10). Both original clean supports; real conditional EXP/DEV, DEV-only smooth/asymmetric synthetic truth with noiseless and target-residual stress. Refit single Sersic using only retained native group means with recomputed formal IVAR and fixed coherent floor, signed separable soft-L1; two generic starts, retain blocked fits. Hidden pixels are NaN for restoration; reference used only for scoring. Real holdout conditional on full-data geometry/sky/compact correction and includes noise/contamination; not independent truth. Synthetic truth convolved with same finite PSF; residual stress is not independent blank background. Compare all 10c methods with same gates, separate artificial hidden vs all missing and full aperture errors. No method adoption, independent field calibration, restored covariance or asymptotic inference.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -2345,8 +2538,12 @@ def main():
     p.add_argument("--flexible-profile-report",type=Path,help="TOTAL-10a frozen STRUCT-09c")
     p.add_argument("--native-aperture-report",type=Path,help="TOTAL-10b frozen TOTAL-10a")
     p.add_argument("--aperture-covariance-report",type=Path,help="TOTAL-10c frozen TOTAL-10b")
+    p.add_argument("--mask-restoration-report",type=Path,help="TOTAL-10d frozen TOTAL-10c")
     a=p.parse_args()
+    mask_recovery_run=a.mask_restoration_report is not None
     restoration_run=a.aperture_covariance_report is not None
+    if mask_recovery_run and not restoration_run:
+        raise ValueError("TOTAL-10d requires TOTAL-10c parents")
     covariance_run=a.native_aperture_report is not None
     if restoration_run and not covariance_run:
         raise ValueError("TOTAL-10c requires TOTAL-10a/b parents")
@@ -2562,6 +2759,17 @@ def main():
                 len(restoration_previous["total10b_fits"])!=2 or
                 any(q["score_response"]["status"]!="CONDITIONAL_SCORE_RESPONSE" for q in restoration_previous["total10b_fits"].values())):
             raise ValueError("Unexpected TOTAL-10c lineage")
+    if mask_recovery_run:
+        if sha(a.mask_restoration_report)!=TOTAL10C_SHA:
+            raise ValueError("Frozen TOTAL-10c differs")
+        mask_previous=read(a.mask_restoration_report,"joint-scene.json")
+        if (mask_previous["git_commit"]!="da0f482a2dd8d59261f5fc6694a8146c2771bc17" or
+                mask_previous["parent_sha256"]!=dict(restoration_previous["parent_sha256"],aperture_covariance=TOTAL10B_SHA) or
+                mask_previous["git_dirty"] or not mask_previous["originals_unchanged"] or
+                mask_previous["science_adopted"] or mask_previous["geometry_adopted"] or mask_previous["covariance_calibrated"] or
+                mask_previous["masked_flux_reconstructed"] or not mask_previous["total10c_self_test_pass"] or
+                not mask_previous["total10c_aperture_replay_pass"] or mask_previous["n_total10c_models"]!=14):
+            raise ValueError("Unexpected TOTAL-10d lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -2640,7 +2848,15 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if restoration_run:
+    if mask_recovery_run:
+        out["parent_sha256"].update(mask_previous["parent_sha256"],mask_restoration=TOTAL10C_SHA)
+        ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
+                                 np.array([cy,cy,cy-.5,cy+.5])+y0,0)
+        e_j,n_j=offsets(ra_j,dec_j)
+        jac=np.array([[e_j[1]-e_j[0],e_j[3]-e_j[2]],[n_j[1]-n_j[0],n_j[3]-n_j[2]]])
+        run_mask_recovery(out,mask_previous,flexible_previous,sky_previous,groups,counts,core,area,east,north,rad,use,union,fine,
+                          images,ivars,kernels,source,(cx,cy),jac,noise)
+    elif restoration_run:
         out["parent_sha256"].update(restoration_previous["parent_sha256"],aperture_covariance=TOTAL10B_SHA)
         ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
                                  np.array([cy,cy,cy-.5,cy+.5])+y0,0)
@@ -2735,7 +2951,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="total-10c-mask-restoration" if restoration_run else "total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="total-10d-mask-recovery" if mask_recovery_run else "total-10c-mask-restoration" if restoration_run else "total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
