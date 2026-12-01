@@ -2933,6 +2933,208 @@ def run_total10f(out,previous,restored,isophotes,groups,counts,area,east,north,r
                independent_validation=False)
 
 
+# CCD-11a: strict admission and synthetic multi-native-exposure operator.
+TOTAL10F_SHA="82e303ff375228c8e91a6bde8de4f5e17a6f17a9cb681ac8070b8b76ab50cd41"
+CCD_STAR_SCALE_SHA="efc0aeec7e982442ec9a2be79fb90863dc7db9cde3c68cf8876c68b8f013a7cd"
+
+
+def ccd11_joint_self_test():
+    """One common angular profile, separate native PSFs/areas/zero points/skies.
+
+    Known relative scales are essential: free total flux and free absolute
+    scales have an exact multiplicative degeneracy. No data resampling.
+    """
+    truth=np.array([180.,23.,.83])
+    node=np.array([1.7,-2.1,.68,-37.])
+    skies=np.array([.00031,-.00022]) # native counts/s/pixel
+    cases=((.80,0.,1.4,2.4,241,251),(.70,19.,2.2,.65,301,291))
+    inputs=[];inventory=[]
+    for j,(scale,angle,fwhm,factor,ny,nx) in enumerate(cases):
+        yy,xx=np.indices((ny,nx),dtype=float)
+        x=(xx-(nx-1)/2.-.23)*scale
+        y=(yy-(ny-1)/2.+.37)*scale
+        a=np.deg2rad(angle)
+        east=x*np.cos(a)-y*np.sin(a);north=x*np.sin(a)+y*np.cos(a)
+        rad,_=ellipse(east,north,node)
+        circ=np.hypot(east,north)
+        use=((rad<45.)|((circ>=75.)&(circ<88.)))&((xx+2*yy)%7!=0)
+        use&=~((east>12.)&(east<20.)&(north>7.)&(north<16.))
+        key=np.column_stack(((yy[use]//12).astype(int),(xx[use]//12).astype(int),
+                             (rad[use]>=45.).astype(int)))
+        _,inv=np.unique(key,axis=0,return_inverse=True)
+        groups=np.full(use.shape,-1,int);groups[use]=inv
+        counts=np.bincount(inv)
+        width=fwhm/(2*np.sqrt(2*np.log(2))*scale)
+        kx=np.arange(-int(np.ceil(5*width)),int(np.ceil(5*width))+1)
+        k=np.exp(-.5*(kx[:,None]**2+kx[None,:]**2)/width**2);k/=k.sum()
+        nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+        R=response_matrix(rad,nodes,groups,counts,k)
+        area=scale**2
+        F,re,n=truth
+        i0=F/total(1.,re,n,node[2],area)
+        model=sersic_intensity(nodes,i0,re,n)
+        image=fftconvolve(np.interp(rad,nodes,model),k,mode="same")/factor+skies[j]
+        data=group_mean(image,groups,counts)
+        np.testing.assert_allclose(data,R@model/factor+skies[j],rtol=1e-10,atol=1e-12)
+        inputs.append((nodes,R,area,factor,data))
+        inventory.append(dict(pixel_scale_arcsec=scale,rotation_deg=angle,psf_fwhm_arcsec=fwhm,
+                              nMgy_per_count_per_second=factor,n_pixels=int(use.sum()),n_groups=len(counts)))
+    def objective(z):
+        F,re,n=np.exp(z[:3])
+        return np.concatenate([(R@sersic_intensity(nodes,F/total(1.,re,n,node[2],area),re,n)/factor
+                       +z[3+j]*.001-y)/.001 for j,(nodes,R,area,factor,y) in enumerate(inputs)])
+    fit=least_squares(objective,np.r_[np.log([130.,30.,1.]),0.,0.],
+                      bounds=(np.r_[np.log([.01,5.,.35]),-np.inf,-np.inf],
+                              np.r_[np.log([1e5,120.,4.]),np.inf,np.inf]),
+                      x_scale="jac",ftol=1e-11,xtol=1e-11,gtol=1e-11,max_nfev=300)
+    J=fit.jac/np.maximum(np.linalg.norm(fit.jac,axis=0),1e-30)
+    assert fit.success and np.linalg.matrix_rank(J)==5 and not np.any(fit.active_mask)
+    np.testing.assert_allclose(np.exp(fit.x[:3]),truth,rtol=1e-6,atol=1e-7)
+    np.testing.assert_allclose(fit.x[3:]*.001,skies,atol=1e-10)
+    # Exact scale gauge: changing F and both conversion factors by the
+    # same multiplier leaves every predicted count-rate unchanged.
+    for nodes,R,area,factor,y in inputs:
+        re,n=truth[1:]
+        v=R@sersic_intensity(nodes,truth[0]/total(1.,re,n,node[2],area),re,n)/factor
+        w=R@sersic_intensity(nodes,2*truth[0]/total(1.,re,n,node[2],area),re,n)/(2*factor)
+        np.testing.assert_allclose(v,w,rtol=1e-12,atol=1e-12)
+    return dict(pass_=True,exposures=inventory,truth_total_re_n=truth,recovered_total_re_n=np.exp(fit.x[:3]),
+                truth_sky_counts_per_s=skies,recovered_sky_counts_per_s=fit.x[3:]*.001,
+                objective=float(2*fit.cost),rank=int(np.linalg.matrix_rank(J)),
+                absolute_scale_gauge_test_pass=True)
+
+
+def ccd11_main():
+    from benchmark_bk5n_ccd_download import digest,frozen,LINEAGE_SHA
+    from benchmark_bk5n_ccd_matched import CCD_SHA,SCENE_SHA,sky_geometry,compare_wcs
+    from benchmark_bk5n_ccd_multiexposure import MULTI_SHA,SPATIAL_SHA,EXP_IDS,read_product
+    from benchmark_bk5n_ccd_star_scale import DETECTOR_SHA
+    from astropy.wcs import WCS
+    p=argparse.ArgumentParser(description="CCD-11a strict admission; no real galaxy fit or quarantine access")
+    p.add_argument("--ccd11-preflight",action="store_true",required=True)
+    for name in ("directory","asymptotic-report","lineage-report","ccd-report","multiexposure-report","star-scale-report"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args()
+    root=a.directory.resolve(strict=True);repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):
+        raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    if git("rev-parse","HEAD:scripts/benchmark_bk5n_ccd_multiexposure.py")!="eaff36b2ef446d03453b4496c24f03ee5371976f":
+        raise ValueError("Frozen strict reader differs")
+    if digest(a.asymptotic_report)!=TOTAL10F_SHA or digest(a.multiexposure_report)!=MULTI_SHA:
+        raise ValueError("Frozen archive differs")
+    tot=read(a.asymptotic_report,"joint-scene.json")
+    if (tot["git_commit"]!="637ab5e9eb0d21c96e01618336421ddd2329b4b2" or tot["git_dirty"]
+            or not tot["originals_unchanged"] or not tot["total10f_self_test_pass"]
+            or tot["n_total10f_attempts"]!=144 or tot["science_adopted"]
+            or tot["covariance_calibrated"] or tot["geometry_adopted"] or tot["masked_flux_reconstructed"]):
+        raise ValueError("Unexpected TOTAL-10f lineage")
+    lineage=frozen(a.lineage_report,LINEAGE_SHA)
+    ccd=frozen(a.ccd_report,CCD_SHA)
+    stars=frozen(a.star_scale_report,CCD_STAR_SCALE_SHA)
+    with zipfile.ZipFile(a.multiexposure_report) as z:
+        if z.testzip() is not None:
+            raise ValueError("Multiexposure CRC failure")
+        multi=json.loads(z.read("ccd-multiexposure.json"))
+        if hashlib.sha256(z.read("native-center-samples.npz")).hexdigest()!=multi["npz_sha256"]:
+            raise ValueError("Multiexposure NPZ digest mismatch")
+    if (multi["science_adopted"] or multi["quarantine_used"] or multi["failures"]
+            or not multi["originals_unchanged"] or not multi["replay_77275_pass"]
+            or multi["parent_sha256"]!=dict(ccd=CCD_SHA,lineage=LINEAGE_SHA,download=DOWNLOAD_SHA,
+                                           scene=SCENE_SHA,spatial=SPATIAL_SHA)
+            or stars["science_adopted"] or stars["quarantine_used"] or stars["calibration_adopted"]
+            or not stars["originals_unchanged"]
+            or stars["parent_sha256"]!=dict(ccd=CCD_SHA,lineage=LINEAGE_SHA,download=DOWNLOAD_SHA,
+                                           scene=SCENE_SHA,detector=DETECTOR_SHA)):
+        raise ValueError("Unexpected CCD diagnostic parents")
+    synth=ccd11_joint_self_test()
+    rows={str(r["expnum"]):r for r in lineage["samples"]["dr11/1508p682"]["rows"]
+          if r["filter"]=="z" and str(r["expnum"]) in EXP_IDS}
+    if set(rows)!=set(EXP_IDS):
+        raise ValueError("Frozen exposure census differs")
+    result={};checked={}
+    node=np.asarray(tot["total10f_fits"]["elliptical_dev:outer_profile:constant"]["geometry_node"])
+    for exp in EXP_IDS:
+        triplet=ccd["triplets"][exp]
+        items={v["role"]:v for v in ccd["results"] if v["expnum"]==exp}
+        roles={k:v["status"] for k,v in items.items()}
+        record=dict(role_status=roles,triplet_bytes_verified=bool(triplet["bytes_verified"]),
+                    native_shape_verified=bool(triplet["same_selected_hdu_shape"]),filter="z",
+                    relative_scale_adopted=False,psf_adopted=False)
+        result[exp]=record
+        if not (triplet["bytes_verified"] and triplet["same_selected_hdu_shape"] and
+                set(roles)=={"ooi","oow","ood"} and all(x=="ARCHIVE_BYTES_VERIFIED" for x in roles.values())):
+            record["status"]="HOLD_INCOMPLETE_VERIFIED_TRIPLET"
+            continue
+        row=rows[exp];arrays={};headers={}
+        for role,item in items.items():
+            src=root/item["relative_path"]
+            if src.is_symlink() or not src.is_file() or digest(src)!=item["sha256"]:
+                raise ValueError("Strict archive SHA-256 mismatch")
+            arrays[role],headers[role],_=read_product(src,row,item)
+            checked[item["relative_path"]]=item["sha256"]
+        im,wt,dq=(arrays[k] for k in ("ooi","oow","ood"))
+        w=WCS(headers["ooi"]).celestial
+        for role in ("oow","ood"):
+            if compare_wcs(w,headers[role],im.shape)["status"]!="MATCH":
+                raise ValueError("Strict exposure auxiliary WCS mismatch")
+        window,center,area,east,north,r=sky_geometry(w,im.shape)
+        x0,y0,x1,y1=window;sl=np.s_[y0:y1,x0:x1]
+        valid=np.isfinite(im[sl])&np.isfinite(wt[sl])&(wt[sl]>0)&(dq[sl]==0)
+        yy,xx=np.mgrid[y0:y1,x0:x1]
+        ny,nx=im.shape
+        edge=np.minimum(np.minimum(xx,nx-1-xx),np.minimum(yy,ny-1-yy))
+        rad,_=ellipse(east,north,node)
+        target=rad<75.
+        # Coverage only, no sky measurement, no unverified DQ use.
+        guard_results={}
+        for guard in (0,64,128):
+            safe=valid&(edge>=guard)
+            target_keep=safe&target
+            sky_keep=safe&(r>=120.)&(r<=210.)
+            rings=[]
+            for lo,hi in zip(TOTAL_EDGES[:-1],TOTAL_EDGES[1:]):
+                geom=(rad>=lo)&(rad<hi)
+                rings.append(dict(lo=float(lo),hi=float(hi),sampled_detector_pixels=int(geom.sum()),
+                                  strict_pixels=int((geom&safe).sum())))
+            guard_results[str(guard)]=dict(target_sampled_pixels=int(target.sum()),target_strict_pixels=int(target_keep.sum()),
+                                          sky_strict_pixels_before_catalogue_veto=int(sky_keep.sum()),rings=rings)
+        # This is not a full geometric coverage fraction: detector edges
+        # can truncate the aperture before the native pixel census.
+        record.update(status="STRICT_BYTES_AND_NATIVE_MASK_ONLY",window_xyxy=window,
+                      center_xy=center,pixel_area_arcsec2=area,guard_census=guard_results,
+                      conditional_catalogue_zero_point=float(row["ccdzpt"]),
+                      target_geometry_node=node)
+        del arrays,headers,im,wt,dq
+    eligible=[k for k,v in result.items() if v["status"]=="STRICT_BYTES_AND_NATIVE_MASK_ONLY"]
+    if eligible!=["77275"]:
+        raise ValueError("Unexpected strict exposure census")
+    for rel,expected in checked.items():
+        if digest(root/rel)!=expected:
+            raise RuntimeError("Strict archive original changed")
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:
+        raise RuntimeError("Checkout changed")
+    out=dict(status="HOLD_REAL_MULTIEXPOSURE",science_adopted=False,geometry_adopted=False,
+             covariance_calibrated=False,calibration_adopted=False,quarantine_used=False,
+             originals_unchanged=True,git_commit=commit,git_dirty=False,
+             parent_sha256=dict(asymptotic=TOTAL10F_SHA,ccd=CCD_SHA,lineage=LINEAGE_SHA,
+                                multiexposure=MULTI_SHA,star_scale=CCD_STAR_SCALE_SHA),
+             synthetic_joint_operator=synth,exposures=result,strict_exposures=eligible,
+             star_scale_comparisons={k:dict(n=v["n"],status=v["status"]) for k,v in stars["comparisons"].items()},
+             blockers=["Only one fully verified z triplet","No verified relative scale adopted",
+                       "No measured per-exposure PSF adopted","No native g/r exposure acquisition in this receipt"],
+             checked_strict_original_sha256=checked,
+             policy="No network or quarantine reads. Exact verified triplet replay and DQ=0 positive IVAR support census on strict z exposure; geometric counts are detector-sampled only, sky counts before catalogue veto. Synthetic two native grids with different known PSFs, pixel areas and photometric scales; common angular Sersic and separate native skies. No real flux inference, no z adoption or independent validation.")
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"ccd-11a-native-preflight-{stamp}.json"
+    with dest.open("x",encoding="utf-8") as f:
+        json.dump(clean(out),f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -3419,4 +3621,5 @@ def main():
     print("Report:",dest,flush=True)
     return 0
 if __name__=="__main__":
-    raise SystemExit(main())
+    import sys
+    raise SystemExit(ccd11_main() if "--ccd11-preflight" in sys.argv[1:] else main())
