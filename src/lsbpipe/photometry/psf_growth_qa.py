@@ -80,9 +80,78 @@ def inspect_stellar_growth(*, radii, signed_fluxes, ratio_bounds,
                 sample_modified=False, psf_validated=False)
 
 
+# Fixed exploratory recipe; not tuned on BK5N training or holdout results.
+ROBUST_SKY_POLICY = dict(huber_c=1.345, max_iter=100, relative_tol=1e-8,
+                         max_condition=1e6, n_sectors=8)
+
+
+def _robust_plane(design, values, base_weights):
+    """MAD-rescaled Huber IRLS, with explicit rank/convergence diagnostics."""
+    import numpy as np
+    a, v, base = map(lambda z: np.asarray(z, dtype=float),
+                     (design, values, base_weights))
+    policy = ROBUST_SKY_POLICY
+    coeff = np.array([np.median(v), 0., 0.])
+    floor = max(np.finfo(float).tiny, 64*np.finfo(float).eps *
+                max(float(np.max(np.abs(v))), np.finfo(float).tiny))
+    def weights(c):
+        res = v-a@c
+        scale = max(float(1.4826*np.median(np.abs(res-np.median(res)))), floor)
+        robust = np.minimum(1., policy["huber_c"]*scale/np.maximum(np.abs(res), floor))
+        return res, scale, base*robust
+    def solve(w):
+        sw = np.sqrt(w)
+        c, _, rank, sing = np.linalg.lstsq(a*sw[:,None], v*sw, rcond=None)
+        cond = float(sing[0]/sing[-1]) if sing[-1]>0 else float("inf")
+        return c, int(rank), cond
+    for iteration in range(1, policy["max_iter"]+1):
+        _, scale, w = weights(coeff)
+        new, rank, cond = solve(w)
+        if rank!=3 or cond>policy["max_condition"] or not np.isfinite(new).all():
+            return dict(status="BLOCKED_ROBUST_RANK", rank=rank,
+                        condition=cond if np.isfinite(cond) else None, iterations=iteration)
+        change = float(np.max(np.abs(new-coeff)))
+        coeff = new
+        if change <= max(floor, policy["relative_tol"]*scale):
+            break
+    else:
+        return dict(status="BLOCKED_ROBUST_CONVERGENCE", iterations=iteration)
+    res, scale, w = weights(coeff)
+    _, rank, cond = solve(w)
+    if rank!=3 or cond>policy["max_condition"]:
+        return dict(status="BLOCKED_ROBUST_RANK", rank=rank,
+                    condition=cond if np.isfinite(cond) else None, iterations=iteration)
+    return dict(status="MEASURED_DIAGNOSTIC", coefficients_scaled=coeff.tolist(),
+                rank=rank, condition=cond, iterations=iteration, residual_mad_scale=scale,
+                residual_p01_p99=np.percentile(res,[1,99]).tolist(),
+                effective_weights=w.tolist(), base_weights=base.tolist(),
+                residuals=res.tolist(), effective_n=float(w.sum()**2/np.sum(w*w)))
+
+
+def _robust_sky_diagnostics(im, sky, design, theta, hi):
+    import numpy as np
+    vals = im[sky]
+    sec = np.minimum((theta[sky]/(np.pi/4)).astype(int),7)
+    counts = np.bincount(sec,minlength=8)
+    balanced = 1./counts[sec]
+    balanced /= balanced.mean()
+    result = dict(policy=dict(ROBUST_SKY_POLICY), sky_yx=np.argwhere(sky).tolist(),
+                  sky_values=vals.tolist(), sector_index=sec.tolist(),
+                  sectors=[dict(index=i,n=int(counts[i]),
+                                median=float(np.median(vals[sec==i])) if counts[i] else None)
+                           for i in range(8)], models={})
+    for name,base in (("huber_plane",np.ones(len(vals))), ("sector_huber_plane",balanced)):
+        fit = _robust_plane(design[sky],vals,base)
+        if fit["status"]=="MEASURED_DIAGNOSTIC":
+            c=fit["coefficients_scaled"]
+            fit["plane"]=[c[0],c[1]/hi,c[2]/hi]
+        result["models"][name]=fit
+    return result
+
+
 def measure_native_stellar_growth(image, valid, *, center_xy, fwhm_pix,
                                   radii_fwhm, sky_inner_pix, sky_outer_pix,
-                                  quadrature=16):
+                                  quadrature=16, robust_sky=False):
     """Native signed aperture sums, finite support, constant vs plane sky.
 
     Fractional native pixel areas use uniform midpoint quadrature. No image
@@ -139,6 +208,13 @@ def measure_native_stellar_growth(image, valid, *, center_xy, fwhm_pix,
                       plane_condition=float(sing[0]/sing[-1]))
     residuals={"constant":np.where(mask,im-med,0.),
                "plane":np.where(mask,im-design@coeff,0.)}
+    if robust_sky:
+        extra = _robust_sky_diagnostics(im,sky,design,theta,hi)
+        extra["aperture_fluxes"] = {name: [] for name in extra["models"]}
+        robust_residuals = {name: np.where(mask, im-design@np.asarray(fit["coefficients_scaled"]),0.)
+                            for name,fit in extra["models"].items()
+                            if fit["status"]=="MEASURED_DIAGNOSTIC"}
+        out["robust_sky"] = extra
     offsets=(np.arange(quadrature)+.5)/quadrature-.5
     rows=[]
     for radius in r:
@@ -155,6 +231,10 @@ def measure_native_stellar_growth(image, valid, *, center_xy, fwhm_pix,
             raise RuntimeError("Sky and aperture support overlap")
         area=float(weights.sum())
         support=float(weights[mask].sum())
+        if robust_sky:
+            for name in extra["models"]:
+                extra["aperture_fluxes"][name].append(
+                    float(np.sum(weights*robust_residuals[name])) if name in robust_residuals else None)
         rows.append(dict(radius_pix=float(radius),sampled_area_pix2=area,
                          valid_area_pix2=support,
                          full_support=bool(not np.any((weights>0)&~mask)),
@@ -168,4 +248,11 @@ def measure_native_stellar_growth(image, valid, *, center_xy, fwhm_pix,
             [v/flux[-1] for v in flux[:-1]]
             if all(t["full_support"] for t in rows) and all(v>0 for v in flux)
             else None)
+    if robust_sky:
+        extra["finite_aperture_ratios"] = {}
+        for name,flux in extra["aperture_fluxes"].items():
+            extra["finite_aperture_ratios"][name] = (
+                [v/flux[-1] for v in flux[:-1]]
+                if all(t["full_support"] for t in rows) and all(v is not None and v>0 for v in flux)
+                else None)
     return out

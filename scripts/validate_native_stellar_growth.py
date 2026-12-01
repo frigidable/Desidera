@@ -1,6 +1,6 @@
 """CORE-02b: replay frozen T03b cohort and measure native fractional growth. No fit or science adoption."""
 from __future__ import annotations
-import argparse, json, platform, subprocess, zipfile
+import argparse, csv, io, json, platform, subprocess, zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np
@@ -11,11 +11,12 @@ from benchmark_kdg61_sky import circle_union
 from lsbpipe.photometry.native_fits import load_native_legacy_quartet
 from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
 from lsbpipe.photometry.psf_empirical import _target_exclusion
-from lsbpipe.photometry.psf_growth_qa import measure_native_stellar_growth
+from lsbpipe.photometry.psf_growth_qa import measure_native_stellar_growth, ROBUST_SKY_POLICY
 from lsbpipe.photometry.sky_masks import native_boolean_mask_sha256
 
 FACTOR_SHA="36ed756871797f8b55ce2841cb3a745ed78a1414404946c2d77260601f490242"
 FACTOR_COMMIT="3145e360a4eb203cdc23dbbb866d387a26f4c5ce"
+PREVIOUS_SHA="86f39c65122d569da4918d89a98aff9ba8b97a90c21c958406e9ec1680e46bde"
 WIDTH=81
 HALF=WIDTH//2
 RINGS=((0.,1.),(1.,2.),(2.,3.),(3.,4.),(4.25,4.75))
@@ -30,12 +31,67 @@ def ring_support(rr,theta,valid,fwhm):
             fraction=float(good.sum()/m.sum()) if m.any() else 0.,octants=sectors))
     return out
 
+def compare_replay(actual, expected, path="root"):
+    """Strict structure and identities; tolerate only roundoff in float fields."""
+    if isinstance(expected,dict):
+        if not isinstance(actual,dict) or actual.keys()!=expected.keys():
+            raise ValueError("Replay keys differ: "+path)
+        for k in expected: compare_replay(actual[k],expected[k],path+"/"+k)
+    elif isinstance(expected,list):
+        if not isinstance(actual,list) or len(actual)!=len(expected):
+            raise ValueError("Replay sequence differs: "+path)
+        for i,(a,b) in enumerate(zip(actual,expected)): compare_replay(a,b,path+f"/{i}")
+    elif isinstance(expected,float):
+        if not isinstance(actual,(float,int)) or not np.isclose(actual,expected,rtol=1e-10,atol=1e-12):
+            raise ValueError("Replay numerical mismatch: "+path)
+    elif type(actual)!=type(expected) or actual!=expected:
+        raise ValueError("Replay value differs: "+path)
+
+
+def summary_csv(bands):
+    """All eligible rows, including missing/negative/failed measurements."""
+    buf=io.StringIO(newline="")
+    keys=["band","star_id","gaia_source_id","role","scale","model","status","full_support",
+          "f1","f2","f3","f1_f3","f2_f3","nonpositive","nonmonotone","sky_center","condition"]
+    w=csv.DictWriter(buf,fieldnames=keys);w.writeheader()
+    for band,br in bands.items():
+        for rec in br["measurements"]:
+            for scale,recipe in rec["recipes"].items():
+                for name in ("constant","plane","huber_plane","sector_huber_plane"):
+                    row=dict(band=band,star_id=rec["star_id"],gaia_source_id=str(rec["gaia_source_id"]),role=rec["role"],scale=scale,model=name,status=recipe["status"])
+                    if recipe["status"]=="MEASURED_DIAGNOSTIC":
+                        ap=recipe["apertures"]; row["full_support"]=all(a["full_support"] for a in ap)
+                        if name in ("constant","plane"):
+                            flux=[a["signed_flux"][name] for a in ap]; ratios=recipe["finite_aperture_ratios"][name]
+                            row["sky_center"]=recipe["sky"]["median"] if name=="constant" else recipe["sky"]["plane"][0]
+                            if name=="plane": row["condition"]=recipe["sky"]["plane_condition"]
+                        else:
+                            e=recipe["robust_sky"]; fit=e["models"][name];row["status"]=fit["status"]
+                            flux=e["aperture_fluxes"][name];ratios=e["finite_aperture_ratios"][name]
+                            if "plane" in fit:row["sky_center"]=fit["plane"][0]
+                            row["condition"]=fit.get("condition")
+                        row.update(zip(("f1","f2","f3"),flux))
+                        if all(f is not None for f in flux):
+                            row["nonpositive"]=any(f<=0 for f in flux)
+                            row["nonmonotone"]=any(b<a for a,b in zip(flux,flux[1:]))
+                        if ratios is not None:row.update(zip(("f1_f3","f2_f3"),ratios))
+                    w.writerow(row)
+    return buf.getvalue()
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","baseline-report","moffat-report","noise-report","factorial-report"):
         p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--joint-report",type=Path,required=True)
+    p.add_argument("--previous-report",type=Path,help="Enable CORE-02c with exact frozen CORE-02b receipt")
     a=p.parse_args();root=a.directory.resolve(strict=True)
+    robust=a.previous_report is not None
+    if robust:
+        if sha(a.previous_report)!=PREVIOUS_SHA:raise ValueError("Frozen CORE-02b differs")
+        prior=read(a.previous_report,"native-stellar-growth.json")
+        if prior["science_adopted"] or prior["git_dirty"] or not prior["originals_unchanged"]:
+            raise ValueError("Unexpected CORE-02b receipt status")
     hashes={k:sha(getattr(a,k+"_report")) for k in ("download","baseline","moffat","noise","factorial")}
     if hashes!={"download":DOWNLOAD_SHA,"baseline":BASE_SHA,"moffat":MOFFAT_SHA,"noise":NOISE_SHA,"factorial":FACTOR_SHA}:
         raise ValueError("Frozen receipt hash mismatch")
@@ -75,6 +131,10 @@ def main():
         eligibility="Complete core <1FWHM, >=50% in all other declared rings, >=4 occupied octants each, all 81px stamp inside native brick and 4.75FWHM within stamp. Minimum 10 train/3 holdout. Engineering only.",
         measurement_policy="Frozen T03b mask and DAO centroid, no refitting or membership change. Circular fractional native pixel area (midpoint quadrature16). R=1,2,3 times either original prior or geometric mean training-only Moffat axes. Identical sky center pixels 4.25–4.75 prior FWHM for both scales, median versus unweighted plane; no clipping, no adopted sky. Partial signed observed flux retained, normalized ratios only for full support. No model correction, no exact celestial area, no noise calibration.",
         bands={})
+    if robust:
+        out["parent_sha256"]["core02b"]=PREVIOUS_SHA
+        out["robust_sky_policy"]=dict(ROBUST_SKY_POLICY)
+        out["robust_sky_scope"]="Exploratory fixed recipes, no threshold tuning, no selection, no scientific adoption. Existing holdout already inspected. Model closure deferred."
     for b in BANDS:
         rec=fac["bands"][b];old=base["bands"][b].get("report",base["bands"][b].get("diagnostics"))
         ref=moff["bands"][b]["report"]
@@ -145,18 +205,32 @@ def main():
                     rec["recipes"][label]=measure_native_stellar_growth(
                         cut["image"],cut["weights"]>0,center_xy=cut["center_in_cutout"],
                         fwhm_pix=scale,radii_fwhm=(1.,2.,3.),sky_inner_pix=4.25*fwhm,
-                        sky_outer_pix=4.75*fwhm,quadrature=16)
+                        sky_outer_pix=4.75*fwhm,quadrature=16,robust_sky=robust)
+            if robust and b=="g" and star["star_id"]=="star-0114":
+                br["stress_star_native_stamp"]=dict(star_id=star["star_id"],
+                    center_xy=list(cut["center_in_cutout"]),image_on_valid_support=cut["image"].tolist(),
+                    valid=(cut["weights"]>0).tolist())
             br["measurements"].append(rec)
+        if robust:
+            # Strip only newly added fields; all original values must replay.
+            legacy=dict(br)
+            legacy.pop("stress_star_native_stamp",None)
+            legacy["measurements"]=[dict(m,recipes={k:{kk:vv for kk,vv in v.items() if kk!="robust_sky"}
+                for k,v in m["recipes"].items()}) for m in br["measurements"]]
+            compare_replay(clean(legacy),prior["bands"][b],b)
+            br["core02b_replay_pass"]=True
         print(b,"replayed",len(evidence),"measured",len(br["measurements"]),flush=True)
     for rel,e in entries.items():
         if sha(root/rel)!=e["sha256"]: raise RuntimeError("Original changed: "+rel)
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"core-02b-native-stellar-growth-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="core-02c-robust-sky" if robust else "core-02b-native-stellar-growth"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("native-stellar-growth.json",json.dumps(clean(out),indent=2,allow_nan=False))
+            if robust:z.writestr("stellar-growth-paired.csv",summary_csv(out["bands"]))
         tmp.rename(dest)
     finally:
         tmp.unlink(missing_ok=True)

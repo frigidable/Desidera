@@ -127,3 +127,57 @@ def test_native_reject_nonfinite_valid_and_nonboolean():
         native(im,m)
     with pytest.raises(ValueError):
         native(im,m.astype(int))
+
+
+def test_robust_sky_opt_in_preserves_legacy_and_clean_plane():
+    im,m=native_case()
+    old=native(im,m)
+    new=native(im,m,robust_sky=True)
+    extra=new.pop("robust_sky")
+    assert new==old
+    for name,fit in extra["models"].items():
+        assert fit["status"]=="MEASURED_DIAGNOSTIC"
+        assert fit["plane"]==pytest.approx([5.,.02,-.01],abs=1e-10)
+        assert extra["aperture_fluxes"][name]==pytest.approx([100.]*3,abs=1e-8)
+
+
+@pytest.mark.parametrize("asymmetric_mask",[False,True])
+def test_robust_sky_contaminated_sector(asymmetric_mask):
+    im,m=native_case()
+    y,x=np.indices(im.shape,dtype=float); x-=40.2; y-=39.8
+    r=np.hypot(x,y); th=np.mod(np.arctan2(y,x),2*np.pi)
+    sky=(r>=21.25)&(r<23.75)
+    im[sky&(th<np.pi/4)]+=30.
+    if asymmetric_mask:
+        m[sky&(th>np.pi)&(th<1.5*np.pi)]=False
+    out=native(im,m,robust_sky=True)
+    assert abs(out["apertures"][-1]["signed_flux"]["plane"]-100)>100
+    extra=out["robust_sky"]
+    for name,fit in extra["models"].items():
+        assert fit["status"]=="MEASURED_DIAGNOSTIC"
+        assert extra["aperture_fluxes"][name]==pytest.approx([100.]*3,abs=1e-5)
+        assert len(fit["effective_weights"])==out["sky_pixels"]
+    base=np.array(extra["models"]["sector_huber_plane"]["base_weights"])
+    sec=np.array(extra["sector_index"])
+    sums=[base[sec==i].sum() for i in np.unique(sec)]
+    assert sums==pytest.approx([sums[0]]*len(sums))
+
+
+def test_robust_sky_signed_and_partial_support():
+    im,m=native_case(); im[40,40]-=200; m[40,41]=False
+    extra=native(im,m,robust_sky=True)["robust_sky"]
+    for name in extra["models"]:
+        assert extra["aperture_fluxes"][name][0]<0
+        assert extra["finite_aperture_ratios"][name] is None
+
+
+def test_robust_sky_noisy_gradient_and_outliers():
+    im,m=native_case(); rng=np.random.default_rng(42)
+    y,x=np.indices(im.shape,dtype=float); r=np.hypot(x-40.2,y-39.8)
+    sky=(r>=21.25)&(r<23.75)
+    im[sky]+=rng.normal(0,.01,sky.sum()); im[sky&(x>59)&(y>40)]+=5.
+    out=native(im,m,robust_sky=True)
+    for name,fit in out["robust_sky"]["models"].items():
+        assert fit["status"]=="MEASURED_DIAGNOSTIC"
+        assert abs(fit["plane"][0]-5.)<.01
+        assert abs(out["robust_sky"]["aperture_fluxes"][name][-1]-100)<8
