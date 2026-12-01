@@ -382,6 +382,160 @@ def scene_trials(blocks,nodes,noise,off,truth,truthflux,node,area,archive,partit
     return result
 
 
+# SCENE-06b: same photons, two possible memberships, known-position compact knot.
+SCENE_NUISANCE_SHA="b9e0e29e36f1b0d61498af6072149a6dd747a1b3a1d757402dce5454d001e4f4"
+KNOT_FRACTION=.05
+KNOT_METHODS=("baseline","complement_only","profile_positive","explicit_compact")
+
+
+def knot_locations(rad,use,partition,kernels):
+    """Geometry-only paired locations; fixed radial bins, no intensity ranking."""
+    candidates={}
+    for name,mask in (("catalog",use&partition),("complement",use&~partition)):
+        ok=mask.copy()
+        for b in FIT_BANDS:
+            k=kernels[b]
+            ok &= fftconvolve(use.astype(float),k[::-1,::-1],mode="same")>=1.-1e-10
+            ok &= fftconvolve(mask.astype(float),k[::-1,::-1],mode="same")>=.90
+        candidates[name]=ok
+    for lo,hi in ((20.,25.),(25.,30.),(15.,20.),(30.,35.)):
+        selection={}
+        for name,ok in candidates.items():
+            yy,xx=np.nonzero(ok&(rad>=lo)&(rad<hi))
+            if not len(xx):
+                break
+            j=int(np.argmin(abs(rad[yy,xx]-(lo+hi)/2)))
+            selection[name]=dict(xy_local_pix=[int(xx[j]),int(yy[j])],
+                                 radius_arcsec=float(rad[yy[j],xx[j]]))
+        if len(selection)==2:
+            return dict(status="PAIRED_GEOMETRIC_SUPPORT",radial_bin_arcsec=[lo,hi],locations=selection)
+    return dict(status="BLOCKED_PAIRED_GEOMETRIC_SUPPORT",locations={},
+                eligible_centers={name:int((ok&(rad>=15.)&(rad<35.)).sum()) for name,ok in candidates.items()})
+
+
+def knot_block_template(blocks,use,partition,kernels,origin,location,name):
+    """Exact mean on each retained stratum, from a finite unit-mass native PSF."""
+    lookup={tuple(k):i for i,k in enumerate(blocks["keys"])}
+    x,y=location["xy_local_pix"]
+    sums=np.zeros((len(lookup),2))
+    masses=[]
+    for j,b in enumerate(FIT_BANDS):
+        k=np.asarray(kernels[b],float)
+        hy,hx=np.array(k.shape)//2
+        if not (x-hx>=0 and y-hy>=0 and x+hx<use.shape[1] and y+hy<use.shape[0]):
+            raise ValueError("Knot outside native crop")
+        yy,xx=np.nonzero(k>0)
+        values=k[yy,xx]
+        yy+=y-hy;xx+=x-hx
+        if float(values[~use[yy,xx]].sum())>1e-10:
+            raise ValueError("Knot support mismatch")
+        keep=use[yy,xx];yy,xx,values=yy[keep],xx[keep],values[keep]
+        flag=partition[yy,xx].astype(int)
+        mass=float(values[flag==int(name=="catalog")].sum())
+        if mass<.90-1e-10:
+            raise ValueError("Knot stratum mass mismatch")
+        masses.append(mass)
+        for xp,yp,st,v in zip(xx,yy,flag,values):
+            index=lookup[((int(xp)+origin[0])//TILE,(int(yp)+origin[1])//TILE,int(st))]
+            sums[index,j]+=v
+    np.testing.assert_allclose(sums.sum(axis=0),1.,rtol=0,atol=1e-10)
+    return sums/blocks["counts"][:,None],masses
+
+
+def fit_explicit_knot(data,sigma,tau,response,nodes,template):
+    """Known position and finite PSF; nonnegative compact amplitude per band."""
+    if (template.shape!=data.shape or np.any(template<0) or
+            not np.isfinite(template).all() or np.any(template.max(axis=0)<=0)):
+        raise ValueError("Invalid compact template")
+    scale=np.median(sigma,axis=0)/template.max(axis=0)
+    lo=np.r_[np.log([.0001,5.,.35]*2),0.,0.]
+    hi=np.r_[np.log([2.,120.,4.]*2),np.inf,np.inf]
+    z0=np.r_[np.log([.015,45.,1.,.028,45.,1.]),0.,0.]
+    def model(z):
+        p=np.exp(z[:6].reshape(2,3))
+        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        return gal,template*(scale*z[6:])
+    def objective(z):
+        gal,compact=model(z)
+        return transformed(gal+compact-data,sigma,tau).ravel()
+    f=least_squares(objective,z0,bounds=(lo,hi),max_nfev=250,ftol=1e-8,xtol=1e-8,gtol=1e-8)
+    norm=np.linalg.norm(f.jac,axis=0)
+    j=f.jac/np.where(norm>0,norm,1.)
+    rank=int(np.linalg.matrix_rank(j))
+    singular=np.linalg.svd(j,compute_uv=False)
+    boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5))
+    gal,compact=model(f.x)
+    return dict(recovery_status="INTERIOR_FULL_RANK" if f.success and rank==8 and not boundary else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,jacobian_rank=rank,nfev=f.nfev,
+                scaled_singular_values=singular,compact_amplitude_at_zero=f.active_mask[6:]<0,
+                recovered_parameters=np.exp(f.x[:6].reshape(2,3)),compact_flux_nMgy=scale*f.x[6:],
+                conditional_objective=float(2*f.cost),conditional_covariance=None,
+                model_galaxy_mean_nMgy_pix=gal,model_compact_mean_nMgy_pix=compact,
+                raw_residuals_nMgy_pix=gal+compact-data)
+
+
+def knot_self_test():
+    nodes=np.linspace(0,100,101)
+    response=[np.eye(len(nodes))]*2
+    p=np.array([[.018,26.,.7],[.032,26.,.7]])
+    gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+    template=np.zeros_like(gal);template[25]=1.
+    flux=np.array([.005,.008])
+    sigma=np.full_like(gal,.0005)
+    fit=fit_explicit_knot(gal+template*flux,sigma,2*sigma,response,nodes,template)
+    if fit["recovery_status"]!="INTERIOR_FULL_RANK":
+        raise RuntimeError("Explicit knot synthetic fit blocked")
+    np.testing.assert_allclose(fit["recovered_parameters"],p,rtol=1e-5,atol=1e-8)
+    np.testing.assert_allclose(fit["compact_flux_nMgy"],flux,rtol=1e-5,atol=1e-8)
+    # Exact stratum aggregation with native integer placement.
+    use=np.ones((128,128),bool);part=np.zeros_like(use);part[:64,:64]=True
+    keys=np.array([[0,0,1],[1,0,0],[0,1,0],[1,1,0]])
+    blocks=dict(keys=keys,counts=np.full(4,4096))
+    k=np.full((3,3),1/9)
+    a,m=knot_block_template(blocks,use,part,{"g":k,"r":k},(0,0),
+                            {"xy_local_pix":[30,30]},"catalog")
+    np.testing.assert_allclose(a[0],[1/4096,1/4096])
+    np.testing.assert_allclose(a[1:],0.)
+    np.testing.assert_allclose(m,1.)
+    return True
+
+
+def knot_trials(blocks,nodes,noise,off,truth,truthflux,node,area,use,partition,kernels,origin,locations,prior):
+    if locations["status"]!="PAIRED_GEOMETRIC_SUPPORT":
+        return dict(status=locations["status"],placements={})
+    sigma=conditional_sigma(blocks["counts"],blocks["formal"],noise,TILE,"frozen")
+    tau=2*sigma
+    flag=blocks["keys"][:,2]==1
+    base=blocks["signal"]+blocks["blank"]-off
+    placements={}
+    for name,loc in locations["locations"].items():
+        template,mass=knot_block_template(blocks,use,partition,kernels,origin,loc,name)
+        flux=KNOT_FRACTION*np.asarray(truthflux)
+        data=base+template*flux
+        fits={"baseline":fit_separable(data,sigma,tau,blocks["response"],nodes)}
+        for policy in ("complement_only","profile_positive"):
+            fits[policy]=fit_scene_strata(data,sigma,tau,blocks["response"],nodes,flag,blocks["counts"],policy)
+        fits["explicit_compact"]=fit_explicit_knot(data,sigma,tau,blocks["response"],nodes,template)
+        for policy,fit in fits.items():
+            scene_metrics(fit,truth,truthflux,node,area)
+            if fit["recovery_status"]!="INTERIOR_FULL_RANK":
+                continue
+            recovered=np.array([total(*v,node[2],area) for v in fit["recovered_parameters"]])
+            compact=np.asarray(fit.get("compact_flux_nMgy",[0.,0.]))
+            # Nuisance excess is never counted as a recovered member flux.
+            dm=-2.5*np.log10((recovered+compact)/(truthflux+flux))
+            fit.update(member_total_delta_magnitude=dm,member_total_delta_color_gr=float(dm[0]-dm[1]),
+                       member_total_estimate_nMgy=recovered+compact,
+                       foreground_diffuse_estimate_nMgy=recovered)
+            if policy=="explicit_compact":
+                fit["compact_relative_flux_error"]=compact/flux-1.
+            elif prior[policy]["recovery_status"]=="INTERIOR_FULL_RANK":
+                fit["paired_diffuse_delta_magnitude_vs_smooth"]=np.asarray(fit["delta_magnitude"])-prior[policy]["delta_magnitude"]
+        placements[name]=dict(location=loc,stratum_kernel_mass=mass,truth_compact_flux_nMgy=flux,
+                              block_template_per_nMgy=template,fits=fits)
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED",placements=placements)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
@@ -391,8 +545,12 @@ def main():
     p.add_argument("--robust-scale-report",type=Path,help="CORE-05d2a frozen T02c")
     p.add_argument("--recovery-error-report",type=Path,help="CORE-05d2a frozen CORE-05d1")
     p.add_argument("--scene-contrast-report",type=Path,help="SCENE-06a: source-associated nuisance experiment")
+    p.add_argument("--scene-nuisance-report",type=Path,help="SCENE-06b: known-position compact substructure stress")
     a=p.parse_args()
+    knots=a.scene_nuisance_report is not None
     scene=a.scene_contrast_report is not None
+    if knots and not scene:
+        raise ValueError("SCENE-06b requires SCENE-06a parents")
     influence=a.robust_scale_report is not None
     if scene and not influence:
         raise ValueError("SCENE-06a also requires frozen robust-scale and recovery reports")
@@ -443,6 +601,20 @@ def main():
                 not contrast["core05a_replay_pass"] or contrast["science_adopted"] or
                 contrast["covariance_calibrated"] or contrast["parent_sha256"]["weight"]!=WEIGHT_SHA):
             raise ValueError("Unexpected SCENE-06a lineage")
+    if knots:
+        if sha(a.scene_nuisance_report)!=SCENE_NUISANCE_SHA:
+            raise ValueError("Frozen SCENE-06a differs")
+        knot_prior=read(a.scene_nuisance_report,"robust-scale.json")
+        if (knot_prior["git_commit"]!="afdb1483e996eb65d6c8e0988de5cad4e7c91764" or
+                knot_prior["git_dirty"] or not knot_prior["originals_unchanged"] or
+                not knot_prior["scene_baseline_replay_pass"] or knot_prior["n_scene_fits"]!=288 or
+                knot_prior["science_adopted"] or knot_prior["covariance_calibrated"] or
+                knot_prior["parent_sha256"]!=dict(hashes,injection=P5_SHA,weight=WEIGHT_SHA,
+                    holdout=HOLDOUT_SHA,robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)):
+            raise ValueError("Unexpected SCENE-06b lineage")
+        knot_sites={(v["brick"],*v["center_xy_pix"]):v for v in knot_prior["positions"]}
+        if len(knot_sites)!=18:
+            raise ValueError("Unexpected knot site inventory")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -522,6 +694,10 @@ def main():
         out["local_influence_self_test_pass"]=influence_self_test()
         out["influence_policy"]="Fixed P5.3 archived separable soft-L1 solutions; frozen precision, frozen/white transition, zero/local constant sky. Numerical full score Hessian and implicit derivative in log parameters; formal independent native IVAR only, fixed-order median sky derivative. No spatial-kernel extrapolation, refit selection, bias correction, parameter covariance calibration or science adoption."
         out["sensitivity_keys"]=list(SENSITIVITY_KEYS)
+    if knots:
+        out["parent_sha256"]["scene_nuisance"]=SCENE_NUISANCE_SHA
+        out["knot_self_test_pass"]=knot_self_test()
+        out["knot_policy"]="Known integer position finite core PSF compact injection at 5% of diffuse truth flux per band. Geometry-only paired locations in fixed radial bin, >=90% flux in designated catalogue/complement stratum, full observed support. Same photons interpreted as foreground or member; no membership inference. Exact native block integration, known-position template idealized same-family test, no detection or upstream transfer. Compare diffuse-only, complement, profiled and explicit compact. No nuisance-as-member flux, no selection."
     for brick in BRICKS:
         print(brick,flush=True)
         # Keep full frames for one brick only, then copy no full-frame stacks.
@@ -588,6 +764,10 @@ def main():
                 for key in ("support_sha256","partition_sha256","sky_sha256","observed_pixels","partition_pixels","native_grid"):
                     if t[key]!=oldsite[key]:raise ValueError("T02a site replay differs: "+key)
                 print(cx,cy,"occupancy",t["partition_fraction"],flush=True)
+                if knots:
+                    if knot_sites[(brick,cx,cy)]["status"]!="EVALUATED_NOT_ADOPTED":
+                        raise ValueError("Frozen SCENE-06a site differs")
+                    t["knot_locations"]=knot_locations(rad,use,partition,kernels)
                 for label,re,idx,mag_g in TRUTHS:
                     mags=np.array([mag_g,mag_g-COLOR]);truthflux=10**((22.5-mags)/2.5)
                     pars=np.array([[v/total(1.,re,idx,node[2],area),re,idx] for v in truthflux])
@@ -636,7 +816,17 @@ def main():
                             ae=ac["estimators"][estimator]
                             for field in ("tile_id","counts"):assert_same(er[field],ae[field],exact=True)
                             for field in ("block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):assert_same(er[field],ae[field])
-                            if estimator=="P5.3" and scene:
+                            if estimator=="P5.3" and knots:
+                                pe=knot_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
+                                for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
+                                    assert_same(er[field],pe[field],exact=field in ("tile_id","counts"))
+                                if any(v is None for v in local):
+                                    raise ValueError("Frozen local sky unavailable")
+                                off=np.array([v["offset"] for v in local])
+                                er["knot_trials"]=knot_trials(blocks,nodes,noise,off,pars,truthflux,node,area,
+                                    use,partition,kernels,(x0,y0),t["knot_locations"],pe["fits"])
+                                print(label,"knot",er["knot_trials"]["status"],flush=True)
+                            elif estimator=="P5.3" and scene:
                                 from benchmark_bk5n_weight_audit import random_partition
                                 if any(v is None for v in local):
                                     raise ValueError("Frozen local sky unavailable")
@@ -709,8 +899,20 @@ def main():
     for t in out["positions"]:
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
-    if nfits!=(288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
-    if scene:
+    if nfits!=(0 if knots else 288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
+    if knots:
+        measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
+        trials=[c["estimators"]["P5.3"]["knot_trials"] for t in measured for c in t["cases"].values()]
+        diagnostic=[q for trial in trials for p in trial["placements"].values() for q in p["fits"].values()]
+        expected=8*sum(t["status"]=="DIAGNOSTIC_NOT_ADOPTED" for t in trials)
+        if len(trials)!=36 or len(diagnostic)!=expected:
+            raise RuntimeError("Knot fit census differs")
+        out.update(n_knot_planned_fits=288,n_knot_fits=len(diagnostic),
+                   n_knot_blocked_geometry_fits=288-len(diagnostic),
+                   n_paired_knot_sites=sum(t["knot_locations"]["status"]=="PAIRED_GEOMETRIC_SUPPORT" for t in measured),
+                   knot_status_counts={k:sum(q["recovery_status"]==k for q in diagnostic) for k in sorted({q["recovery_status"] for q in diagnostic})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=bool(diagnostic))
+    elif scene:
         diagnostic=[q for t in out["positions"] for c in t["cases"].values()
                     for e in c["estimators"].values() for q in e["fits"].values()]
         out.update(n_scene_fits=nfits,scene_baseline_replay_pass=True,n_scene_baseline_replays=36,
@@ -729,7 +931,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
