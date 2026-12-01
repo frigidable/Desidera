@@ -20,13 +20,14 @@ from lsbpipe.photometry.psf_wing_profile import (
     audit_fixed_bright_gaia_neighbor_sky_stress,
     audit_extended_bright_gaia_mask_experiment,
     audit_catalog_shape_neighbor_and_sky_sensitivity)
-from lsbpipe.photometry.psf_brick_wings import audit_brick_joint_wings_sky_spatial
+from lsbpipe.photometry.psf_brick_wings import (audit_brick_joint_wings_sky_spatial,
+    audit_finite_core_wing_bridge)
 
 JOINT_SHA="4ebb21eca6476fab265088c995062e4b3b45d071f89d8fa5a44628fa1f5d3c4b"
 JOINT_COMMIT="6eec4c4bcd13ec83ab1245a98d30b69c86c5b4d4"
 FROZEN_MODULES={
     "psf_wing_profile.py":"3a65d4f48a4145861bc8fe80d313a39a901e6a41",
-    "psf_brick_wings.py":"b08c8f91fcf00747651e2b7f205d2f662e8197fc",
+    "psf_brick_wings.py":"58a908a4a4e4434ee445fd7a3c3ab913d28bd0e4",
     "psf_core_wings_validation.py":"6273a05febd9a27c4dddf4177165d0f32939201b",
     "psf_tractor_gaia.py":"8556b7540c701d8575c1ae1e46d933f934b71714",
     "psf_empirical.py":"7e0d16753b709819315a3cacdc584e1811d02d76",
@@ -40,6 +41,8 @@ def main():
                    help="CORE-03a: exact T04a census replay, partial P18 diagnostic only")
     p.add_argument("--partial-p18-report",type=Path,
                    help="CORE-03b: frozen CORE-03a P18 and partial P20 diagnostics")
+    p.add_argument("--partial-p20-report",type=Path,
+                   help="CORE-03c: frozen CORE-03b and finite bright-star bridge")
     a=p.parse_args();root=a.directory.resolve(strict=True)
     hashes={k:sha(getattr(a,k+"_report")) for k in ("download","baseline","moffat","noise","factorial","joint")}
     if hashes!={"download":DOWNLOAD_SHA,"baseline":BASE_SHA,"moffat":MOFFAT_SHA,"noise":NOISE_SHA,"factorial":FACTOR_SHA,"joint":JOINT_SHA}:
@@ -69,6 +72,21 @@ def main():
                 any(partial[k] is not False for k in ("science_adopted","wings_validated",
                     "spatial_transfer_validated","noise_covariance_calibrated"))):
             raise ValueError("Unexpected CORE-03a lineage")
+    bridge=None
+    if a.partial_p20_report is not None:
+        if partial is None:
+            raise ValueError("CORE-03c requires frozen CORE-03a and T04a")
+        if sha(a.partial_p20_report)!="35beebd83b5875e058c1de2be899f1f5dcd810b8225964fb07911abe4c510b03":
+            raise ValueError("Frozen CORE-03b report differs")
+        bridge=read(a.partial_p20_report,"psf-wings.json")
+        if (bridge["git_commit"]!="73928b09d9881f8b403a4fef94ff29113bda518c" or
+                bridge["parent_sha256"]!=hashes or
+                bridge["frozen_core03a_sha256"]!=sha(a.partial_p18_report) or
+                bridge["frozen_t04a_sha256"]!=sha(a.frozen_wings_report) or
+                bridge["git_dirty"] or not bridge["originals_unchanged"] or
+                any(bridge[k] is not False for k in ("science_adopted","wings_validated",
+                    "spatial_transfer_validated","noise_covariance_calibrated"))):
+            raise ValueError("Unexpected CORE-03b lineage")
     joint=read(a.joint_report,"psf-joint-radius.json")
     base=read(a.baseline_report,"psf0-report.json")
     moff=read(a.moffat_report,"psf0-report.json")
@@ -105,6 +123,9 @@ def main():
     if partial is not None:
         out["frozen_core03a_sha256"]=sha(a.partial_p18_report)
         out["wing_policy"]="CORE-03b: exact archived P16C/D/P17/P18 census; partial P20 conditional fit, blank controls, fixed width sensitivity and retrospective holdouts. No full gate or science adoption."
+    if bridge is not None:
+        out["frozen_core03b_sha256"]=sha(a.partial_p20_report)
+        out["wing_policy"]="CORE-03c: exact frozen P16-P20; finite signed bright-star bridge on original P18 mask and sky. No total normalization, extrapolation or adoption."
     for b in BANDS:
         old=base["bands"][b].get("report",base["bands"][b].get("diagnostics"))
         ref=moff["bands"][b]["report"]
@@ -160,10 +181,22 @@ def main():
                     [s["gaia_source_id"] for s in q["p18"]["per_star"]]!=
                     [s["gaia_source_id"] for s in q["p17"]["per_star"]]):
                 raise ValueError("Incomplete P18 census replay failed")
-        print(b,"P20",flush=True)
-        q["p20"]=audit_brick_joint_wings_sky_spatial(frame,matcher,geom,
-            q["p17"],q["p18"],protected_mask=protected,
-            allow_incomplete_catalog_census=partial is not None)
+        if bridge is None:
+            print(b,"P20",flush=True)
+            q["p20"]=audit_brick_joint_wings_sky_spatial(frame,matcher,geom,
+                q["p17"],q["p18"],protected_mask=protected,
+                allow_incomplete_catalog_census=partial is not None)
+        else:
+            bb=bridge["bands"][b]
+            if any(bb[k]!=q[k] for k in ("core_geometry","catalog_sha256",
+                    "n_excluded_original_stars","p16c","p16d","p17","p18")):
+                raise ValueError("CORE-03b frozen band mismatch")
+            q["p20"]=bb["p20"]
+            print(b,"P20 archived; finite bridge",flush=True)
+            q["core_wing_bridge"]=audit_finite_core_wing_bridge(frame,matcher,geom,
+                q["p17"],q["p18"],protected_mask=protected)
+            if q["core_wing_bridge"]["science_adopted"] is not False:
+                raise ValueError("Bridge science status changed")
         if partial is not None and q["p20"]["status"]!="PARTIAL_CENSUS_WING_SKY_AND_SPATIAL_FEASIBILITY_ONLY":
             raise ValueError("Partial P20 contract failed: "+q["p20"]["status"])
         for tag in ("p16c","p16d","p17","p18","p20"):
@@ -176,7 +209,8 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix=("core-03b-partial-p20" if partial is not None else
+    prefix=("core-03c-finite-bridge" if bridge is not None else
+            "core-03b-partial-p20" if partial is not None else
             "core-03a-partial-p18" if frozen is not None else "benchmark-bk5n-psf-wings")
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:

@@ -16,7 +16,7 @@ from lsbpipe.photometry.psf_wing_profile import (
     P16D_MIN_SKY_PIXELS, P16D_MIN_OCTANT_PIXELS,
     P16D_PROFILE_RINGS_FWHM, P18_SCHEMA,
     P17_SCHEMA, SKY_RING_A, SKY_RING_B,
-    _p18_shape_mask, _p18_sky_to_pixel_matrix,
+    _p18_shape_mask, _p18_sky_to_pixel_matrix, _p16d_conditional_sky_plane,
 )
 
 SCHEMA = "desidera.psf0-same-brick-joint-wing-sky-spatial/2"
@@ -641,3 +641,157 @@ def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
         absolute_outer_wing_level_unidentified_without_sky_prior=True,
         scientific_wing_model_not_adopted=True,
     )
+
+
+# CORE-03c. Finite, signed bridge on the original P18 mask and sky
+# hypotheses; neither annular medians nor F(2 FWHM) are a total PSF flux.
+BRIDGE_RADII = (1., 2., 3., 4., 6., 8.)
+BRIDGE_SKIES = ("sky_a", "sky_b", "conditional_plane")
+BRIDGE_PROFILE_KEYS = (
+    "sky_a_subtracted_median_over_peak",
+    "sky_b_subtracted_median_over_peak",
+    "conditional_plane_subtracted_median_over_peak",
+)
+
+
+def _bridge_apertures(pixels, usable, dx, dy, fwhm, skies):
+    """Signed fractional aperture and disjoint shell sums; no restoration."""
+    x, y = dx*fwhm, dy*fwhm
+    rr = np.hypot(x, y)
+    offsets = (np.arange(16)+.5)/16.-.5
+    previous = np.zeros_like(rr)
+    result = []
+    def measure(w):
+        area = float(w.sum())
+        valid_area = float(w[usable].sum())
+        full = bool(area > 0 and not np.any((w > 0) & ~usable))
+        return dict(sampled_area_pix2=area, valid_area_pix2=valid_area,
+                    full_support=full,
+                    signed_flux_nMgy={
+                        name:float(np.sum(w[usable]*(pixels[usable] -
+                            np.broadcast_to(field,pixels.shape)[usable])))
+                        for name,field in skies.items()})
+    for r in BRIDGE_RADII:
+        rad = r*fwhm
+        w = (rr <= rad-np.sqrt(.5)).astype(float)
+        edge = (rr > rad-np.sqrt(.5)) & (rr < rad+np.sqrt(.5))
+        bx, by = x[edge], y[edge]
+        counts = np.zeros(len(bx))
+        for ox in offsets:
+            for oy in offsets:
+                counts += (bx+ox)**2+(by+oy)**2 < rad**2
+        w[edge] = counts/256.
+        if np.any(w < previous):
+            raise RuntimeError("Non-nested fractional apertures")
+        result.append(dict(radius_fwhm=r, aperture=measure(w),
+                           shell_from_previous_radius=measure(w-previous)))
+        previous=w
+    return result
+
+
+def audit_finite_core_wing_bridge(frame, matcher, geom, p17, p18, *,
+                                  protected_mask=None):
+    """Exact fixed bright IDs, catalog centroid, original P18 pixel policy."""
+    if (p17.get("status") != "FIXED_EXPANDED_COHORT_MASK_FEASIBILITY_ONLY" or
+            p18.get("status") != "INCOMPLETE_P17_CENSUS_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY" or
+            p18.get("original_48_star_gate_passed") is not False or
+            p17.get("native_catalog_sha256") != p18.get("native_catalog_sha256") or
+            p17.get("native_catalog_sha256") != getattr(matcher,"source_sha256",None)):
+        raise ValueError("Bridge requires frozen partial P18 lineage")
+    old, new = p17["per_star"], p18["per_star"]
+    keys=("catalog_rank","gaia_source_id","source_id","cohort_role")
+    if len(old)!=len(new) or any(tuple(a[k] for k in keys)!=tuple(b[k] for k in keys)
+                                  for a,b in zip(old,new)):
+        raise ValueError("Bridge identity mismatch")
+    if [s["catalog_rank"] for s in old]!=list(range(1,len(old)+1)) or len(old)<16:
+        raise ValueError("Bridge ranks invalid")
+    fwhm=float(geom["measured_core_fwhm_axis_geometric_mean_native_pix"])
+    if not np.isfinite(fwhm) or fwhm<=0:
+        raise ValueError("Bridge FWHM invalid")
+    positions=np.asarray(matcher.pixel_positions,dtype=float)
+    rows=matcher.rows
+    if positions.shape!=(len(rows),2) or not np.isfinite(positions).all():
+        raise ValueError("Bridge catalog invalid")
+    half=int(math.ceil(SKY_RING_B[1]*fwhm))+1
+    original=np.asarray(frame.image_nMgy,dtype=float)
+    inverse=np.asarray(frame.invvar_nMgy2,dtype=float)
+    records=[]
+    for a,b in zip(old[:16],new[:16]):
+        rank=a["catalog_rank"]
+        item=dict(catalog_rank=rank,gaia_source_id=a["gaia_source_id"],
+                  role="train" if rank in BRIGHT_TRAIN_RANKS else "holdout",
+                  status="BLOCKED_FROZEN_P18_SUPPORT")
+        records.append(item)
+        if b.get("status")!="MORPHOLOGY_MASK_AND_SKY_DESCRIPTIVE_ONLY":
+            continue
+        x,y=map(float,a["native_xy_pix"])
+        ix,iy=int(np.rint(x)),int(np.rint(y))
+        x0,y0=ix-half,iy-half
+        if x0<0 or y0<0 or ix+half>=frame.shape[1] or iy+half>=frame.shape[0]:
+            raise ValueError("Archived measurable star outside frame")
+        matching=[j for j,row in enumerate(rows) if row.get("ref_cat")=="G3"
+                  and row.get("ref_id")==a["gaia_source_id"] and
+                  row.get("objid")==a["tractor_objid"]]
+        tangent=_p18_sky_to_pixel_matrix(frame,x,y)
+        if len(matching)!=1 or np.linalg.norm(positions[matching[0]]-[x,y])>1.e-6 or tangent is None:
+            raise ValueError("Bridge frozen star or WCS mismatch")
+        sy,sx=slice(y0,iy+half+1),slice(x0,ix+half+1)
+        pixels,iv=original[sy,sx],inverse[sy,sx]
+        usable=(np.asarray(frame.valid[sy,sx],dtype=bool).copy() &
+                np.isfinite(pixels) & np.isfinite(iv) & (iv>0))
+        for name in (f"SATUR_{frame.band.upper()}",f"ALLMASK_{frame.band.upper()}"):
+            if name in frame.mask_reasons:
+                usable &= ~np.asarray(frame.mask_reasons[name][sy,sx],dtype=bool)
+        if protected_mask is not None:
+            usable &= ~protected_mask[sy,sx]
+        mask,_,_=_p18_shape_mask(pixels.shape,x0,y0,positions,rows,matching[0],
+                                 float(a["native_tractor_flux_nMgy"]),fwhm,tangent)
+        usable &= mask
+        yy,xx=np.indices(pixels.shape,dtype=float)
+        xx+=x0
+        yy+=y0
+        dx,dy=(xx-x)/fwhm,(yy-y)/fwhm
+        radius=np.hypot(xx-x,yy-y)
+        sky_masks=[usable & (radius>=lo*fwhm) & (radius<hi*fwhm)
+                   for lo,hi in (SKY_RING_A,SKY_RING_B)]
+        counts=[int(m.sum()) for m in sky_masks]
+        if counts!=b["sky_ring_n_unmasked"] or min(counts)<P16D_MIN_SKY_PIXELS:
+            raise ValueError("Bridge sky support differs from P18")
+        med=[float(np.median(pixels[m])) for m in sky_masks]
+        plane=_p16d_conditional_sky_plane(pixels,dx,dy,sky_masks[0]|sky_masks[1])
+        if (plane is None or not np.allclose(med,b["sky_ring_medians_nMgy_per_pixel"],
+                rtol=1e-10,atol=1e-12) or not np.allclose(plane,
+                b["sky_plane_coefficients_nMgy_per_pixel"],rtol=1e-10,atol=1e-12)):
+            raise ValueError("Bridge sky fit differs from P18")
+        apertures=_bridge_apertures(pixels,usable,dx,dy,fwhm,
+             dict(sky_a=med[0],sky_b=med[1],
+                  conditional_plane=plane[0]+plane[1]*dx+plane[2]*dy))
+        ref=apertures[1]["aperture"]
+        peak=float(b["native_peak_nMgy_per_pixel"])
+        factors={}
+        profiles={}
+        for name,key in zip(BRIDGE_SKIES,BRIDGE_PROFILE_KEYS):
+            f=ref["signed_flux_nMgy"][name]
+            factor=peak/f if ref["full_support"] and f>0 else None
+            factors[name]=factor
+            profiles[name]=[float(r[key])*factor if factor is not None and
+                            r.get(key) is not None and
+                            r.get("n_unmasked_native_pixels",0)>=MIN_RADIAL_PIXELS and
+                            r.get("n_octants_with_at_least_25_pixels",0)>=MIN_RADIAL_OCTANTS
+                            else None for r in b["radial_profile"]]
+        item.update(status="MEASURED_FINITE_BRIDGE_DIAGNOSTIC",
+                    center_native_xy_pix=[x,y],sky_replay_pass=True,
+                    native_raw_peak_nMgy_per_pixel=peak,
+                    finite_apertures=apertures,
+                    raw_peak_over_f2_per_pixel=factors,
+                    conditional_annular_median_over_f2_per_pixel=profiles)
+    return dict(status="FINITE_CORE_WING_BRIDGE_DIAGNOSTIC_ONLY",
+                science_adopted=False, wings_validated=False,
+                wide_angle_kernel_constructed=False,
+                reference_radius_fwhm=2., radii_fwhm=list(BRIDGE_RADII),
+                fwhm_pix=fwhm, quadrature=16,
+                center_policy="UNCHANGED_P17_CATALOG_CENTER_NOT_DAO_REFIT",
+                normalization_policy="FULL_POSITIVE_F2_ONLY_NO_TOTAL_FLUX_OR_MASK_RESTORATION",
+                profile_policy="SIGNED_P18_ANNULAR_MEDIAN_NOT_ANNULAR_MEAN_OR_INTEGRAL",
+                n_frozen_bright_stars=16, n_train=12,n_holdout=4,
+                per_star=records)

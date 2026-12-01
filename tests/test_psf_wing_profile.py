@@ -1230,3 +1230,30 @@ def test_p20_partial_census_keeps_bright_split_and_strict_default():
         frame, matcher, geom, p17, reversed_p18,
         allow_incomplete_catalog_census=True)
     assert bad["status"] == "FROZEN_PARTIAL_STAR_IDENTITY_MISMATCH"
+
+
+def test_core_wing_bridge_fractional_signed_support_and_disjoint_shells():
+    from lsbpipe.photometry.psf_brick_wings import _bridge_apertures
+    yy,xx=np.indices((81,81),dtype=float)
+    x,y=xx-40.2,yy-39.7
+    fwhm=3.
+    pixels=2.+0.03*x-0.02*y-1.
+    usable=np.ones(pixels.shape,dtype=bool)
+    sky=dict(conditional_plane=2.+0.03*x-0.02*y)
+    result=_bridge_apertures(pixels,usable,x/fwhm,y/fwhm,fwhm,sky)
+    for row in result:
+        ap=row["aperture"]
+        assert ap["full_support"]
+        assert ap["signed_flux_nMgy"]["conditional_plane"] == pytest.approx(-ap["sampled_area_pix2"])
+        assert abs(ap["sampled_area_pix2"]-np.pi*(row["radius_fwhm"]*fwhm)**2)<.3
+    for i in range(1,len(result)):
+        a,b=result[i-1]["aperture"],result[i]["aperture"]
+        sh=result[i]["shell_from_previous_radius"]
+        assert sh["full_support"]
+        assert sh["signed_flux_nMgy"]["conditional_plane"] == pytest.approx(
+            b["signed_flux_nMgy"]["conditional_plane"]-a["signed_flux_nMgy"]["conditional_plane"])
+    usable[40,40]=False
+    masked=_bridge_apertures(pixels,usable,x/fwhm,y/fwhm,fwhm,sky)
+    assert not masked[1]["aperture"]["full_support"]
+    assert masked[1]["shell_from_previous_radius"]["full_support"]
+    assert masked[1]["aperture"]["valid_area_pix2"]<masked[1]["aperture"]["sampled_area_pix2"]
