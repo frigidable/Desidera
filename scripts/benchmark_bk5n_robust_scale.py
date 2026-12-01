@@ -78,13 +78,191 @@ def scale_self_test():
     np.testing.assert_allclose(numerical,r/s**2/np.hypot(1.,r/t),rtol=1e-7,atol=1e-9)
 
 
+# CORE-05d2a: local influence at archived separable soft-L1 solutions.
+ROBUST_SHA="3d833c22235a147a26792b66f7119fa29ac14da959e5b7f8ef679682c8470aa5"
+RECOVERY_SHA="794c4cce31e66c557ee30201b6d6e1b9c332a0cce9f95e6338c8a0fd4d7ce765"
+SENSITIVITY_KEYS=tuple("separable:frozen:"+t+":"+m for t in
+                       ("frozen","white_only") for m in ("zero","local_constant"))
+ERROR_ORDER=("delta_g","delta_r","delta_gr","relative_re_g","relative_re_r","delta_n_g","delta_n_r")
+
+
+def model_jacobian(model,z,h=1e-5):
+    steps=np.eye(len(z))*h
+    return np.column_stack([(model(z+step)-model(z-step))/(2*h) for step in steps])
+
+
+def score_response(model,z,data,sigma,tau):
+    """Implicit derivative of the robust score, not inverse least-squares J^T J.
+
+    Includes model-curvature term via numerical score Hessian. The noise
+    model and robust scale are fixed. No residual-based variance inflation.
+    """
+    z,data,sigma,tau=map(lambda a:np.asarray(a,float),(z,data,sigma,tau))
+    if (z.ndim!=1 or data.ndim!=1 or sigma.shape!=data.shape or tau.shape!=data.shape
+            or not all(np.isfinite(a).all() for a in (z,data,sigma,tau))
+            or np.any(sigma<=0) or np.any(tau<=0)):
+        raise ValueError("Invalid local sensitivity inputs")
+    def score(p):
+        r=model(p)-data
+        return model_jacobian(model,p).T@(r/sigma**2/np.hypot(1.,r/tau))
+    def hessian(h):
+        steps=np.eye(len(z))*h
+        raw=np.column_stack([(score(z+step)-score(z-step))/(2*h) for step in steps])
+        return (raw+raw.T)/2, float(np.linalg.norm(raw-raw.T)/max(np.linalg.norm(raw),np.finfo(float).tiny))
+    H,asym=hessian(1e-4)
+    H2,asym2=hessian(5e-5)
+    J=model_jacobian(model,z)
+    r=model(z)-data
+    D=1/sigma**2/np.hypot(1.,r/tau)**3
+    scale=np.linalg.norm(H-H2)/max(np.linalg.norm(H2),np.finfo(float).tiny)
+    eig=np.linalg.eigvalsh(H2)
+    result=dict(status="BLOCKED_LOCAL_SCORE_HESSIAN",
+                hessian_relative_step_difference=float(scale),
+                hessian_relative_asymmetry=max(asym,asym2),
+                hessian_eigenvalues=eig)
+    if not np.isfinite(eig).all() or eig[0]<=0:
+        return result
+    cond=float(eig[-1]/eig[0])
+    step=np.linalg.solve(H2,score(z))
+    result.update(hessian_condition=cond,newton_stationarity_step=step)
+    if cond>1e10 or scale>1e-3 or max(asym,asym2)>1e-3 or np.max(abs(step))>1e-3:
+        return result
+    A=np.linalg.solve(H2,J.T*D)
+    result.update(status="LOCAL_SCORE_RESPONSE_DIAGNOSTIC",jacobian_log_parameters=J,
+                  score_hessian=H2,score_slope_per_measurement=D,
+                  log_parameter_influence=A,log_parameter_response_to_sky_offset=-A.sum(axis=1))
+    return result
+
+
+def median_sky_formal(safe,xx,yy,data,ivar,archived):
+    """Derivative of the exact archived tile median for fixed tile ordering."""
+    ids=np.column_stack((xx[safe]//TILE,yy[safe]//TILE))
+    keys,inv=np.unique(ids,axis=0,return_inverse=True)
+    count=np.bincount(inv)
+    use=count>=.5*TILE*TILE
+    means=np.bincount(inv,weights=data[safe])/count
+    v=np.bincount(inv,weights=1./ivar[safe])/count**2
+    keys,means,v,count=keys[use],means[use],v[use],count[use]
+    np.testing.assert_array_equal(keys,archived["tile_ids"])
+    np.testing.assert_allclose(means,archived["means"],rtol=1e-10,atol=1e-12)
+    np.testing.assert_allclose(np.median(means),archived["offset"],rtol=1e-10,atol=1e-12)
+    if len(means)!=archived["n_tiles"] or not np.isfinite(v).all() or np.any(v<=0):
+        raise ValueError("Invalid sky tile variance or inventory")
+    order=np.argsort(means,kind="stable")
+    middle=order[(len(order)-1)//2:len(order)//2+1]
+    result=dict(status="BLOCKED_MEDIAN_TIE",tile_ids=keys,tile_means=means,
+                tile_counts=count,formal_mean_variance=v)
+    if any(np.sum(means==means[i])>1 for i in middle):
+        return result
+    weights=np.zeros(len(means))
+    weights[middle]=1./len(middle)
+    result.update(status="FIXED_ORDER_MEDIAN_DERIVATIVE_ONLY",influence=weights,
+                  formal_offset_variance=float((weights**2)@v),
+                  median_tile_ids=keys[middle])
+    return result
+
+
+def parameter_sensitivity(fit,blocks,nodes,data,sigma,tau,truth,node,area,sky_formal,mode):
+    from lsbpipe.photometry.uncertainty_budget import linear_sigma
+    if fit["recovery_status"]!="INTERIOR_FULL_RANK" or fit["conditional_covariance"] is not None:
+        raise ValueError("Archived fit status differs")
+    p=np.asarray(fit["recovered_parameters"],float)
+    z=np.log(p)
+    raw=np.column_stack([blocks["response"][j]@sersic_intensity(nodes,*p[j])
+                         for j in range(2)])-data
+    np.testing.assert_allclose(raw,fit["raw_residuals_nMgy_pix"],rtol=1e-8,atol=1e-11)
+    np.testing.assert_allclose(1/np.hypot(1.,raw/tau),fit["bandwise_influence"],rtol=1e-8,atol=1e-11)
+    np.testing.assert_allclose(np.sum(transformed(raw,sigma,tau)**2),fit["conditional_objective"],rtol=1e-8,atol=1e-10)
+    bands=[]
+    out=dict(status="BLOCKED_LOCAL_RESPONSE",science_adopted=False,covariance_calibrated=False,
+             archived_parameters=p,archived_fit_replay_pass=True,mode=mode,bands=bands)
+    cw=np.zeros((6,6))
+    cs=np.zeros((6,6))
+    sky_ok=True
+    for j in range(2):
+        def model(a):
+            return blocks["response"][j]@sersic_intensity(nodes,*np.exp(a))
+        q=score_response(model,z[j],data[:,j],sigma[:,j],tau[:,j])
+        bands.append(q)
+        if q["status"]!="LOCAL_SCORE_RESPONSE_DIAGNOSTIC":
+            continue
+        a=q["log_parameter_influence"]; sl=np.s_[3*j:3*j+3]
+        white=(a*blocks["formal"][:,j])@a.T
+        cw[sl,sl]=(white+white.T)/2
+        if mode=="local_constant":
+            if sky_formal[j]["status"]!="FIXED_ORDER_MEDIAN_DERIVATIVE_ONLY":
+                sky_ok=False
+            else:
+                qsky=q["log_parameter_response_to_sky_offset"]
+                cs[sl,sl]=np.outer(qsky,qsky)*sky_formal[j]["formal_offset_variance"]
+    if any(q["status"]!="LOCAL_SCORE_RESPONSE_DIAGNOSTIC" for q in bands):
+        return out
+    def observables(zflat):
+        pars=np.exp(zflat.reshape(2,3))
+        mags=np.array([22.5-2.5*np.log10(total(*v,node[2],area)) for v in pars])
+        return np.r_[mags,mags[0]-mags[1],pars[:,1]/truth[:,1]-1,pars[:,2]-truth[:,2]]
+    T=model_jacobian(observables,z.ravel())
+    c1=T@cw@T.T
+    c2=T@(cw+cs)@T.T if sky_ok else None
+    def checked(c):
+        c=(c+c.T)/2
+        sd=np.array([linear_sigma(c,row) for row in np.eye(7)])
+        np.testing.assert_allclose(sd[2],linear_sigma(c,np.array([1.,-1.,0.,0.,0.,0.,0.])),rtol=1e-8,atol=1e-12)
+        return c,sd
+    c1,sd1=checked(c1)
+    if c2 is not None:
+        c2,sd2=checked(c2)
+    else:
+        sd2=None
+    error=np.r_[fit["delta_magnitude"],fit["delta_color_gr"],fit["relative_re_error"],fit["delta_n"]]
+    out.update(status="CONDITIONAL_WHITE_INFLUENCE_ONLY" if not sky_ok else "CONDITIONAL_WHITE_AND_FIXED_SKY_INFLUENCE",
+               error_order=list(ERROR_ORDER),observable_jacobian=T,signed_recovery_error=error,
+               log_parameter_white_covariance=cw,
+               log_parameter_sky_covariance=cs if sky_ok else None,
+               observable_white_covariance=c1,observable_white_sigma=sd1,
+               observable_white_plus_sky_covariance=c2,observable_white_plus_sky_sigma=sd2,
+               white_nominal95_covered=abs(error)<=1.96*sd1,
+               white_plus_sky_nominal95_covered=(abs(error)<=1.96*sd2) if sd2 is not None else None)
+    return out
+
+
+def influence_self_test():
+    x=np.linspace(0,4,50)
+    def model(z): return np.exp(z[0]-x*np.exp(z[1]))
+    rng=np.random.default_rng(42)
+    sigma=np.full(50,.04);tau=2*sigma
+    data=model(np.array([.3,-.4]))+rng.normal(0,sigma)
+    def fit(y):
+        return least_squares(lambda z:transformed(model(z)-y,sigma,tau),
+                             [.3,-.4],gtol=1e-13,ftol=1e-13,xtol=1e-13).x
+    q=score_response(model,fit(data),data,sigma,tau)
+    assert q["status"]=="LOCAL_SCORE_RESPONSE_DIAGNOSTIC"
+    direction=rng.normal(size=len(data));h=1e-4
+    observed=(fit(data+h*direction)-fit(data-h*direction))/(2*h)
+    np.testing.assert_allclose(q["log_parameter_influence"]@direction,observed,rtol=2e-4,atol=1e-5)
+    # Exact median derivative on four disjoint, fully valid synthetic tiles.
+    yy,xx=np.mgrid[0:TILE,0:4*TILE]
+    safe=np.ones_like(xx,dtype=bool);image=(xx//TILE).astype(float)
+    archive=dict(tile_ids=[[i,0] for i in range(4)],means=[0.,1.,2.,3.],offset=1.5,n_tiles=4)
+    a=median_sky_formal(safe,xx,yy,image,np.full_like(image,4.),archive)
+    assert a["status"]=="FIXED_ORDER_MEDIAN_DERIVATIVE_ONLY"
+    np.testing.assert_allclose(a["influence"],[0.,.5,.5,0.])
+    np.testing.assert_allclose(a["formal_offset_variance"],.125/TILE**2)
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
         p.add_argument("--"+name,type=Path,required=True)
     for name in ("injection-report","weight-report","holdout-report"):
         p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--robust-scale-report",type=Path,help="CORE-05d2a frozen T02c")
+    p.add_argument("--recovery-error-report",type=Path,help="CORE-05d2a frozen CORE-05d1")
     a=p.parse_args()
+    influence=a.robust_scale_report is not None
+    if influence!=(a.recovery_error_report is not None):
+        raise ValueError("Both CORE-05d2a archives are required")
     root=a.directory.resolve(strict=True)
     paths={k:getattr(a,k+"_report") for k in ("download","scene","aperture","moffat","geometry","target")}
     hashes={k:sha(v) for k,v in paths.items()}
@@ -105,6 +283,23 @@ def main():
         raise ValueError("Unexpected parent lineage")
     oldsites={(v["brick"],*v["center_xy_pix"]):v for v in weights["positions"]}
     if len(oldsites)!=18:raise ValueError("Unexpected site census")
+    if influence:
+        if sha(a.robust_scale_report)!=ROBUST_SHA or sha(a.recovery_error_report)!=RECOVERY_SHA:
+            raise ValueError("Frozen CORE-05d2a archive differs")
+        archived=read(a.robust_scale_report,"robust-scale.json")
+        recovery=read(a.recovery_error_report,"spatial-covariance.json")
+        if (archived["git_commit"]!="9e209616512d0a7e331171471b7c98556310eef6" or
+                archived["git_dirty"] or not archived["originals_unchanged"] or
+                archived["science_adopted"] or archived["covariance_calibrated"] or
+                archived["parent_sha256"]!=dict(hashes,injection=P5_SHA,weight=WEIGHT_SHA,holdout=HOLDOUT_SHA) or
+                recovery["git_commit"]!="8a2bf8e4bf40c0ec22518d1d0849a88a44c5f829" or
+                not recovery["core05c2_replay_pass"] or not recovery["recovery_self_test_pass"] or
+                recovery["science_adopted"] or recovery["covariance_calibrated"] or
+                recovery["recovery_parent_sha256"]!={"weight":WEIGHT_SHA,"robust":ROBUST_SHA}):
+            raise ValueError("Unexpected CORE-05d2a lineage")
+        archived_sites={(v["brick"],*v["center_xy_pix"]):v for v in archived["positions"]}
+        if len(archived_sites)!=18:
+            raise ValueError("Archived site inventory differs")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -175,6 +370,11 @@ def main():
         sky_annulus_arcsec=[SKY_INNER,SKY_OUTER],target_guard_arcsec=TARGET_GUARD,
         modes=MODES,positions=[],precision_policies=POLICIES,transition_policies=POLICIES,
         robust_policy="Bandwise separable soft-L1: sum 2*(tau/sigma)^2*(sqrt(1+(r/tau)^2)-1), tau=2*conditional_sigma of independently selected transition policy. Near zero precision=1/sigma^2; influence=1/sqrt(1+(r/tau)^2). Coupled joint soft-L1 replays retained as bridge; not equivalent to separable diagonal cells. Conditional loss, no likelihood or covariance calibration.")
+    if influence:
+        out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA)
+        out["local_influence_self_test_pass"]=influence_self_test()
+        out["influence_policy"]="Fixed P5.3 archived separable soft-L1 solutions; frozen precision, frozen/white transition, zero/local constant sky. Numerical full score Hessian and implicit derivative in log parameters; formal independent native IVAR only, fixed-order median sky derivative. No spatial-kernel extrapolation, refit selection, bias correction, parameter covariance calibration or science adoption."
+        out["sensitivity_keys"]=list(SENSITIVITY_KEYS)
     for brick in BRICKS:
         print(brick,flush=True)
         # Keep full frames for one brick only, then copy no full-frame stacks.
@@ -256,6 +456,15 @@ def main():
                         if val is not None:
                             assert_same(val["offset"],old["offset"])
                             assert_same(val["tile_ids"],old["tile_ids"],exact=True)
+                    if influence:
+                        ac=archived_sites[(brick,cx,cy)]["cases"][label]
+                        if np.any(use&sky):raise ValueError("Observed and sky pixel overlap")
+                        assert_same(pars,ac["truth_parameters"])
+                        sky_formal=[]
+                        for j,b in enumerate(FIT_BANDS):
+                            if local[j] is None:raise ValueError("Frozen local sky unavailable")
+                            sky_formal.append(median_sky_formal(sky,xx,yy,backgrounds[j]+injected[j],ivars[j],ac["local_sky"][j]))
+                        c["median_sky_formal"]=sky_formal
                     comparator=None
                     for estimator,part in (("P5.2",None),("P5.3",partition)):
                         blocks=block_system(rad,nodes,use,backgrounds,injected,ivars,kernels,(x0,y0),partition=part)
@@ -275,6 +484,20 @@ def main():
                         for field in ("tile_id","counts"):assert_same(er[field],older[field],exact=True)
                         for field in ("block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):assert_same(er[field],older[field])
                         scales={k:conditional_sigma(counts,blocks["formal"],noise,TILE,k) for k in POLICIES}
+                        if influence:
+                            ae=ac["estimators"][estimator]
+                            for field in ("tile_id","counts"):assert_same(er[field],ae[field],exact=True)
+                            for field in ("block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):assert_same(er[field],ae[field])
+                            if estimator=="P5.3":
+                                for fitkey in SENSITIVITY_KEYS:
+                                    _,precision,transition_policy,mode=fitkey.split(":")
+                                    sigma=scales[precision];tau=2*scales[transition_policy]
+                                    off=np.array([v["offset"] for v in local]) if mode=="local_constant" else np.zeros(2)
+                                    data=blocks["signal"]+blocks["blank"]-off
+                                    er["fits"][fitkey]=parameter_sensitivity(ae["fits"][fitkey],blocks,nodes,data,sigma,tau,pars,node,area,sky_formal,mode)
+                                    print(label,fitkey,er["fits"][fitkey]["status"],flush=True)
+                            del blocks,response
+                            continue
                         config=[("separable","frozen","frozen","signal_only")]
                         config += [("separable",p,t,m) for p in POLICIES for t in POLICIES for m in ("zero","local_constant")]
                         config += [("joint",p,p,m) for p in POLICIES for m in ("zero","local_constant")]
@@ -310,19 +533,27 @@ def main():
                 t["status"]="EVALUATED_NOT_ADOPTED"
         del frames,g
     out["position_counts"]={k:sum(t["status"]==k for t in out["positions"]) for k in sorted({t["status"] for t in out["positions"]})}
-    if out["position_counts"]!=previous["position_counts"] or out["baseline_replay_fits"]!=432:
+    if out["position_counts"]!=previous["position_counts"] or out["baseline_replay_fits"]!=(0 if influence else 432):
         raise RuntimeError("T02a replay census differs")
     for t in out["positions"]:
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
-    if nfits!=1800:raise RuntimeError("Fit census differs")
-    out.update(baseline_replay_pass=True,n_fits=nfits)
+    if nfits!=(144 if influence else 1800):raise RuntimeError("Fit census differs")
+    if influence:
+        diagnostic=[q for t in out["positions"] for c in t["cases"].values()
+                    for e in c["estimators"].values() for q in e["fits"].values()]
+        out.update(n_sensitivity_records=nfits,archived_residual_replay_pass=all(q["archived_fit_replay_pass"] for q in diagnostic),
+                   sensitivity_status_counts={k:sum(q["status"]==k for q in diagnostic) for k in sorted({q["status"] for q in diagnostic})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=False)
+    else:
+        out.update(baseline_replay_pass=True,n_fits=nfits)
     for rel,e in entries.items():
         if sha(root/rel)!=e["sha256"]: raise RuntimeError("Original changed: "+rel)
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-bk5n-robust-scale-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("robust-scale.json",json.dumps(clean(out),indent=2,allow_nan=False))
