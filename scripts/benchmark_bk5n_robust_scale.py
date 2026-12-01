@@ -251,6 +251,137 @@ def influence_self_test():
     return True
 
 
+# SCENE-06a: catalogue-aligned positive nuisance versus matched random controls.
+SCENE_CONTRAST_SHA="0ea9bd2366ebdeb69c5fa4139f64002ea30325dc0f5e843edd7a5b630d5ed120"
+SCENE_BASE_KEY="separable:frozen:frozen:local_constant"
+
+
+def fit_scene_strata(data,sigma,tau,response,nodes,flags,counts,policy):
+    """Fixed-support experimental nuisance, not physical source subtraction.
+
+    Positive profile: analytically minimize each flagged stratum's loss
+    over an independent nonnegative additive mean. Negative observed
+    residuals cannot be explained by that nuisance. Free nuisance can
+    absorb genuine galaxy substructure; keep this as a sensitivity trial.
+    """
+    data,sigma,tau,counts=map(lambda a:np.asarray(a,float),(data,sigma,tau,counts))
+    flags=np.asarray(flags)
+    if (data.ndim!=2 or data.shape[1]!=2 or sigma.shape!=data.shape or
+            tau.shape!=data.shape or flags.shape!=(len(data),) or flags.dtype.kind!="b" or
+            counts.shape!=(len(data),) or not all(np.isfinite(a).all() for a in (data,sigma,tau,counts)) or
+            np.any(sigma<=0) or np.any(tau<=0) or np.any(counts<=0) or
+            policy not in ("complement_only","shared_positive","profile_positive")):
+        raise ValueError("Invalid scene stratum inputs")
+    if min(flags.sum(),(~flags).sum())<3:
+        return dict(recovery_status="BLOCKED_STRATUM_SUPPORT",policy=policy)
+    use=~flags if policy=="complement_only" else np.ones(len(flags),bool)
+    scale=np.median(sigma,axis=0)
+    shared=policy=="shared_positive"
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if shared else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),[np.inf,np.inf] if shared else []]
+    z0=np.r_[np.log([.015,45.,1.,.028,45.,1.]),[0.,0.] if shared else []]
+    def predict(z):
+        p=np.exp(z[:6].reshape(2,3))
+        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        nuisance=np.zeros_like(gal)
+        if shared:
+            nuisance[flags]=scale*z[6:]
+        elif policy=="profile_positive":
+            nuisance[flags]=np.maximum(data[flags]-gal[flags],0.)
+        return gal,nuisance
+    def objective(z):
+        gal,nuisance=predict(z)
+        return transformed((gal+nuisance-data)[use],sigma[use],tau[use]).ravel()
+    f=least_squares(objective,z0,bounds=(lo,hi),max_nfev=250,ftol=1e-8,xtol=1e-8,gtol=1e-8)
+    gal,nuisance=predict(f.x)
+    J=f.jac
+    # Rank of diffuse columns conditional on shared nuisance columns;
+    # rank of the full active profile objective for profiled fit.
+    norm=np.linalg.norm(J,axis=0)
+    scaled=J/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(scaled,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(scaled))
+    boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5))
+    # For shared component, a zero amplitude is meaningful but its
+    # column must remain identifiable. No scientific likelihood claim.
+    status="INTERIOR_FULL_RANK" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT"
+    raw=gal+nuisance-data
+    np.testing.assert_allclose((counts[:,None]*(gal+nuisance-raw)).sum(axis=0),
+                               counts@data,rtol=1e-10,atol=1e-9)
+    return dict(recovery_status=status,policy=policy,success=bool(f.success),boundary=boundary,
+                jacobian_rank=rank,n_parameters=len(f.x),nfev=f.nfev,
+                scaled_singular_values=singular,scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                recovered_parameters=np.exp(f.x[:6].reshape(2,3)),conditional_objective=float(2*f.cost),
+                conditional_covariance=None,used_rows=use,n_used_rows=int(use.sum()),
+                n_used_pixels=int(counts[use].sum()),
+                model_galaxy_mean_nMgy_pix=gal,nuisance_mean_nMgy_pix=nuisance,
+                raw_residuals_nMgy_pix=raw,conditional_nuisance_flux_nMgy=counts@nuisance,
+                active_positive_rows_by_band=np.sum(nuisance>0,axis=0),
+                shared_amplitude_at_zero=(f.active_mask[6:]<0) if shared else None)
+
+
+def scene_metrics(fit,truth,truthflux,node,area):
+    if fit["recovery_status"]!="INTERIOR_FULL_RANK":
+        return fit
+    p=np.asarray(fit["recovered_parameters"])
+    recovered=np.array([total(*v,node[2],area) for v in p])
+    dm=-2.5*np.log10(recovered/truthflux)
+    dc=float(dm[0]-dm[1]);dre=p[:,1]/truth[:,1]-1;dn=p[:,2]-truth[:,2]
+    fit.update(delta_magnitude=dm,delta_color_gr=dc,relative_re_error=dre,delta_n=dn,
+               joint_engineering_pass=bool(np.all(abs(dm)<=.10) and abs(dc)<=.05 and
+                                           np.all(abs(dre)<=.10) and np.all(abs(dn)<=.15)))
+    return fit
+
+
+def scene_strata_self_test():
+    nodes=np.linspace(0,100,101)
+    response=[np.repeat(np.eye(len(nodes)),2,axis=0)]*2
+    flag=np.tile([False,True],len(nodes)); count=np.ones(len(flag))
+    truth=np.array([[.018,26.,.7],[.032,26.,.7]])
+    signal=np.column_stack([response[j]@sersic_intensity(nodes,*truth[j]) for j in range(2)])
+    sigma=np.full_like(signal,.0005);tau=2*sigma
+    data=signal+flag[:,None]*np.array([.001,.002])
+    for policy in ("complement_only","shared_positive","profile_positive"):
+        q=fit_scene_strata(data,sigma,tau,response,nodes,flag,count,policy)
+        if q["recovery_status"]!="INTERIOR_FULL_RANK":
+            raise RuntimeError("Scene synthetic positive control blocked: "+policy)
+        np.testing.assert_allclose(q["recovered_parameters"],truth,rtol=1e-5,atol=1e-8)
+    q=fit_scene_strata(signal,sigma,tau,response,nodes,flag,count,"profile_positive")
+    if q["recovery_status"]!="INTERIOR_FULL_RANK":
+        raise RuntimeError("Scene synthetic null blocked")
+    np.testing.assert_allclose(q["recovered_parameters"],truth,rtol=1e-5,atol=1e-8)
+    assert not np.any(q["nuisance_mean_nMgy_pix"][~flag])
+    assert fit_scene_strata(data,sigma,tau,response,nodes,np.ones_like(flag),count,
+                            "profile_positive")["recovery_status"]=="BLOCKED_STRATUM_SUPPORT"
+    # Negative source-stratum excursion must remain in the residual, not be
+    # removed by the nonnegative nuisance.
+    negative=signal-flag[:,None]*np.array([.001,.002])
+    q=fit_scene_strata(negative,sigma,tau,response,nodes,flag,count,"profile_positive")
+    if "nuisance_mean_nMgy_pix" in q:
+        assert np.all(q["nuisance_mean_nMgy_pix"]>=0)
+        np.testing.assert_allclose(q["model_galaxy_mean_nMgy_pix"]+q["nuisance_mean_nMgy_pix"]-negative,
+                                   q["raw_residuals_nMgy_pix"])
+    return True
+
+
+def scene_trials(blocks,nodes,noise,off,truth,truthflux,node,area,archive,partition_name):
+    sigma=conditional_sigma(blocks["counts"],blocks["formal"],noise,TILE,"frozen")
+    tau=2*sigma
+    data=blocks["signal"]+blocks["blank"]-off
+    flags=blocks["keys"][:,2]==1
+    base=scene_metrics(fit_separable(data,sigma,tau,blocks["response"],nodes),truth,truthflux,node,area)
+    if partition_name=="P5.3":
+        # Reproduce T02c before using the same precision/transition.
+        replay_fit(base,archive)
+        assert_same(base["conditional_objective"],archive["conditional_objective"])
+    result={"baseline":base}
+    policies=("complement_only","shared_positive","profile_positive") if partition_name=="P5.3" else ("profile_positive",)
+    for policy in policies:
+        fit=fit_scene_strata(data,sigma,tau,blocks["response"],nodes,flags,blocks["counts"],policy)
+        result[policy]=scene_metrics(fit,truth,truthflux,node,area)
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
@@ -259,8 +390,12 @@ def main():
         p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--robust-scale-report",type=Path,help="CORE-05d2a frozen T02c")
     p.add_argument("--recovery-error-report",type=Path,help="CORE-05d2a frozen CORE-05d1")
+    p.add_argument("--scene-contrast-report",type=Path,help="SCENE-06a: source-associated nuisance experiment")
     a=p.parse_args()
+    scene=a.scene_contrast_report is not None
     influence=a.robust_scale_report is not None
+    if scene and not influence:
+        raise ValueError("SCENE-06a also requires frozen robust-scale and recovery reports")
     if influence!=(a.recovery_error_report is not None):
         raise ValueError("Both CORE-05d2a archives are required")
     root=a.directory.resolve(strict=True)
@@ -300,6 +435,14 @@ def main():
         archived_sites={(v["brick"],*v["center_xy_pix"]):v for v in archived["positions"]}
         if len(archived_sites)!=18:
             raise ValueError("Archived site inventory differs")
+    if scene:
+        if sha(a.scene_contrast_report)!=SCENE_CONTRAST_SHA:
+            raise ValueError("Frozen CORE-05b source contrast differs")
+        contrast=read(a.scene_contrast_report,"noise-transfer.json")
+        if (contrast["git_commit"]!="20c4fcdf852f034a0b8b6b26f5407ba40a6f3b2b" or
+                not contrast["core05a_replay_pass"] or contrast["science_adopted"] or
+                contrast["covariance_calibrated"] or contrast["parent_sha256"]["weight"]!=WEIGHT_SHA):
+            raise ValueError("Unexpected SCENE-06a lineage")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -370,7 +513,11 @@ def main():
         sky_annulus_arcsec=[SKY_INNER,SKY_OUTER],target_guard_arcsec=TARGET_GUARD,
         modes=MODES,positions=[],precision_policies=POLICIES,transition_policies=POLICIES,
         robust_policy="Bandwise separable soft-L1: sum 2*(tau/sigma)^2*(sqrt(1+(r/tau)^2)-1), tau=2*conditional_sigma of independently selected transition policy. Near zero precision=1/sigma^2; influence=1/sqrt(1+(r/tau)^2). Coupled joint soft-L1 replays retained as bridge; not equivalent to separable diagonal cells. Conditional loss, no likelihood or covariance calibration.")
-    if influence:
+    if scene:
+        out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
+        out["scene_strata_self_test_pass"]=scene_strata_self_test()
+        out["scene_strata_policy"]="Fixed P5.3 and count-matched random partitions, same frozen precision and transition, local constant sky, fixed geometry and PSF. Baseline, complement-only, shared positive and per-stratum profiled positive nuisance. Random seeds 1701/1702 baseline and profiled. Conditional mean excess, not physical source flux or membership. No altered masks or image pixels, no selected estimator, no covariance calibration."
+    elif influence:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA)
         out["local_influence_self_test_pass"]=influence_self_test()
         out["influence_policy"]="Fixed P5.3 archived separable soft-L1 solutions; frozen precision, frozen/white transition, zero/local constant sky. Numerical full score Hessian and implicit derivative in log parameters; formal independent native IVAR only, fixed-order median sky derivative. No spatial-kernel extrapolation, refit selection, bias correction, parameter covariance calibration or science adoption."
@@ -460,6 +607,7 @@ def main():
                         ac=archived_sites[(brick,cx,cy)]["cases"][label]
                         if np.any(use&sky):raise ValueError("Observed and sky pixel overlap")
                         assert_same(pars,ac["truth_parameters"])
+                    if influence and not scene:
                         sky_formal=[]
                         for j,b in enumerate(FIT_BANDS):
                             if local[j] is None:raise ValueError("Frozen local sky unavailable")
@@ -488,7 +636,30 @@ def main():
                             ae=ac["estimators"][estimator]
                             for field in ("tile_id","counts"):assert_same(er[field],ae[field],exact=True)
                             for field in ("block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):assert_same(er[field],ae[field])
-                            if estimator=="P5.3":
+                            if estimator=="P5.3" and scene:
+                                from benchmark_bk5n_weight_audit import random_partition
+                                if any(v is None for v in local):
+                                    raise ValueError("Frozen local sky unavailable")
+                                off=np.array([v["offset"] for v in local])
+                                er["fits"]=scene_trials(blocks,nodes,noise,off,pars,truthflux,node,area,
+                                                        ae["fits"][SCENE_BASE_KEY],"P5.3")
+                                for seed in (1701,1702):
+                                    name="random_"+str(seed)
+                                    rp=random_partition(use,partition,(x0,y0),TILE,[seed,list(BRICKS).index(brick),cx,cy])
+                                    rb=block_system(rad,nodes,use,backgrounds,injected,ivars,kernels,(x0,y0),partition=rp)
+                                    prev=oldcase["estimators"][name]
+                                    for field,field2 in (("keys","tile_id"),("counts","counts")):
+                                        assert_same(rb[field],prev[field2],exact=True)
+                                        assert_same(rb[field],blocks[field],exact=True)
+                                    for field,field2 in (("blank","block_blank_mean_nMgy_pix"),("signal","block_injected_mean_nMgy_pix"),("formal","formal_mean_variance")):
+                                        assert_same(rb[field],prev[field2])
+                                    verify_partition(rb,comparator)
+                                    rr=c["estimators"][name]=dict(tile_id=rb["keys"],counts=rb["counts"],
+                                        block_blank_mean_nMgy_pix=rb["blank"],block_injected_mean_nMgy_pix=rb["signal"],
+                                        formal_mean_variance=rb["formal"],fits=scene_trials(rb,nodes,noise,off,pars,truthflux,node,area,None,name))
+                                    del rb,rp
+                                print(label,"scene",[(k,v["recovery_status"]) for k,v in er["fits"].items()],flush=True)
+                            elif estimator=="P5.3":
                                 for fitkey in SENSITIVITY_KEYS:
                                     _,precision,transition_policy,mode=fitkey.split(":")
                                     sigma=scales[precision];tau=2*scales[transition_policy]
@@ -538,8 +709,14 @@ def main():
     for t in out["positions"]:
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
-    if nfits!=(144 if influence else 1800):raise RuntimeError("Fit census differs")
-    if influence:
+    if nfits!=(288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
+    if scene:
+        diagnostic=[q for t in out["positions"] for c in t["cases"].values()
+                    for e in c["estimators"].values() for q in e["fits"].values()]
+        out.update(n_scene_fits=nfits,scene_baseline_replay_pass=True,n_scene_baseline_replays=36,
+                   scene_status_counts={k:sum(q["recovery_status"]==k for q in diagnostic) for k in sorted({q["recovery_status"] for q in diagnostic})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=True)
+    elif influence:
         diagnostic=[q for t in out["positions"] for c in t["cases"].values()
                     for e in c["estimators"].values() for q in e["fits"].values()]
         out.update(n_sensitivity_records=nfits,archived_residual_replay_pass=all(q["archived_fit_replay_pass"] for q in diagnostic),
@@ -552,7 +729,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
