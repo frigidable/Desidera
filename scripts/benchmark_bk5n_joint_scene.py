@@ -772,6 +772,207 @@ def run_sky07(out,previous,root,sc,kernels,node,entries,groups,counts,core,nodes
                independent_validation=False)
 
 
+# GEOM-08a: geometry-independent native adjoint on frozen target support.
+JOINT_SKY_PARENT_SHA="29961788bdc3cf7f4bcb7b698a7914bf56e16e4b1b95ec57e31ad4c1e606dd0a"
+SKY_RECOVERY_PARENT_SHA="095bdc7ab499592700515b5c03e5673a894c6fa7bd3d006bad0f26f38405335f"
+
+
+def native_geometry_adjoint(groups,counts,kernel,east,north):
+    """Sparse exact group-mean operator on the sampled, unconvolved model.
+
+    Construct once, independently of the galaxy geometry. No interpolation
+    of data, mask changes, or filling of unobserved pixels.
+    """
+    from scipy.ndimage import find_objects
+    from scipy.sparse import csr_matrix
+    groups=np.asarray(groups);counts=np.asarray(counts)
+    if (groups.ndim!=2 or east.shape!=groups.shape or north.shape!=groups.shape or
+            not np.isfinite(east).all() or not np.isfinite(north).all() or
+            np.any(counts<=0) or not np.array_equal(np.bincount(groups[groups>=0],minlength=len(counts)),counts)):
+        raise ValueError("Invalid native geometry support")
+    ny,nx=groups.shape;hy,hx=np.array(kernel.shape)//2
+    indices=[];values=[];ptr=[0]
+    for j,sl in enumerate(find_objects(groups+1,max_label=len(counts))):
+        if sl is None:
+            raise ValueError("Empty group")
+        sy,sx=sl;ya,yb=sy.start,sy.stop;xa,xb=sx.start,sx.stop
+        ly,ry=max(0,ya-hy),min(ny,yb+hy);lx,rx=max(0,xa-hx),min(nx,xb+hx)
+        a=np.zeros((ry-ly,rx-lx))
+        a[ya-ly:yb-ly,xa-lx:xb-lx]=groups[sl]==j
+        adj=fftconvolve(a,kernel[::-1,::-1],mode="same")
+        if adj.min()<-1e-10:
+            raise ValueError("Negative native adjoint")
+        adj=np.maximum(adj,0.)/counts[j]
+        np.testing.assert_allclose(adj.sum(),1.,rtol=1e-10,atol=1e-10)
+        y,x=np.nonzero(adj>0)
+        indices.append((y+ly)*nx+x+lx)
+        values.append(adj[y,x]);ptr.append(ptr[-1]+len(x))
+    pix,inv=np.unique(np.concatenate(indices),return_inverse=True)
+    A=csr_matrix((np.concatenate(values),inv,np.asarray(ptr)),shape=(len(counts),len(pix)))
+    np.testing.assert_allclose(np.asarray(A.sum(axis=1)).ravel(),1.,rtol=1e-10,atol=1e-10)
+    return A,east.ravel()[pix],north.ravel()[pix]
+
+
+def variable_geometry_prediction(operator,pars,node):
+    A,east,north=operator
+    x=east-node[0];y=north-node[1];pa=np.deg2rad(node[3])
+    rad=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/node[2])
+    # Exactly the frozen 0.25 arcsec sampled radial interpolation, but
+    # recomputed at every geometry. The model grid, not the data, changes.
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    return A@np.interp(rad,nodes,sersic_intensity(nodes,*pars))
+
+
+def fit_variable_geometry(data,sigma,operators,template,start,node,counts,profile,area,free):
+    """Conditional target-only refit with fixed archived background."""
+    node=np.asarray(node,float);start=np.asarray(start,float)
+    if not (.25<node[2]<.95) or template.shape!=data.shape or profile.shape!=(len(data),):
+        raise ValueError("Unexpected geometry fit contract")
+    # Optimize centroid offsets relative to the frozen node, in arcsec.
+    # PA is a relative angle with one complete 180-degree interval.
+    # q and centroid bounds are diagnostic, not population priors.
+    lo=np.r_[np.log([.0001,5.,.35]*2),0.,0.,[-15.,-15.,.25,-90.] if free else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),100.,100.,[15.,15.,.95,90.] if free else []]
+    def parts(z):
+        p=np.exp(z[:6].reshape(2,3))
+        g=np.array([node[0]+z[8],node[1]+z[9],z[10],node[3]+z[11]]) if free else node
+        gal=np.column_stack([variable_geometry_prediction(operators[j],p[j],g) for j in range(2)])
+        comp=template*z[6:8]
+        residual=data-gal-comp
+        nuisance=np.zeros_like(residual);nuisance[profile]=np.maximum(residual[profile],0.)
+        return p,g,gal,comp,nuisance,residual-nuisance
+    def objective(z):
+        *_,r=parts(z)
+        return joint_transform(-r/sigma).ravel()
+    initial=np.r_[np.log(start[:6]),start[6:8]]
+    starts=([0.,0.,node[2],0.],[4.,-4.,max(.3,node[2]-.1),15.],
+            [-4.,4.,min(.9,node[2]+.1),-15.]) if free else ([],)
+    candidates=[]
+    for shift in starts:
+        z=np.r_[initial,shift]
+        z=np.minimum(np.maximum(z,lo+1e-8),hi-1e-8)
+        f=least_squares(objective,z,bounds=(lo,hi),x_scale="jac",max_nfev=250,
+                        ftol=1e-8,xtol=1e-8,gtol=1e-8)
+        candidates.append(f)
+    f=min(candidates,key=lambda v:v.cost)
+    p,g,gal,comp,nuisance,r=parts(f.x)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    close=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
+    # Zero compact amplitude is permitted; upper bound is not.
+    # PA at either seam is flagged rather than interpreted as physical bound.
+    boundary=bool(close[:6].any() or np.any(100-f.x[6:8]<1e-5) or (free and close[8:].any()))
+    flux=np.array([total(*v,g[2],area) for v in p])
+    obs=counts@data
+    sums=[counts@v for v in (gal,comp,nuisance,r)]
+    np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,active_or_near_bounds=close,
+                jacobian_rank=rank,n_parameters=len(f.x),nfev=f.nfev,
+                scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                scaled_singular_values=singular,geometry_node=g,
+                geometry_delta=[g[0]-node[0],g[1]-node[1],g[2]-node[2],(g[3]-node[3]+90)%180-90],
+                parameters=p,compact_flux_nMgy=f.x[6:8],galaxy_total_nMgy=flux,
+                galaxy_AB=22.5-2.5*np.log10(flux),objective=float(2*f.cost),
+                all_start_objectives=[float(2*v.cost) for v in candidates],
+                all_start_success=[bool(v.success) for v in candidates],
+                observed_support_nMgy=obs,galaxy_support_nMgy=sums[0],compact_support_nMgy=sums[1],
+                nuisance_support_nMgy=sums[2],residual_signed_nMgy=sums[3],
+                galaxy_mean_nMgy_pix=gal,compact_mean_nMgy_pix=comp,
+                nuisance_mean_nMgy_pix=nuisance,residual_nMgy_pix=r)
+
+
+def geom08_self_test():
+    yy,xx=np.indices((61,63),dtype=float)
+    e=(xx-31)*.8;n=(yy-30)*.8
+    use=(np.hypot(e,n)<17)&((xx+yy)%7!=0)
+    # Fine groups everywhere for a manageable, noncircular synthetic grid.
+    _,groups,counts=make_groups(use,use,np.zeros_like(use),(0,0))
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    op=native_geometry_adjoint(groups,counts,k,e,n)
+    node=np.array([1.3,-.9,.61,33.])
+    rad,_=ellipse(e,n,node)
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    p=np.array([[.018,12.,.7],[.032,12.,.7]])
+    for v in p:
+        direct=fftconvolve(np.interp(rad,nodes,sersic_intensity(nodes,*v)),k,mode="same")
+        np.testing.assert_allclose(variable_geometry_prediction(op,v,node),group_mean(direct,groups,counts),rtol=1e-10,atol=1e-12)
+    im=np.zeros_like(e);im[30,32]=1.
+    t=group_mean(fftconvolve(im,k,mode="same"),groups,counts)
+    template=np.column_stack((t,t));amp=np.array([.02,.04])
+    data=np.column_stack([variable_geometry_prediction(op,v,node) for v in p])+template*amp
+    fit=fit_variable_geometry(data,np.full_like(data,.0005),[op,op],template,
+                              np.r_[p.ravel(),amp],[0.,0.,.7,20.],counts,
+                              np.zeros(len(counts),bool),.8**2,True)
+    if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+        raise RuntimeError("Synthetic free geometry blocked")
+    np.testing.assert_allclose(fit["geometry_node"],node,rtol=1e-4,atol=1e-4)
+    np.testing.assert_allclose(fit["parameters"],p,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(fit["compact_flux_nMgy"],amp,rtol=1e-4,atol=1e-7)
+    return True
+
+
+def run_geom08(out,previous,scene,groups,counts,core,nodes,response,data,formal,scales,node,area,east,north,kernels):
+    for old in (previous,scene):
+        if out["support_sha256"]!=old["support_sha256"] or out["candidate_source"]!=old["candidate_source"]:
+            raise ValueError("Frozen geometry scene identity differs")
+        for k in ("group_keys","counts"):
+            np.testing.assert_array_equal(out[k],old[k])
+        for k,v in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+            np.testing.assert_allclose(v,old[k],rtol=1e-10,atol=1e-12)
+        for k,v in out["scales"].items():
+            np.testing.assert_allclose(v,old["scales"][k],rtol=1e-10,atol=1e-12)
+    out["geom08_self_test_pass"]=geom08_self_test()
+    operators=[native_geometry_adjoint(groups,counts,kernels[b],east,north) for b in FIT_BANDS]
+    X=np.column_stack((np.ones(len(counts)),group_mean(east,groups,counts)/100.,group_mean(north,groups,counts)/100.))
+    np.testing.assert_allclose(X,previous["sky07_target_design"],rtol=1e-10,atol=1e-12)
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    out["compact_response"].update({k:np.asarray(previous["compact_response"][k]) for k in ("elliptical_exp","elliptical_dev")})
+    results={};max_error=0.
+    for key,rows in previous["sky07_fits"].items():
+        name,prof,degree=key.split(":")
+        old=rows["full"]
+        if old["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+            raise ValueError("Frozen full sky fit blocked")
+        p=np.asarray(old["parameters"]);coeff=np.asarray(old["sky_coefficients_nMgy_pix"])
+        template=out["compact_response"][name]
+        np.testing.assert_allclose(template,scene["compact_response"][name],rtol=1e-10,atol=1e-12)
+        bg=X[:,:coeff.shape[1]]@coeff.T
+        np.testing.assert_allclose(bg,old["target_sky_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+        for j in range(2):
+            new=variable_geometry_prediction(operators[j],p[j],node)
+            ref=response[j]@sersic_intensity(nodes,*p[j])
+            np.testing.assert_allclose(new,ref,rtol=1e-10,atol=1e-12)
+            np.testing.assert_allclose(new,np.asarray(old["target_galaxy_mean_nMgy_pix"])[:,j],rtol=1e-10,atol=1e-12)
+            max_error=max(max_error,float(np.max(abs(new-ref))))
+        mask=profile if prof=="outer_profile" else np.zeros(len(counts),bool)
+        start=np.r_[p.ravel(),old["compact_flux_nMgy"]]
+        fits={}
+        for free in (False,True):
+            mode="free" if free else "fixed"
+            fits[mode]=fit_variable_geometry(data-bg,scales["coherent_floor"],operators,template,start,node,counts,mask,area,free)
+            print("GEOM-08a",key,mode,fits[mode]["status"],flush=True)
+        a,b=fits["fixed"],fits["free"]
+        if a["status"]==b["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+            dm=np.asarray(b["galaxy_AB"])-a["galaxy_AB"]
+            fits["paired"]=dict(delta_magnitude=dm,delta_color_gr=float(dm[0]-dm[1]),
+                                relative_re_change=np.asarray(b["parameters"])[:,1]/np.asarray(a["parameters"])[:,1]-1.,
+                                delta_n=np.asarray(b["parameters"])[:,2]-np.asarray(a["parameters"])[:,2],
+                                delta_objective=b["objective"]-a["objective"])
+        results[key]=dict(fixed_sky_coefficients_nMgy_pix=coeff,**fits)
+    if len(results)!=8:
+        raise ValueError("Unexpected geometry recipe census")
+    out.update(geom08_status="DIAGNOSTIC_NOT_ADOPTED",geom08_baseline_response_pass=True,
+               geom08_max_forward_error=max_error,geom08_reference_node=node,
+               geom08_adjoint=[dict(n_active_model_pixels=op[0].shape[1],nnz=op[0].nnz) for op in operators],
+               geom08_fits=results,n_geom08_attempts=16,
+               geom08_policy="Fixed P7a observed support/groups, finite core PSF, SCENE-06e EXP/DEV compact templates and eight full SKY-07a fitted background planes/constants fixed. Geometry-independent sparse native adjoint; same sampled 0.25 arcsec radial interpolation, no data resampling. Target-only fixed and shared-free gr geometry refits with same loss and coherent-floor scale. Bounds centroid +/-15 arcsec, q .25-.95, PA relative +/-90 deg; three starts for free fit. Geometry is constant across radius and shared between bands; no remasking, joint sky reoptimization, calibrated covariance, source membership, independent validation or science adoption.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -784,8 +985,15 @@ def main():
     p.add_argument("--scene-morphology-report",type=Path,help="SCENE-06e frozen morphology experiment")
     p.add_argument("--scene-baseline-report",type=Path,help="SCENE-06e frozen P7a joint scene")
     p.add_argument("--target-scene-report",type=Path,help="SKY-07a frozen SCENE-06e")
+    p.add_argument("--joint-sky-report",type=Path,help="GEOM-08a frozen SKY-07a")
+    p.add_argument("--sky-recovery-report",type=Path,help="GEOM-08a frozen SKY-07b")
     a=p.parse_args()
+    geom_run=a.joint_sky_report is not None
+    if geom_run!=(a.sky_recovery_report is not None):
+        raise ValueError("Both GEOM-08a reports required together")
     sky_run=a.target_scene_report is not None
+    if geom_run and not sky_run:
+        raise ValueError("GEOM-08a requires SKY-07a parents")
     morphology_run=a.scene_morphology_report is not None
     if sky_run and not morphology_run:
         raise ValueError("SKY-07a requires SCENE-06e parents")
@@ -884,6 +1092,21 @@ def main():
                 sky_previous["parent_sha256"]!=dict(hashes,target=P4_SHA,injection=P5_SHA,central=P6_SHA,
                     joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA)):
             raise ValueError("Unexpected SKY-07a lineage")
+    if geom_run:
+        if sha(a.joint_sky_report)!=JOINT_SKY_PARENT_SHA or sha(a.sky_recovery_report)!=SKY_RECOVERY_PARENT_SHA:
+            raise ValueError("Frozen GEOM-08a parents differ")
+        geom_previous=read(a.joint_sky_report,"joint-scene.json")
+        recovery=read(a.sky_recovery_report,"robust-scale.json")
+        if (geom_previous["git_commit"]!="f0133d647a4668eea061ba090aff5465e2fa486f" or
+                geom_previous["parent_sha256"]!=dict(sky_previous["parent_sha256"],target_scene=TARGET_SCENE_SHA) or
+                not geom_previous["sky07_self_test_pass"] or not geom_previous["sky07_external_replay_pass"] or
+                geom_previous["n_sky07_attempts"]!=40 or
+                recovery["git_commit"]!="a5f83ef46556267c6eac37adca33d6662170b21f" or
+                recovery["parent_sha256"]["joint_sky"]!=JOINT_SKY_PARENT_SHA or
+                not recovery["sky_recovery_self_test_pass"] or recovery["n_sky_recovery_attempts"]!=288 or
+                any(q["git_dirty"] or q["science_adopted"] or q["covariance_calibrated"] or not q["originals_unchanged"] or
+                    tuple(q["target"])!=TARGET or (q["release"],q["region"])!=(RELEASE,REGION) for q in (geom_previous,recovery))):
+            raise ValueError("Unexpected GEOM-08a lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -962,7 +1185,11 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if sky_run:
+    if geom_run:
+        out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA,
+                                   target_scene=TARGET_SCENE_SHA,joint_sky=JOINT_SKY_PARENT_SHA,sky_recovery=SKY_RECOVERY_PARENT_SHA)
+        run_geom08(out,geom_previous,sky_previous,groups,counts,core,nodes,response,data,formal,scales,node,area,east,north,kernels)
+    elif sky_run:
         out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA,target_scene=TARGET_SCENE_SHA)
         run_sky07(out,sky_previous,root,sc,kernels,node,entries,groups,counts,core,nodes,response,data,formal,scales,start,area,east,north,noise)
     elif morphology_run:
@@ -1006,7 +1233,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
