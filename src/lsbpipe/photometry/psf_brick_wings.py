@@ -334,7 +334,7 @@ def _within_brick_blank_controls(frame, matcher, stars, fwhm,
     }
 
 
-def _joint_nuisance_fit(stars, blank_ring_abs, hypothesis):
+def _joint_nuisance_fit(stars, blank_ring_abs, hypothesis, *, prior_width_factor=1.):
     """Robust finite-bin common profile + constrained per-star sky offsets.
 
     Nuisance scales encode sensitivity across *pre-existing* background
@@ -342,6 +342,8 @@ def _joint_nuisance_fit(stars, blank_ring_abs, hypothesis):
     A unit penalty anchors otherwise unidentifiable additive degeneracy;
     the fitted absolute offset is accordingly prior-dependent.
     """
+    if not np.isfinite(prior_width_factor) or prior_width_factor <= 0:
+        raise ValueError("Invalid sky nuisance prior width factor")
     observations,scales,star_indices,ring_indices = [],[],[],[]
     star_scales=[]
     for i,star in enumerate(stars):
@@ -376,7 +378,7 @@ def _joint_nuisance_fit(stars, blank_ring_abs, hypothesis):
     w=np.asarray(scales)
     si=np.asarray(star_indices)
     ri=np.asarray(ring_indices)
-    prior=np.asarray(star_scales)
+    prior=np.asarray(star_scales)*prior_width_factor
     seed=np.array([np.median(y[ri==j]) for j in range(6)]+[0.]*nstar)
     def residuals(parameters):
         return np.concatenate([
@@ -412,7 +414,7 @@ def _predictions_against_stars(model, stars):
     for star in stars:
         differences=[]
         conditional_scales=[]
-        for k,r in enumerate(star["radial_profile"]):
+        for k,r in enumerate(star.get("radial_profile", [])):
             y=r.get("sky_b_subtracted_median_over_peak")
             if y is None or r.get("n_unmasked_native_pixels",0)<MIN_RADIAL_PIXELS:
                 continue
@@ -447,7 +449,8 @@ def _predictions_against_stars(model, stars):
 
 def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
                                         core_geometry,p17_qa,p18_qa,*,
-                                        protected_mask=None):
+                                        protected_mask=None,
+                                        allow_incomplete_catalog_census=False):
     """P20 within-brick controls; never mutates image, PSF or science gate."""
     out={
         "schema":SCHEMA,
@@ -469,9 +472,11 @@ def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
             or p17_qa.get("status")!=
             "FIXED_EXPANDED_COHORT_MASK_FEASIBILITY_ONLY"
             or not isinstance(p18_qa,dict)
-            or p18_qa.get("schema")!=P18_SCHEMA
-            or p18_qa.get("status")!=
-            "FIXED_P17_COHORT_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY"):
+            or p18_qa.get("schema")!=P18_SCHEMA):
+        return dict(out,status="P17_P18_FIXED_COHORT_UNAVAILABLE")
+    partial = (allow_incomplete_catalog_census and p18_qa.get("status") ==
+               "INCOMPLETE_P17_CENSUS_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY")
+    if not partial and p18_qa.get("status") != "FIXED_P17_COHORT_MORPHOLOGY_SKY_DIAGNOSTIC_ONLY":
         return dict(out,status="P17_P18_FIXED_COHORT_UNAVAILABLE")
     if (p17_qa.get("native_catalog_sha256")!=
             p18_qa.get("native_catalog_sha256") or
@@ -481,13 +486,41 @@ def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
         return dict(out,status="NATIVE_CATALOG_LINEAGE_MISMATCH")
     old=p17_qa.get("per_star",[])
     new=p18_qa.get("per_star",[])
-    if len(old)!=48 or len(new)!=48 or any(
+    n = len(old)
+    if partial:
+        roles = ["P16C_LEGACY_EXPLORATORY" if rank <= 16 else
+                 "NEW_CATALOG_HOLDOUT" if rank % 4 == 0 else
+                 "NEW_CATALOG_EXPLORATORY" for rank in range(1, n+1)]
+        if (not 16 <= n < 48 or
+                p17_qa.get("n_catalog_only_eligible_before_limit") != n or
+                p17_qa.get("n_catalog_selected") != n or
+                p17_qa.get("n_legacy_p16c_stars") != 16 or
+                p17_qa.get("n_legacy_baseline_reproduced") != 16 or
+                [s.get("catalog_rank") for s in old] != list(range(1,n+1)) or
+                [s.get("cohort_role") for s in old] != roles or
+                any(s.get("gaia_source_id") is None or s.get("source_id") is None
+                    or s.get("predeclared_before_new_profile_reads") is not True for s in old) or
+                len({s["gaia_source_id"] for s in old}) != n or
+                len({s["source_id"] for s in old}) != n or
+                p18_qa.get("original_48_star_gate_passed") is not False or
+                p18_qa.get("incomplete_catalog_census_only") is not True or
+                p18_qa.get("n_planned") != 48 or
+                p18_qa.get("n_available") != n or p18_qa.get("n_missing") != 48-n or
+                p18_qa.get("n_fixed_star_identities") != n or
+                p18_qa.get("n_new_identity_holdout") != roles.count("NEW_CATALOG_HOLDOUT")):
+            return dict(out,status="INVALID_INCOMPLETE_P17_P18_CENSUS")
+        out.update(original_48_star_gate_passed=False,
+                   incomplete_catalog_census_only=True, n_planned=48,
+                   n_available=n, n_missing=48-n)
+    expected_n = n if partial else 48
+    if len(old)!=expected_n or len(new)!=expected_n or any(
         (a.get("catalog_rank"),a.get("gaia_source_id"),a.get("source_id"),
          a.get("cohort_role")) !=
         (b.get("catalog_rank"),b.get("gaia_source_id"),b.get("source_id"),
          b.get("cohort_role")) for a,b in zip(old,new)
     ):
-        return dict(out,status="FROZEN_48_STAR_IDENTITY_MISMATCH")
+        return dict(out,status=("FROZEN_PARTIAL_STAR_IDENTITY_MISMATCH" if partial
+                               else "FROZEN_48_STAR_IDENTITY_MISMATCH"))
     if (not isinstance(core_geometry,dict) or core_geometry.get("status") !=
             "FINITE_NATIVE_CORE_GEOMETRY_MEASURED"):
         return dict(out,status="FROZEN_CORE_UNAVAILABLE")
@@ -506,7 +539,7 @@ def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
         return dict(out,status="NATIVE_CATALOG_POSITIONS_INVALID")
     if not hasattr(frame,"wcs"):
         return dict(out,status="NATIVE_WCS_MISSING")
-    if set(s["catalog_rank"] for s in old)!=set(range(1,49)):
+    if set(s["catalog_rank"] for s in old)!=set(range(1,expected_n+1)):
         return dict(out,status="NONCONTIGUOUS_OR_DUPLICATE_RANKS")
     by_rank={s["catalog_rank"]:s for s in new}
     if any(by_rank[r]["cohort_role"]!="P16C_LEGACY_EXPLORATORY"
@@ -527,6 +560,28 @@ def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
               for key in hypotheses}
     primary=variants[hypotheses[0]]
     heldout_results=_predictions_against_stars(primary,heldout)
+    faint=[s for s in new if s["cohort_role"]=="NEW_CATALOG_HOLDOUT"]
+    if partial:
+        # Exploratory fixed width alternatives; no choice based on holdout.
+        sensitivity={}
+        for factor in (.25, 1., 4.):
+            fits=(variants if factor==1. else
+                  {key:_joint_nuisance_fit(training,blank_abs,key,prior_width_factor=factor)
+                   for key in hypotheses})
+            sensitivity[str(factor)]={}
+            for key,fit in fits.items():
+                profile=fit.get("radial_common_wing_candidate_over_native_peak")
+                sensitivity[str(factor)][key]={
+                    "fit":fit,
+                    "relative_to_outermost_bin_over_peak":
+                        [v-profile[-1] for v in profile] if profile is not None else None,
+                }
+        out.update(nuisance_prior_width_sensitivity=sensitivity,
+                   nuisance_prior_width_factors=[.25,1.,4.],
+                   new_faint_identity_holdout_prediction=
+                       _predictions_against_stars(primary,faint),
+                   no_prior_width_or_hypothesis_selected=True,
+                   new_faint_holdout_retrospective_not_blind=True)
     # Spatial LOO on *the same fixed bright cohort*, with no posterior
     # exclusion of a poorly fit star.
     spatial=[]
@@ -570,12 +625,13 @@ def audit_brick_joint_wings_sky_spatial(frame,catalog_matcher,
         })
     return dict(
         out,
-        status="SAME_BRICK_WING_SKY_AND_SPATIAL_FEASIBILITY_ONLY",
+        status=("PARTIAL_CENSUS_WING_SKY_AND_SPATIAL_FEASIBILITY_ONLY"
+                if partial else "SAME_BRICK_WING_SKY_AND_SPATIAL_FEASIBILITY_ONLY"),
         native_catalog_sha256=p17_qa["native_catalog_sha256"],
-        n_frozen_stars=48,
+        n_frozen_stars=expected_n,
         n_bright_joint_fit_train=12,
         n_bright_fixed_identity_holdout=4,
-        n_new_faint_identity_holdout_not_promoted=8,
+        n_new_faint_identity_holdout_not_promoted=len(faint) if partial else 8,
         blank_sky_controls=blanks,
         joint_profile_hypotheses=variants,
         heldout_bright_star_prediction=heldout_results,

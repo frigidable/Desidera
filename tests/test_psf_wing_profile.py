@@ -1187,3 +1187,46 @@ def test_p18_exhausted_catalog_census_is_opt_in_and_never_full_gate():
             frame, matcher, _geometry(), broken, allow_incomplete_catalog_census=True)
         assert bad["status"] == "INVALID_INCOMPLETE_CATALOG_CENSUS"
         assert not bad["per_star"]
+
+
+def test_p20_partial_census_keeps_bright_split_and_strict_default():
+    frame, matcher = _p17_synthetic_field()
+    keep = list(range(20)) + [48]
+    matcher.rows = tuple(matcher.rows[i] for i in keep)
+    matcher.pixel_positions = matcher.pixel_positions[keep]
+    class LinearWCS:
+        def all_pix2world(self, x, y, origin):
+            return 155. - np.asarray(x)*.262/3600., np.asarray(y)*.262/3600.
+    frame.wcs = LinearWCS()
+    geom = _geometry()
+    p16c = audit_disjoint_bright_gaia_wing_probes(frame, [], matcher, geom)
+    p17 = audit_extended_bright_gaia_mask_experiment(frame, [], matcher, geom, p16c)
+    p18 = audit_catalog_shape_neighbor_and_sky_sensitivity(
+        frame, matcher, geom, p17, allow_incomplete_catalog_census=True)
+    args = (frame, matcher, geom, p17, p18)
+    assert audit_brick_joint_wings_sky_spatial(*args)["status"] == "P17_P18_FIXED_COHORT_UNAVAILABLE"
+    original = frame.image_nMgy.copy()
+    result = audit_brick_joint_wings_sky_spatial(*args, allow_incomplete_catalog_census=True)
+    assert result["status"] == "PARTIAL_CENSUS_WING_SKY_AND_SPATIAL_FEASIBILITY_ONLY"
+    assert result["n_frozen_stars"] == 20
+    assert result["n_bright_joint_fit_train"] == 12
+    assert result["n_bright_fixed_identity_holdout"] == 4
+    assert result["n_new_faint_identity_holdout_not_promoted"] == 1
+    assert result["n_missing"] == 28
+    assert result["nuisance_prior_width_factors"] == [.25, 1., 4.]
+    assert result["nuisance_prior_width_sensitivity"]["1.0"][
+        "sky_b_subtracted_median_over_peak"]["fit"] == result[
+        "joint_profile_hypotheses"]["sky_b_subtracted_median_over_peak"]
+    assert not result["original_48_star_gate_passed"]
+    assert not result["science_adopted"]
+    assert not result["wide_angle_kernel_constructed"]
+    np.testing.assert_array_equal(original, frame.image_nMgy)
+    bad = audit_brick_joint_wings_sky_spatial(
+        frame, matcher, geom, p17, dict(p18, original_48_star_gate_passed=True),
+        allow_incomplete_catalog_census=True)
+    assert bad["status"] == "INVALID_INCOMPLETE_P17_P18_CENSUS"
+    reversed_p18 = dict(p18, per_star=p18["per_star"][::-1])
+    bad = audit_brick_joint_wings_sky_spatial(
+        frame, matcher, geom, p17, reversed_p18,
+        allow_incomplete_catalog_census=True)
+    assert bad["status"] == "FROZEN_PARTIAL_STAR_IDENTITY_MISMATCH"
