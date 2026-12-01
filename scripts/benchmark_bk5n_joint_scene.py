@@ -2712,6 +2712,227 @@ def run_total10e(out,recovery,receipt,covariance,isophotes,groups,counts,area,ea
                independent_validation=False)
 
 
+# TOTAL-10f: conditional full-covariance growth-curve extrapolation.
+TOTAL10E_SHA="37e654067f59d46a423f2e10cfbd5ae96492ed0691ecdedf26841454b919e0d8"
+COG_COVARIANCES=("corrected_white","white_plus_exp33p5_rho0p7")
+COG_LIMITS=(60.,75.)
+COG_OUTER_SCALES=(None,50.,80.)
+
+
+def growth_curve_gls(flux,covariance,response,q,area,limit,outer_re,initial):
+    """Fit signed aperture fluxes with full covariance, not magnitudes.
+
+    response[j] = (radial nodes, cumulative native PSF aperture operator).
+    No additional sky parameter: its local fitted uncertainty was already
+    propagated in TOTAL-10e. Conditional GLS diagnostic, not independent
+    evidence from model-restored data or calibrated confidence intervals.
+    """
+    from scipy.linalg import cholesky,solve_triangular
+    flux=np.asarray(flux,float);C=np.asarray(covariance,float)
+    radii=TOTAL_EDGES[1:];m=int(np.sum(radii<=limit))
+    if limit not in COG_LIMITS or outer_re not in COG_OUTER_SCALES or flux.shape!=(8,2) or C.shape!=(16,16):
+        raise ValueError("Invalid growth-curve inputs")
+    if not np.isfinite(flux).all() or not np.isfinite(C).all() or not np.allclose(C,C.T,rtol=1e-10,atol=1e-10):
+        raise ValueError("Invalid growth-curve covariance")
+    y=flux[:m].ravel();C=C[:2*m,:2*m]
+    # Adjacent cumulative differences give nonoverlapping radial shells.
+    # Their noise remains correlated; no diagonal approximation here.
+    T=np.eye(2*m)
+    T[2:,:-2]-=np.eye(2*m-2)
+    Cr=T@C@T.T
+    try:
+        L=cholesky(Cr,lower=True)
+        Lc=cholesky(C,lower=True)
+    except np.linalg.LinAlgError:
+        return dict(status="BLOCKED_COVARIANCE")
+    npar=6 if outer_re is None else 8
+    has=outer_re is not None
+    def unpack(z):
+        p=np.exp(z[:6].reshape(2,3))
+        # Parameter p is [total flux, profile scale, Sersic n].
+        amp=100.*z[6:8] if has else np.zeros(2)
+        return p,amp
+    def forward(z):
+        p,amp=unpack(z)
+        columns=[]
+        for j,(nodes,R) in enumerate(response):
+            F,re,n=p[j]
+            i0=F/total(1.,re,n,q,area)
+            v=sersic_intensity(nodes,i0,re,n)
+            if has:
+                v=v+amp[j]*structure_basis(nodes,outer_re,q,area)
+            columns.append(R@v)
+        return np.column_stack(columns)
+    def residual(z):
+        r=forward(z)[:m].ravel()-y
+        return solve_triangular(L,T@r,lower=True)
+    lo=np.r_[np.log([.01,5.,.35]*2),[0.,0.] if has else []]
+    hi=np.r_[np.log([1e5,120.,4.]*2),[10.,10.] if has else []]
+    initial=np.asarray(initial,float)
+    starts=[initial,np.column_stack((np.maximum(flux[m-1],1.),[20.,35.],[1.,1.]))]
+    trials=[]
+    for p0 in starts:
+        for fraction in ((0.,.20) if has else (0.,)):
+            z=np.r_[np.log(p0).ravel(),p0[:,0]*fraction/100. if has else []]
+            z=np.clip(z,lo+1e-9,hi-1e-9)
+            trials.append(least_squares(residual,z,bounds=(lo,hi),x_scale="jac",
+                max_nfev=500,ftol=1e-10,xtol=1e-10,gtol=1e-10))
+    f=min(trials,key=lambda a:a.cost)
+    p,amp=unpack(f.x);pred=forward(f.x);res=pred[:m].ravel()-y
+    loss=float(2*f.cost)
+    direct=solve_triangular(Lc,res,lower=True)
+    np.testing.assert_allclose(loss,direct@direct,rtol=1e-8,atol=1e-8)
+    np.testing.assert_allclose(loss,residual(f.x)@residual(f.x),rtol=1e-10,atol=1e-10)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.maximum(norm,1e-30)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    cond=float(singular[0]/singular[-1]) if singular[-1]>0 else None
+    near=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
+    good=bool(f.success and rank==npar and not near[:6].any() and not (has and np.any(near[6:]&(amp>1.))))
+    Ftot=p[:,0]+amp
+    outer_fraction=amp/Ftot
+    extra=Ftot-pred[m-1]
+    obs_extra=Ftot-flux[m-1]
+    # Tail relative to the predicted convolved aperture includes PSF
+    # transfer and the aperture/fit geometry difference. It is not a
+    # direct observation of the exterior and is not added twice.
+    own=np.column_stack([p[j,0]*gammainc(2*p[j,2],gammaincinv(2*p[j,2],.5)*(radii/p[j,1])**(1/p[j,2])) for j in range(2)])
+    if has:
+        own+=gammainc(2.,gammaincinv(2.,.5)*radii/outer_re)[:,None]*amp
+    info=dict(status="DIAGNOSTIC_NOT_ADOPTED" if good else "BLOCKED_FIT",
+              success=bool(f.success),n_parameters=npar,jacobian_rank=rank,scaled_condition=cond,
+              scaled_singular_values=singular,active_or_near_bounds=near,
+              limit_arcsec=limit,outer_re_arcsec=outer_re,parameters_total_re_n=p,outer_flux_nMgy=amp,
+              outer_fraction=outer_fraction,total_flux_nMgy=Ftot,total_AB=22.5-2.5*np.log10(Ftot),
+              predicted_cumulative_flux_nMgy=pred,observed_cumulative_flux_nMgy=flux,
+              intrinsic_enclosed_at_own_geometry_nMgy=own,
+              observed_aperture_flux_at_limit_nMgy=flux[m-1],
+              predicted_aperture_flux_at_limit_nMgy=pred[m-1],
+              extrapolation_model_tail_nMgy=extra,extrapolation_model_tail_fraction=extra/Ftot,
+              intrinsic_outer_tail_at_own_geometry_nMgy=Ftot-own[m-1],
+              asymptote_minus_observed_nMgy=obs_extra,
+              cumulative_residual_nMgy=flux-pred,objective=loss,
+              direct_cumulative_objective=float(direct@direct),
+              all_start_objectives=[float(2*a.cost) for a in trials],
+              all_start_success=[bool(a.success) for a in trials],
+              covariance_condition=float(np.linalg.cond(C)),ring_covariance_condition=float(np.linalg.cond(Cr)),
+              conditional_linear_covariance_status="BLOCKED_BOUNDARY_OR_CONDITION")
+    # Local GLS curvature only. No residual variance rescaling and no
+    # Gaussian interval for active nonnegative outer-component boundary.
+    if good and not near.any() and cond is not None and cond<1e6:
+        # SVD on column-scaled Jacobian, then restore parameter units.
+        _,sv,vt=np.linalg.svd(J,full_matrices=False)
+        inv=(vt.T/sv**2)@vt
+        Cp=inv/norm[:,None]/norm[None,:]
+        G=np.zeros((2,npar))
+        G[0,0]=p[0,0];G[1,3]=p[1,0]
+        if has:
+            G[0,6]=100.;G[1,7]=100.
+        Cf=G@Cp@G.T
+        D=np.diag(-2.5/np.log(10)/Ftot)
+        Cm=D@Cf@D.T
+        color=np.array([1.,-1.])
+        info.update(conditional_linear_covariance_status="CONDITIONAL_NOT_CALIBRATED",
+                    parameter_covariance=Cp,total_flux_covariance_nMgy2=Cf,
+                    total_mag_covariance=Cm,total_mag_sd=np.sqrt(np.maximum(np.diag(Cm),0.)),
+                    total_color_sd=float(np.sqrt(max(0.,color@Cm@color))))
+    return info
+
+
+def total10f_self_test():
+    # Analytic radial quadrature oracle with correlated gr aperture noise.
+    # Independent forward quadrature, no actual BK5N observations.
+    q=.67;area=.262**2
+    nodes=np.arange(.125,75.,.25)
+    R=np.array([(nodes<r)*nodes*.25*2*np.pi*q/area for r in TOTAL_EDGES[1:]])
+    p=np.array([[150.,24.,.75],[260.,27.,.9]])
+    y=np.column_stack([R@sersic_intensity(nodes,F/total(1.,re,n,q,area),re,n) for F,re,n in p])
+    T=np.kron(np.tril(np.ones((8,8))),np.eye(2))
+    C=T@np.kron(np.eye(8),np.array([[.4,.15],[.15,.7]]))@T.T
+    f=growth_curve_gls(y,C,[(nodes,R)]*2,q,area,75.,None,np.array([[140.,20.,1.],[250.,30.,1.]]))
+    assert f["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(f["parameters_total_re_n"],p,rtol=1e-6,atol=1e-7)
+    assert f["conditional_linear_covariance_status"]=="CONDITIONAL_NOT_CALIBRATED"
+    amp=np.array([15.,25.])
+    y2=y+np.column_stack([R@structure_basis(nodes,50.,q,area)*v for v in amp])
+    f=growth_curve_gls(y2,C,[(nodes,R)]*2,q,area,75.,50.,p)
+    assert f["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(f["total_flux_nMgy"],p[:,0]+amp,rtol=1e-5,atol=1e-5)
+    return True
+
+
+def run_total10f(out,previous,restored,isophotes,groups,counts,area,east,north,rad,use,union,fine,kernels):
+    for old in (previous,restored,isophotes):
+        for key in ("support_sha256","candidate_source","group_keys","counts"):
+            np.testing.assert_equal(out[key],old[key])
+        for key in ("raw_mean_nMgy_pix","formal_mean_variance","scales","skies"):
+            np.testing.assert_equal(clean(out[key]),old[key])
+    out["total10f_self_test_pass"]=total10f_self_test()
+    geom=rad<TOTAL_EDGES[-1]
+    ring=np.searchsorted(TOTAL_EDGES,rad,side="right")-1
+    gg=np.full(rad.shape,-1,int);gg[geom]=ring[geom]
+    gc=np.bincount(gg[geom],minlength=8)
+    np.testing.assert_array_equal(gc,restored["total10a_measurements"]["all"]["geometric_ring_counts"])
+    ops=[native_geometry_adjoint(gg,gc,kernels[b],east,north) for b in FIT_BANDS]
+    supports={"outer_complement":use&~(union&~fine),"catalogue_complement":use&~union}
+    results={}
+    for name in ("elliptical_exp","elliptical_dev"):
+        key=name+":outer_profile:constant"
+        ar=isophotes["isophote09_fits"][key]["constant"]
+        g=np.asarray(ar["inner_node"]);old=ar["fits"]["full"]
+        out["compact_response"][name]=np.asarray(restored["compact_response"][name])
+        rr,_=ellipse(east,north,g)
+        geometry=restoration_geometry(rad,east,north,g,area)
+        response=[];reference_model=[]
+        p=np.asarray(old["parameters"])
+        start=np.column_stack(([total(*v,g[2],area) for v in p],p[:,1:]))
+        for j,b in enumerate(FIT_BANDS):
+            nodes,R=radialize_adjoint(ops[j],g)
+            C=np.cumsum(R*gc[:,None],axis=0)
+            response.append((nodes,C))
+            direct=fftconvolve(np.interp(rr,nodes,sersic_intensity(nodes,*p[j])),kernels[b],mode="same")
+            reference_model.append(direct)
+            np.testing.assert_allclose(np.diff(np.r_[0.,C@sersic_intensity(nodes,*p[j])]),
+                np.bincount(ring[geom],weights=direct[geom],minlength=8),rtol=1e-10,atol=1e-9)
+        reference_model=np.stack(reference_model,axis=-1)
+        full=np.cumsum(recovery_ring_sum(reference_model,geom,geometry),axis=0)
+        rows={}
+        for support,keep in supports.items():
+            rows[support]={}
+            prior=restored["total10c_restoration"][key]["sersic"]["supports"][support]
+            np.testing.assert_allclose(full,np.cumsum(prior["model_full_ring_flux_nMgy"],axis=0),rtol=1e-10,atol=1e-9)
+            for method in RESTORATION_METHODS:
+                archived=previous["total10e_fits"][key][support][method]
+                if archived["status"]!="CONDITIONAL_NOT_CALIBRATED":
+                    raise ValueError("Frozen restored covariance unavailable")
+                y=np.asarray(archived["restored_cumulative_flux_nMgy"])
+                np.testing.assert_allclose(y,prior["methods"][method]["restored_cumulative_flux_nMgy"],rtol=1e-10,atol=1e-9)
+                L,F=restoration_weights(geometry,keep,method)
+                mock=L@reference_model[keep]+np.array([reference_model[m].sum(axis=0) for m in F])
+                # Quantify donor transfer bias on the old smooth profile,
+                # not a data-dependent correction of the observed curve.
+                rec=dict(reference_model_cumulative_flux_nMgy=full,
+                         reference_restoration_bias_nMgy=mock-full,fits={})
+                rows[support][method]=rec
+                for covlabel in COG_COVARIANCES:
+                    C=np.asarray(archived["covariance_nMgy2"][covlabel])
+                    for limit in COG_LIMITS:
+                        for outer in COG_OUTER_SCALES:
+                            label=covlabel+":"+str(int(limit))+":"+("single" if outer is None else "outer_"+str(int(outer)))
+                            fit=growth_curve_gls(y,C,response,g[2],area,limit,outer,start)
+                            rec["fits"][label]=fit
+                            print("TOTAL-10f",name,support,method,label,fit["status"],flush=True)
+        results[key]=dict(geometry_node=g,supports=rows)
+    fits=[f for q in results.values() for sup in q["supports"].values() for rec in sup.values() for f in rec["fits"].values()]
+    if len(fits)!=144:
+        raise ValueError("Growth-curve experiment census differs")
+    out.update(total10f_status="DIAGNOSTIC_NOT_ADOPTED",total10f_fits=results,n_total10f_attempts=len(fits),
+               total10f_status_counts={k:sum(f["status"]==k for f in fits) for k in sorted({f["status"] for f in fits})},
+               total10f_policy="Conditional GLS in signed linear fluxes, full covariance in differenced rings; exact quadratic replay in cumulative coordinates. Native PSF full geometric P4 pixel-center aperture predictions at fixed per-morphology geometry; compare two clean supports, three restoration methods, corrected-white and exp33.536 rho.7 stress, max radius60/75, single Sersic or Sersic plus fixed Re50/80 nonnegative exponential, 144 fits. Old full-data Sersic start plus generic start, no independent validation. No new sky parameter, no double-counting sky uncertainty. Report finite-aperture measured and predicted flux, conditional model exterior correction, analytic intrinsic total, intrinsic tail at own geometry, donor-transfer bias on old model; local GLS curvature only if interior and well-conditioned, no calibrated interval or physical halo detection. Restored data depend on previous fit and covariance is conditional; model choice and extrapolation are not independently validated.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -2736,8 +2957,12 @@ def main():
     p.add_argument("--aperture-covariance-report",type=Path,help="TOTAL-10c frozen TOTAL-10b")
     p.add_argument("--mask-restoration-report",type=Path,help="TOTAL-10d frozen TOTAL-10c")
     p.add_argument("--mask-recovery-report",type=Path,help="TOTAL-10e frozen TOTAL-10d")
+    p.add_argument("--restored-covariance-report",type=Path,help="TOTAL-10f frozen TOTAL-10e")
     a=p.parse_args()
+    asymptotic_run=a.restored_covariance_report is not None
     restored_covariance_run=a.mask_recovery_report is not None
+    if asymptotic_run and not restored_covariance_run:
+        raise ValueError("TOTAL-10f requires TOTAL-10e parents")
     mask_recovery_run=a.mask_restoration_report is not None
     if restored_covariance_run and not mask_recovery_run:
         raise ValueError("TOTAL-10e requires TOTAL-10d parents")
@@ -2981,6 +3206,17 @@ def main():
                 recovery_previous["covariance_calibrated"] or recovery_previous["masked_flux_reconstructed"] or
                 not recovery_previous["total10d_self_test_pass"] or recovery_previous["n_total10d_attempts"]!=48):
             raise ValueError("Unexpected TOTAL-10e lineage")
+    if asymptotic_run:
+        if sha(a.restored_covariance_report)!=TOTAL10E_SHA:
+            raise ValueError("Frozen TOTAL-10e differs")
+        asymptotic_previous=read(a.restored_covariance_report,"joint-scene.json")
+        if (asymptotic_previous["git_commit"]!="40bd00404ebdb794dd3026186b38a60b5e0ddec5" or
+                asymptotic_previous["parent_sha256"]!=dict(recovery_previous["parent_sha256"],mask_recovery=TOTAL10D_SHA) or
+                asymptotic_previous["git_dirty"] or not asymptotic_previous["originals_unchanged"] or
+                asymptotic_previous["science_adopted"] or asymptotic_previous["geometry_adopted"] or
+                asymptotic_previous["covariance_calibrated"] or asymptotic_previous["masked_flux_reconstructed"] or
+                not asymptotic_previous["total10e_self_test_pass"] or asymptotic_previous["n_total10e_cases"]!=18):
+            raise ValueError("Unexpected TOTAL-10f lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -3059,7 +3295,10 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if restored_covariance_run:
+    if asymptotic_run:
+        out["parent_sha256"].update(asymptotic_previous["parent_sha256"],restored_covariance=TOTAL10E_SHA)
+        run_total10f(out,asymptotic_previous,mask_previous,flexible_previous,groups,counts,area,east,north,rad,use,union,fine,kernels)
+    elif restored_covariance_run:
         out["parent_sha256"].update(recovery_previous["parent_sha256"],mask_recovery=TOTAL10D_SHA)
         ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
                                  np.array([cy,cy,cy-.5,cy+.5])+y0,0)
@@ -3170,7 +3409,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="total-10e-restored-covariance" if restored_covariance_run else "total-10d-mask-recovery" if mask_recovery_run else "total-10c-mask-restoration" if restoration_run else "total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="total-10f-asymptotic-gls" if asymptotic_run else "total-10e-restored-covariance" if restored_covariance_run else "total-10d-mask-recovery" if mask_recovery_run else "total-10c-mask-restoration" if restoration_run else "total-10b-aperture-covariance" if covariance_run else "total-10a-native-apertures" if total_run else "struct-09c-flexible-profiles" if flexible_run else "struct-09b-nested-isophotes" if isophote_run else "struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
