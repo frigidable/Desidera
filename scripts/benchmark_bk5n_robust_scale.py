@@ -592,7 +592,7 @@ def local_psf_fit(image,ivar,use,kernel,xy,sky_degree,added_flux=0.):
     if not np.isfinite(cond) or cond>1e6 or np.linalg.matrix_rank(Z)!=len(cols):
         return dict(out,status="BLOCKED_LOCAL_RANK")
     start=np.linalg.lstsq(Z,d*w,rcond=None)[0]
-    f=least_squares(lambda a:Z@a-d*w,start,jac=lambda a:Z,loss="soft_l1",f_scale=2.,
+    f=least_squares(lambda a:Z@a-d*w,start,jac=lambda a:Z.copy(),loss="soft_l1",f_scale=2.,
                     max_nfev=100,ftol=1e-9,xtol=1e-9,gtol=1e-9)
     p=f.x/norms
     out.update(status="LOCAL_SIGNED_PSF_DIAGNOSTIC" if f.success and np.isfinite(p).all() else "BLOCKED_LOCAL_FIT",
