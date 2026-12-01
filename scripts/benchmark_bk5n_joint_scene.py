@@ -490,6 +490,288 @@ def run_scene06e(out,previous,source,groups,counts,core,nodes,response,models,da
                science_adopted=False,independent_validation=False)
 
 
+# SKY-07a: jointly fitted galaxy and external native background blocks.
+TARGET_SCENE_SHA="82f0f8be1f9305823f48456606c13bfea2a77e155cae4445806ccbeacf70f467"
+
+
+def sky_native_blocks(root,sc,kernels,node,entries):
+    """Replay P2.0 sky blocks and build exact finite-PSF diffuse responses.
+
+    Use owned pixels on both bricks, never interpolate measurements.
+    Extend the analytic model grid only, beyond the measurement window.
+    """
+    from benchmark_bk5n_scene_sky import BRICKS, BOUNDS, OUTER, blocks as archived_blocks
+    from lsbpipe.photometry.psf_tractor_gaia import read_native_tractor_gaia
+    from lsbpipe.survey import named_bit
+    from scipy.spatial import Delaunay, QhullError
+    result={}
+    for b in FIT_BANDS:
+        row=sc["bands"][b]
+        if row["status"]!="SCREENING_COMPLETE_NOT_ADOPTED":
+            raise ValueError("Frozen sky screening incomplete")
+        fwhm=float(row["reference_fwhm_arcsec"])
+        catalog=[]
+        for brick in BRICKS:
+            frame=load_native_legacy_quartet(root,release=RELEASE,region=REGION,brick=brick,band=b)
+            cat=read_native_tractor_gaia(root,release=RELEASE,region=REGION,brick=brick,frame=frame,include_nonprimary=True)
+            rel=Path(cat.source_path).relative_to(root).as_posix()
+            if cat.source_sha256!=entries[rel]["sha256"]:
+                raise ValueError("Sky catalogue identity differs")
+            catalog.extend(cat.rows)
+            del frame,cat
+        cra=np.array([v["ra_deg"] for v in catalog]);cdec=np.array([v["dec_deg"] for v in catalog])
+        sizes=np.array([max(0.,float(v["shape_r_arcsec"] or 0.)) for v in catalog])
+        records=[];pieces=[]
+        for brick in BRICKS:
+            frame=load_native_legacy_quartet(root,release=RELEASE,region=REGION,brick=brick,band=b)
+            for k,digest in frame.source_evidence["local_hashes"].items():
+                rel=Path(frame.source_evidence["files"][k]).relative_to(root).as_posix()
+                if digest!=entries[rel]["sha256"]:
+                    raise ValueError("Sky quartet identity differs")
+            br=row["bricks"][brick]
+            if frame.native_grid_fingerprint!=br["native_grid"]:
+                raise ValueError("Sky native grid differs")
+            x0,y0,x1,y1=br["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
+            data=frame.image_nMgy[sl];iv=frame.invvar_nMgy2[sl]
+            w=frame.wcs;scale=float(np.sqrt(frame.local_pixel_area_arcsec2))
+            yy,xx=np.mgrid[y0:y1,x0:x1]
+            ra,dec=w.all_pix2world(xx,yy,0);east,north=offsets(ra,dec)
+            r=np.hypot(east,north)
+            lo,hi=BOUNDS[brick]
+            safe=frame.valid[sl]&~frame.mask_reasons["NPRIMARY"][sl]&(ra>=lo)&(ra<hi)&(dec>=68.125)&(dec<68.375)
+            for flag in ("BRIGHT","MEDIUM","GALAXY","CLUSTER"):
+                safe &= ~named_bit(frame.maskbits[sl],flag)
+            cx,cy=w.all_world2pix(cra,cdec,0)
+            safe &= ~circle_union(safe.shape,np.column_stack((cx-x0,cy-y0)),np.maximum(3*fwhm,3*sizes)/scale)
+            safe &= (r>=120.)&(r<=OUTER)
+            old=next(t for t in br["trials"] if t["mask_fwhm"]==3 and t["guard_arcsec"]==120.)
+            if (native_boolean_mask_sha256(safe)!=old["safe_sha256"] or int(safe.sum())!=old["safe_pixels"]):
+                raise ValueError("Frozen sky mask differs")
+            rr=archived_blocks(data,safe,east,north,brick)
+            if len(rr)!=old["n_blocks"]:
+                raise ValueError("Frozen sky block census differs")
+            groups=np.full(safe.shape,-1,int)
+            counts=[]
+            for j,rec in enumerate(rr):
+                y,x=rec["tile_y_pix"],rec["tile_x_pix"]
+                box=np.s_[y:y+TILE,x:x+TILE];m=safe[box]
+                if int(m.sum())!=rec["n"] or np.any(groups[box][m]>=0):
+                    raise ValueError("Sky group count or overlap")
+                groups[box][m]=j;counts.append(rec["n"])
+            counts=np.asarray(counts,int)
+            if len(counts):
+                values=group_mean(data,groups,counts)
+                var=group_mean(np.divide(1.,iv,out=np.zeros_like(iv,dtype=float),where=iv>0),groups,counts)/counts
+                np.testing.assert_allclose(values,[v["mean_nMgy_pix"] for v in rr],rtol=1e-10,atol=1e-12)
+                if np.any(~np.isfinite(var)) or np.any(var<=0):
+                    raise ValueError("Invalid sky formal variance")
+                # Bound model support, including pixels outside the crop.
+                pad=max(np.array(kernels[b].shape)//2)+2
+                yp,xp=np.mgrid[y0-pad:y1+pad,x0-pad:x1+pad]
+                rap,decp=w.all_pix2world(xp,yp,0);ep,np_=offsets(rap,decp)
+                rad,_=ellipse(ep,np_,node)
+                padded=np.pad(groups,int(pad),constant_values=-1)
+                nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+                response=response_matrix(rad,nodes,padded,counts,kernels[b])
+                # Direct FFT independent check of the sky response.
+                v=sersic_intensity(nodes,.02,30.,.8)
+                direct=fftconvolve(np.interp(rad,nodes,v),kernels[b],mode="same")
+                np.testing.assert_allclose(response@v,group_mean(direct,padded,counts),rtol=1e-10,atol=1e-12)
+                pieces.append(dict(nodes=nodes,response=response,variance=var))
+            records.extend(rr)
+            del frame,data,iv,groups,safe
+        prior=next(t for t in row["pooled_trials"] if t["mask_fwhm"]==3 and t["guard_arcsec"]==120.)
+        if len(records)!=len(prior["blocks"]):
+            raise ValueError("Pooled sky block count differs")
+        for a,b0 in zip(records,prior["blocks"]):
+            for k in ("brick","tile_x_pix","tile_y_pix","quadrant","n"):
+                if a[k]!=b0[k]:
+                    raise ValueError("Pooled sky block identity differs")
+            for k in ("x_pix","y_pix","mean_nMgy_pix","median_nMgy_pix","design"):
+                np.testing.assert_allclose(a[k],b0[k],rtol=1e-10,atol=1e-12)
+        if not pieces:
+            raise ValueError("No frozen sky groups")
+        nodes=max((p["nodes"] for p in pieces),key=len)
+        for p in pieces:
+            np.testing.assert_array_equal(nodes[:len(p["nodes"])],p["nodes"])
+        resp=np.concatenate([np.pad(p["response"],((0,0),(0,len(nodes)-len(p["nodes"])))) for p in pieces])
+        X=np.array([v["design"][:3] for v in records])
+        q=np.array([v["quadrant"] for v in records])
+        # Entire circumscribed 100 arcsec target disk must be inside
+        # the full external training hull. Folds report their own hull.
+        angle=np.arange(32)*2*np.pi/32
+        disk=np.column_stack((np.cos(angle),np.sin(angle)))/np.cos(np.pi/32)
+        try:
+            hull_ok=bool(np.all(Delaunay(X[:,1:]).find_simplex(disk)>=0))
+        except QhullError:
+            hull_ok=False
+        result[b]=dict(records=records,nodes=nodes,response=resp,
+                       variance=np.concatenate([p["variance"] for p in pieces]),
+                       data=np.array([v["mean_nMgy_pix"] for v in records]),
+                       design=X,quadrant=q,full_target_hull=hull_ok)
+    return result
+
+
+def joint_sky_fit(data,sigma,response,nodes,template,start,counts,core,node,area,
+                  X,sky,noise,degree,profile,omit=None):
+    """Conditional shared sky, finite galaxy, central source, outer nuisance.
+
+    Target loss stays joint gr soft-L1. External blocks are single-band,
+    with matching scalar soft-L1 loss and conditional coherent floor.
+    No calibrated likelihood, sky prior or claimed independence.
+    """
+    from benchmark_bk5n_robust_scale import transformed
+    k=1 if degree=="constant" else 3
+    if degree not in ("constant","plane"):
+        raise ValueError("Invalid sky model")
+    X=X[:,:k]
+    training=[]
+    for j,b in enumerate(FIT_BANDS):
+        t=sky[b];train=np.ones(len(t["data"]),bool) if omit is None else t["quadrant"]!=omit
+        design=t["design"][train,:k]
+        if (train.sum()<max(12,3*k) or np.linalg.matrix_rank(design)!=k or
+                np.linalg.cond(design)>1e5 or not t["full_target_hull"]):
+            return dict(status="BLOCKED_EXTERNAL_SKY_SUPPORT")
+        sig=np.sqrt(t["variance"]+noise[j]**2)
+        training.append((t,train,sig))
+    if profile.shape!=(len(data),) or np.any(profile&core):
+        raise ValueError("Invalid sky profile support")
+    # Scale sky coefficients by the fixed target coherent scale.
+    units=np.maximum(noise,1e-8)
+    has=template is not None
+    ncomp=2 if has else 0
+    base=6+ncomp
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.]*ncomp,[-np.inf]*(2*k)]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.]*ncomp,[np.inf]*(2*k)]
+    coeff=np.zeros((2,k))
+    for j,(t,m,sig) in enumerate(training):
+        coeff[j]=np.linalg.lstsq(t["design"][m,:k],t["data"][m],rcond=None)[0]/units[j]
+    def parts(z):
+        p=np.exp(z[:6].reshape(2,3))
+        c=z[base:].reshape(2,k)*units[:,None]
+        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        comp=template*z[6:base] if has else np.zeros_like(gal)
+        bg=X@c.T
+        res=data-gal-comp-bg
+        nuisance=np.zeros_like(res);nuisance[profile]=np.maximum(res[profile],0.)
+        ext=[]
+        for j,(t,m,sig) in enumerate(training):
+            g=t["response"]@sersic_intensity(t["nodes"],*p[j])
+            b=t["design"][:,:k]@c[j]
+            ext.append((g,b,t["data"]-g-b))
+        return p,c,gal,comp,bg,nuisance,res-nuisance,ext
+    def objective(z):
+        *_,res,ext=parts(z)
+        v=[joint_transform(-res/sigma).ravel()]
+        for (t,m,sig),(_,_,r) in zip(training,ext):
+            v.append(transformed(-r[m],sig[m],2*sig[m]))
+        return np.concatenate(v)
+    trials=[]
+    for a0 in ((.1,5.,20.) if has else (0.,)):
+        z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel()]
+        trials.append(least_squares(objective,z0,bounds=(lo,hi),max_nfev=300,
+                                    ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    f=min(trials,key=lambda v:v.cost)
+    p,c,gal,comp,bg,nuisance,res,ext=parts(f.x)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5) or
+                  (has and np.any(100-f.x[6:base]<1e-5)))
+    flux=np.array([total(*v,node[2],area) for v in p])
+    obs=counts@data
+    sums=[counts@v for v in (gal,comp,bg,nuisance,res)]
+    np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
+    ext_rows={}
+    for j,b in enumerate(FIT_BANDS):
+        t,m,sig=training[j];g,bg_ext,r=ext[j]
+        test=~m
+        ext_rows[b]=dict(n_train=int(m.sum()),n_test=int(test.sum()),
+                         galaxy_mean_nMgy_pix=g,sky_mean_nMgy_pix=bg_ext,residual_nMgy_pix=r,
+                         training_indices=np.flatnonzero(m),test_indices=np.flatnonzero(test),
+                         train_mae=float(np.mean(abs(r[m]))),
+                         test_mae=float(np.mean(abs(r[test]))) if test.any() else None,
+                         test_signed_mean=float(np.mean(r[test])) if test.any() else None,
+                         test_standardized_rms=float(np.sqrt(np.mean((r[test]/sig[test])**2))) if test.any() else None)
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,jacobian_rank=rank,n_parameters=len(f.x),
+                scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                scaled_singular_values=singular,parameters=p,sky_coefficients_nMgy_pix=c,
+                compact_flux_nMgy=f.x[6:base] if has else [0.,0.],
+                galaxy_total_nMgy=flux,galaxy_AB=22.5-2.5*np.log10(flux),
+                objective=float(2*f.cost),all_start_objectives=[float(2*v.cost) for v in trials],
+                observed_support_nMgy=obs,galaxy_support_nMgy=sums[0],compact_support_nMgy=sums[1],
+                sky_support_nMgy=sums[2],nuisance_support_nMgy=sums[3],residual_signed_nMgy=sums[4],
+                target_sky_mean_nMgy_pix=bg,target_galaxy_mean_nMgy_pix=gal,target_compact_mean_nMgy_pix=comp,
+                target_nuisance_mean_nMgy_pix=nuisance,target_residual_nMgy_pix=res,external=ext_rows)
+
+
+def sky07_self_test():
+    nodes=np.arange(0.,201.)
+    p=np.array([[.018,26.,.7],[.032,26.,.7]])
+    R=np.eye(len(nodes))
+    X=np.column_stack((np.ones(100),np.linspace(-.8,.8,100),np.sin(np.arange(100))))
+    c=np.array([[.0002,.00003,-.00004],[-.0001,.00004,.00005]])
+    g=np.column_stack([R[:100]@sersic_intensity(nodes,*v) for v in p])
+    d=g+X@c.T
+    phi=np.arange(64)*2*np.pi/64
+    E=np.column_stack((np.ones(64),1.6*np.cos(phi),1.6*np.sin(phi)))
+    q=(E[:,1]>=0).astype(int)+2*(E[:,2]>=0).astype(int)
+    sky={}
+    for j,b in enumerate(FIT_BANDS):
+        rr=R[120:184]
+        sky[b]=dict(data=rr@sersic_intensity(nodes,*p[j])+E@c[j],
+                    variance=np.full(64,1e-10),design=E,quadrant=q,nodes=nodes,response=rr,full_target_hull=True)
+    for omit in (None,0):
+        fit=joint_sky_fit(d,np.full_like(d,.0005),[R[:100]]*2,nodes,None,p,
+                          np.ones(100,int),np.zeros(100,bool),[0.,0.,.7,0.],.262**2,
+                          X,sky,np.full(2,.0005),"plane",np.zeros(100,bool),omit=omit)
+        if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+            raise RuntimeError("Synthetic joint sky blocked")
+        np.testing.assert_allclose(fit["parameters"],p,rtol=1e-5,atol=1e-8)
+        np.testing.assert_allclose(fit["sky_coefficients_nMgy_pix"],c,rtol=1e-5,atol=1e-9)
+    return True
+
+
+def run_sky07(out,previous,root,sc,kernels,node,entries,groups,counts,core,nodes,response,data,formal,scales,start,area,east,north,noise):
+    if out["support_sha256"]!=previous["support_sha256"] or out["candidate_source"]!=previous["candidate_source"]:
+        raise ValueError("Frozen target scene identity differs")
+    for k in ("group_keys","counts"):
+        np.testing.assert_array_equal(out[k],previous[k])
+    for k,v in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+        np.testing.assert_allclose(v,previous[k],rtol=1e-10,atol=1e-12)
+    for name in ("compact_response","scales","skies"):
+        for k,v in out[name].items():
+            np.testing.assert_allclose(v,previous[name][k],rtol=1e-10,atol=1e-12)
+    out["sky07_self_test_pass"]=sky07_self_test()
+    sky=sky_native_blocks(root,sc,kernels,node,entries)
+    X=np.column_stack((np.ones(len(counts)),group_mean(east,groups,counts)/100.,group_mean(north,groups,counts)/100.))
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),previous["profile_group_indices"])
+    out["sky07_external"]={b:{k:v for k,v in t.items() if k not in ("response","nodes")} for b,t in sky.items()}
+    out["sky07_target_design"]=X
+    out["compact_response"].update({k:np.asarray(previous["compact_response"][k]) for k in ("elliptical_exp","elliptical_dev")})
+    results={}
+    for name in ("elliptical_exp","elliptical_dev"):
+        template=out["compact_response"][name]
+        for prof in (False,True):
+            mask=profile if prof else np.zeros(len(counts),bool)
+            for degree in ("constant","plane"):
+                key=name+":"+("outer_profile" if prof else "symmetric")+":"+degree
+                rows={}
+                for omit in (None,0,1,2,3):
+                    tag="full" if omit is None else str(omit)
+                    rows[tag]=joint_sky_fit(data,scales["coherent_floor"],response,nodes,template,start,counts,core,
+                                            node,area,X,sky,noise,degree,mask,omit=omit)
+                    print("SKY-07a",key,tag,rows[tag]["status"],flush=True)
+                results[key]=rows
+    out.update(sky07_status="DIAGNOSTIC_NOT_ADOPTED",sky07_external_replay_pass=True,
+               sky07_policy="Fixed P7a native target geometry, core PSF, frozen 06e EXP/DEV templates, coherent-floor scale and symmetric/outer-profile losses. Exact P2.0 3FWHM guard120-210 external sky blocks on two owned bricks, diffuse forward model convolved on analytically padded grid; same common constant/plane sky on both bricks in nMgy/pix. Compact finite support lies inside protected region. Full and four external quadrant exclusions, not independent data, same conditional scale for target and sky. No upstream transfer, calibrated likelihood, sky adoption or estimator selection.",
+               sky07_fits=results,n_sky07_attempts=sum(len(v) for v in results.values()),
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -501,8 +783,12 @@ def main():
     p.add_argument("--finite-bridge-report",type=Path,help="CORE-03c frozen scale and provenance")
     p.add_argument("--scene-morphology-report",type=Path,help="SCENE-06e frozen morphology experiment")
     p.add_argument("--scene-baseline-report",type=Path,help="SCENE-06e frozen P7a joint scene")
+    p.add_argument("--target-scene-report",type=Path,help="SKY-07a frozen SCENE-06e")
     a=p.parse_args()
+    sky_run=a.target_scene_report is not None
     morphology_run=a.scene_morphology_report is not None
+    if sky_run and not morphology_run:
+        raise ValueError("SKY-07a requires SCENE-06e parents")
     if morphology_run!=(a.scene_baseline_report is not None):
         raise ValueError("Both SCENE-06e reports required together")
     if morphology_run and (a.psf_stress_parent is not None or a.finite_bridge_report is not None):
@@ -586,6 +872,18 @@ def main():
                     for q in (scene_previous,morphology_receipt)) or
                 any(morphology_receipt["parent_sha256"][k]!=v for k,v in dict(hashes,target=P4_SHA,injection=P5_SHA).items())):
             raise ValueError("Unexpected SCENE-06e lineage")
+    if sky_run:
+        if sha(a.target_scene_report)!=TARGET_SCENE_SHA:
+            raise ValueError("Frozen SCENE-06e differs")
+        sky_previous=read(a.target_scene_report,"joint-scene.json")
+        if (sky_previous["git_commit"]!="caeac9fab1f74813d91acd4d21f621094048384c" or
+                sky_previous["git_dirty"] or not sky_previous["originals_unchanged"] or
+                not sky_previous["baseline_replay_pass"] or not sky_previous["scene06e_self_test_pass"] or
+                sky_previous["science_adopted"] or sky_previous["covariance_calibrated"] or
+                sky_previous["n_target_fits"]!=60 or sky_previous["n_core_holdout_attempts"]!=40 or
+                sky_previous["parent_sha256"]!=dict(hashes,target=P4_SHA,injection=P5_SHA,central=P6_SHA,
+                    joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA)):
+            raise ValueError("Unexpected SKY-07a lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -664,7 +962,10 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if morphology_run:
+    if sky_run:
+        out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA,target_scene=TARGET_SCENE_SHA)
+        run_sky07(out,sky_previous,root,sc,kernels,node,entries,groups,counts,core,nodes,response,data,formal,scales,start,area,east,north,noise)
+    elif morphology_run:
         out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA)
         # Actual local tangent Jacobian from symmetric native WCS offsets.
         ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
@@ -705,7 +1006,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
