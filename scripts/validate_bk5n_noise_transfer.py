@@ -146,9 +146,115 @@ def summarize(w, r, n):
                 parent_sha256={k:v[2] for k,v in INPUTS.items()},controls=controls,target_like_partitions=partitions)
 
 
+PRIOR_SHA = "9e7f7450b51bc23d8fd1aab248d62cf515984ca986f3a992bc80bf46de14d32a"
+PARTITIONS = ("P5.3", "random_1701", "random_1702")
+
+
+def matched_contrasts(estimators):
+    """Same tile and stratum counts; no missing-stratum imputation."""
+    base = estimators["P5.2"]
+    ids = np.asarray(base["tile_id"], dtype=int)
+    counts = np.asarray(base["counts"], dtype=int)
+    means = np.asarray(base["block_blank_mean_nMgy_pix"], dtype=float)
+    formal = np.asarray(base["formal_mean_variance"], dtype=float)
+    if ids.shape != (len(counts),2) or len(set(map(tuple,ids))) != len(ids):
+        raise ValueError("Invalid unsplit tile IDs")
+    result = {}
+    frozen_counts = None
+    for name in PARTITIONS:
+        e = estimators[name]
+        key = np.asarray(e["tile_id"], dtype=int)
+        n = np.asarray(e["counts"], dtype=int)
+        m = np.asarray(e["block_blank_mean_nMgy_pix"], dtype=float)
+        v = np.asarray(e["formal_mean_variance"], dtype=float)
+        if (key.shape != (len(n),3) or m.shape != (len(n),2) or v.shape != m.shape or
+                len(set(map(tuple,key))) != len(key) or not np.isin(key[:,2],[0,1]).all() or
+                np.any(n<=0) or np.any(v<=0) or not np.isfinite(m).all() or not np.isfinite(v).all()):
+            raise ValueError("Invalid split blocks")
+        lookup = {tuple(k):i for i,k in enumerate(key)}
+        cdict = {k:int(n[i]) for k,i in lookup.items()}
+        if frozen_counts is None:
+            frozen_counts = cdict
+        elif cdict != frozen_counts:
+            raise ValueError("Random stratum counts differ")
+        if set(map(tuple,key[:,:2])) != set(map(tuple,ids)):
+            raise ValueError("Tile inventory differs")
+        rows = []
+        for j,t in enumerate(ids):
+            a,b = lookup.get((*t,0)),lookup.get((*t,1))
+            ii = [i for i in (a,b) if i is not None]
+            if sum(n[ii]) != counts[j]:
+                raise ValueError("Tile pixel census differs")
+            np.testing.assert_allclose(n[ii]@m[ii],counts[j]*means[j],rtol=1e-10,atol=1e-10)
+            np.testing.assert_allclose((n[ii]**2)@v[ii],counts[j]**2*formal[j],rtol=1e-10,atol=1e-12)
+            row = dict(tile_id=t.tolist(),n_complement=int(n[a]) if a is not None else 0,
+                       n_partition=int(n[b]) if b is not None else 0,contrast_nMgy_pix=None,
+                       conditional_excess_nMgy=None)
+            if a is not None and b is not None:
+                delta = m[b]-m[a]
+                row.update(contrast_nMgy_pix=delta.tolist(),conditional_excess_nMgy=(n[b]*delta).tolist())
+            rows.append(row)
+        valid = [x for x in rows if x["contrast_nMgy_pix"] is not None]
+        d = np.asarray([x["contrast_nMgy_pix"] for x in valid])
+        result[name] = dict(n_tiles=len(rows),n_paired_tiles=len(valid),
+                            n_unpaired_tiles=len(rows)-len(valid),
+                            n_partition_pixels_in_paired_tiles=sum(x["n_partition"] for x in valid),
+                            median_contrast_nMgy_pix=np.median(d,axis=0).tolist() if len(d) else None,
+                            positive_fraction=np.mean(d>0,axis=0).tolist() if len(d) else None,
+                            conditional_excess_nMgy=np.sum([x["conditional_excess_nMgy"] for x in valid],axis=0).tolist() if len(d) else None,
+                            tiles=rows)
+    return result
+
+
+def contamination_diagnostic(weight):
+    sites = []
+    for s in weight["positions"]:
+        if s["status"] != "EVALUATED_NOT_ADOPTED":
+            continue
+        estimators = s["cases"]["reference"]["estimators"]
+        for case in s["cases"].values():
+            for k in ("P5.2",*PARTITIONS):
+                if any(case["estimators"][k][f] != estimators[k][f] for f in BLOCK_FIELDS):
+                    raise ValueError("Repeated truth background differs")
+        sites.append(dict(site=site_key(s),partitions=matched_contrasts(estimators)))
+    if len(sites)!=9:
+        raise ValueError("Unexpected site count")
+    summary = {}
+    for k in PARTITIONS:
+        a = [s["partitions"][k] for s in sites]
+        summary[k] = dict(n_paired_tiles=sum(x["n_paired_tiles"] for x in a),
+                          n_unpaired_tiles=sum(x["n_unpaired_tiles"] for x in a),
+                          n_sites=len(a),
+                          median_site_contrast_nMgy_pix=np.median([x["median_contrast_nMgy_pix"] for x in a],axis=0).tolist(),
+                          median_site_conditional_excess_nMgy=np.median([x["conditional_excess_nMgy"] for x in a],axis=0).tolist(),
+                          median_site_positive_fraction=np.median([x["positive_fraction"] for x in a],axis=0).tolist())
+    return dict(status="CATALOG_ASSOCIATED_CONTRAST_DIAGNOSTIC_ONLY",science_adopted=False,
+                covariance_calibrated=False,scope="Fixed nine sites, two archived same-tile count-matched random partitions. Uniform additive sky cancels in paired differences; gradients, source wings, mask topology and IVAR may differ. Conditional excess relative to complement is not a source flux estimate, subtraction prescription, confidence interval or noise covariance. No imputation of single-stratum tiles, no independence or p-value claim.",
+                summary=summary,sites=sites)
+
+
+def verify_replay(expected, actual):
+    if isinstance(expected,dict):
+        if not isinstance(actual,dict) or expected.keys()!=actual.keys():
+            raise ValueError("Replay keys differ")
+        for k in expected:
+            verify_replay(expected[k],actual[k])
+    elif isinstance(expected,(list,tuple)):
+        if not isinstance(actual,(list,tuple)) or len(expected)!=len(actual):
+            raise ValueError("Replay sequence differs")
+        for a,b in zip(expected,actual):
+            verify_replay(a,b)
+    elif isinstance(expected,float):
+        if not isinstance(actual,(float,int)) or not np.isclose(expected,actual,rtol=1e-10,atol=1e-12):
+            raise ValueError("Replay number differs")
+    elif expected!=actual:
+        raise ValueError("Replay value differs")
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory",type=Path,required=True)
+    p.add_argument("--previous-report",type=Path,help="CORE-05b frozen CORE-05a replay")
     a=p.parse_args(); root=a.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parent.parent
     def git(*args):
@@ -166,12 +272,25 @@ def main():
                 raise ValueError("Corrupt archive: "+k)
             docs[k]=json.loads(z.read(member))
     result=summarize(docs["weight"],docs["robust"],docs["noise"])
+    if a.previous_report is not None:
+        if hashlib.sha256(a.previous_report.read_bytes()).hexdigest()!=PRIOR_SHA:
+            raise ValueError("Frozen CORE-05a differs")
+        with zipfile.ZipFile(a.previous_report) as z:
+            if z.testzip() is not None:
+                raise ValueError("Corrupt CORE-05a")
+            prior=json.loads(z.read("noise-transfer.json"))
+        if prior["git_commit"]!="9e73b0188c70b5d1c6bbbccc2f9ac223e6a16e91" or not prior["originals_read_only"]:
+            raise ValueError("CORE-05a lineage differs")
+        verify_replay(result,{k:prior[k] for k in result})
+        result.update(core05a_replay_pass=True,frozen_core05a_sha256=PRIOR_SHA,
+                      contamination=contamination_diagnostic(docs["weight"]))
     if git("rev-parse","HEAD")!=head or git("status","--porcelain"):
         raise ValueError("Checkout changed")
     result.update(git_commit=head,originals_read_only=True,
                   versions=dict(python=platform.python_version(),numpy=np.__version__))
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"core-05a-noise-transfer-{stamp}.zip"
+    prefix="core-05b-source-contrast" if a.previous_report is not None else "core-05a-noise-transfer"
+    dest=root/f"{prefix}-{stamp}.zip"
     with zipfile.ZipFile(dest,"x",compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr("noise-transfer.json",json.dumps(result,indent=2,allow_nan=False))
     print("Report:",dest,flush=True)
