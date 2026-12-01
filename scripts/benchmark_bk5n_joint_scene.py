@@ -91,8 +91,12 @@ def response_matrix(rad,nodes,groups,counts,kernel):
         rows.append(h)
     return np.asarray(rows)
 
-def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area):
+def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area,*,profile_rows=None):
     has=template is not None
+    if profile_rows is not None:
+        profile_rows=np.asarray(profile_rows)
+        if profile_rows.shape!=(len(data),) or profile_rows.dtype.kind!="b" or np.any(profile_rows&core):
+            raise ValueError("Invalid outer profile rows")
     # Compact flux in nMgy, nonnegative; zero is meaningful boundary.
     lower=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if has else []]
     upper=np.r_[np.log([2.,120.,4.]*2),[100.,100.] if has else []]
@@ -102,7 +106,10 @@ def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area):
         comp=template*z[6:] if has else np.zeros_like(gal)
         return gal,comp
     def raw(z):
-        gal,comp=prediction(z);return (gal+comp-data)/sigma
+        gal,comp=prediction(z);r=(gal+comp-data)/sigma
+        if profile_rows is not None:
+            r=np.where(profile_rows[:,None],np.maximum(r,0.),r)
+        return r
     def objective(z):return joint_transform(raw(z)).ravel()
     fits=[]
     for flux0 in ((.1,5.,20.) if has else (0.,)):
@@ -111,6 +118,10 @@ def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area):
             ftol=1e-8,xtol=1e-8,gtol=1e-8))
     f=min(fits,key=lambda a:a.cost)
     p=np.exp(f.x[:6].reshape(2,3));gal,comp=prediction(f.x);res=data-gal-comp
+    nuisance=np.zeros_like(res)
+    if profile_rows is not None:
+        nuisance[profile_rows]=np.maximum(res[profile_rows],0.)
+        res=res-nuisance
     # Unpenalized standardized forward Jacobian; independent from robust transform.
     j=np.empty((data.size,len(f.x)))
     for i in range(len(f.x)):
@@ -124,7 +135,7 @@ def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area):
     close=np.minimum(f.x-lower,upper-f.x)<1e-5
     boundary=close|(f.active_mask!=0)
     flux=np.array([total(*v,node[2],area) for v in p])
-    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank_scaled==len(f.x) and not boundary[:6].any() and not (has and np.any(100-f.x[6:]<1e-5)) else "BLOCKED_FIT",
+    result=dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank_scaled==len(f.x) and not boundary[:6].any() and not (has and np.any(100-f.x[6:]<1e-5)) else "BLOCKED_FIT",
         success=bool(f.success),nfev=f.nfev,parameters=p,compact_flux_nMgy=f.x[6:] if has else [0.,0.],
         galaxy_total_nMgy=flux,galaxy_AB=22.5-2.5*np.log10(flux),
         objective=float(2*f.cost),all_start_objectives=[float(2*a.cost) for a in fits],
@@ -141,6 +152,10 @@ def fit_scene(data,sigma,response,nodes,template,start,counts,core,node,area):
         compact_support_nMgy=(comp*counts[:,None]).sum(axis=0),
         observed_support_nMgy=(data*counts[:,None]).sum(axis=0),
         standardized_residuals=-res/sigma)
+    if profile_rows is not None:
+        result.update(nuisance_support_nMgy=counts@nuisance,unprofiled_standardized_residuals=(gal+comp-data)/sigma,
+                      n_profiled_positive_rows=np.sum(nuisance>0,axis=0))
+    return result
 
 def group_self_test():
     yy,xx=np.indices((45,47));rad=np.hypot(xx-23,yy-22)
@@ -299,6 +314,182 @@ def run_psf_stress(out, previous, bridge, w, x0,y0,x1,y1, node, area,
                target_fits=baseline,stress_cases=results)
 
 
+# SCENE-06e: finite catalogue-shaped central-source hypotheses on P7a support.
+SCENE_MORPHOLOGY_SHA="47fe5909007f94679c7edf3281f5d69f1da4a583720509f9d3d623198b4c1860"
+
+
+def finite_elliptical_template(shape,cx,cy,jac,source,n,kernels):
+    """Finite 12Re Sersic hypothesis; integrate native pixels then convolve.
+
+    jac maps local native dx,dy into east,north arcsec. Catalogue shape
+    is a hypothesis, not a reconstruction of the Tractor renderer.
+    Normalize the intrinsic finite template, not the observed footprint.
+    """
+    jac=np.asarray(jac,float)
+    re=float(source["shape_r_arcsec"])
+    e1,e2=float(source["shape_e1"]),float(source["shape_e2"])
+    e=np.hypot(e1,e2)
+    if jac.shape!=(2,2) or not np.isfinite(jac).all() or not (np.isfinite(re) and re>0 and 0<=e<.95) or n not in (1.,4.):
+        raise ValueError("Invalid catalogue morphology")
+    minscale=np.linalg.svd(jac,compute_uv=False)[-1]
+    if minscale<=0:
+        raise ValueError("Singular local WCS")
+    q=(1-e)/(1+e);pa=-.5*np.arctan2(e2,e1)
+    h=int(np.ceil(12*re/minscale))+2
+    x0=int(np.floor(cx))-h;y0=int(np.floor(cy))-h
+    yy,xx=np.mgrid[y0:y0+2*h+3,x0:x0+2*h+3]
+    bn=gammaincinv(2*n,.5)
+    def integrate(samples):
+        v=np.zeros(xx.shape)
+        offsets=(np.arange(samples)+.5)/samples-.5
+        for dy in offsets:
+            for dx in offsets:
+                x=xx+dx-cx;y=yy+dy-cy
+                east=jac[0,0]*x+jac[0,1]*y
+                north=jac[1,0]*x+jac[1,1]*y
+                major=east*np.sin(pa)+north*np.cos(pa)
+                minor=east*np.cos(pa)-north*np.sin(pa)
+                radius=np.hypot(major,minor/q)/re
+                v+=np.where(radius<=12.,np.exp(-bn*radius**(1/n)),0.)
+        return v/samples**2
+    prev=integrate(8)
+    checks=[]
+    for samples in (16,32,64):
+        a=integrate(samples)
+        if a.sum()<=0 or not np.isfinite(a).all():
+            raise ValueError("Empty finite profile")
+        l1=float(np.abs(a/a.sum()-prev/prev.sum()).sum())
+        integral_change=float(abs(a.sum()/prev.sum()-1))
+        checks.append(dict(samples=samples,normalized_l1=l1,relative_integral_change=integral_change))
+        if max(l1,integral_change)<=.005:
+            break
+        prev=a
+    if max(l1,integral_change)>.005:
+        return dict(status="BLOCKED_QUADRATURE",checks=checks),None
+    a/=a.sum()
+    result=[]
+    for b in FIT_BANDS:
+        k=kernels[b];hy,hx=np.array(k.shape)//2
+        v=fftconvolve(a,k,mode="full")
+        if v.min()<-1e-12:
+            raise ValueError("Negative finite morphology response")
+        v=np.maximum(v,0.)
+        np.testing.assert_allclose(v.sum(),1.,rtol=0,atol=1e-12)
+        y,x=y0-hy,x0-hx
+        if min(x,y)<0 or y+v.shape[0]>shape[0] or x+v.shape[1]>shape[1]:
+            raise ValueError("Finite template outside analytic crop")
+        im=np.zeros(shape);im[y:y+v.shape[0],x:x+v.shape[1]]=v
+        result.append(im)
+    return dict(status="FINITE_CATALOGUE_HYPOTHESIS",index=n,re_arcsec=re,q=q,pa_deg=np.rad2deg(pa),
+                local_jacobian_arcsec_pix=jac,cutoff_re=12.,analytic_intrinsic_fraction=float(gammainc(2*n,bn*12**(1/n))),
+                quadrature_checks=checks),result
+
+
+def scene06e_self_test():
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    source=dict(shape_r_arcsec=1.05,shape_e1=.23,shape_e2=.17)
+    for n in (1.,4.):
+        qa,im=finite_elliptical_template((160,160),80.3,79.8,np.diag([-.262,.262]),source,n,{b:k for b in FIT_BANDS})
+        assert qa["status"]=="FINITE_CATALOGUE_HYPOTHESIS"
+        np.testing.assert_allclose([v.sum() for v in im],1.,atol=1e-12)
+    nodes=np.arange(0.,101.)
+    response=[np.eye(len(nodes))]*2
+    p=np.array([[.018,26.,.7],[.032,26.,.7]])
+    signal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+    flags=np.arange(len(nodes))%3==0
+    core=np.arange(len(nodes))<15
+    flags &= ~core
+    data=signal+flags[:,None]*np.array([.001,.002])
+    fit=fit_scene(data,np.full_like(data,.0005),response,nodes,None,p,np.ones(len(nodes),int),core,[0.,0.,.7,0.],.262**2,profile_rows=flags)
+    assert fit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(fit["parameters"],p,rtol=1e-5,atol=1e-8)
+    np.testing.assert_allclose(fit["nuisance_support_nMgy"],flags.sum()*np.array([.001,.002]),atol=1e-9)
+    np.testing.assert_allclose(fit["galaxy_support_nMgy"]+fit["compact_support_nMgy"]+fit["nuisance_support_nMgy"]+fit["residual_signed_nMgy"],fit["observed_support_nMgy"],atol=1e-9)
+    return True
+
+
+def run_scene06e(out,previous,source,groups,counts,core,nodes,response,models,data,formal,scales,skies,start,node,area,xy,jac,kernels):
+    if out["support_sha256"]!=previous["support_sha256"] or source!=previous["candidate_source"]:
+        raise ValueError("Frozen scene identity differs")
+    for k in ("group_keys","counts"):
+        np.testing.assert_array_equal(out[k],previous[k])
+    for k,v in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+        np.testing.assert_allclose(v,previous[k],rtol=1e-10,atol=1e-12)
+    for key in ("compact_response","scales","skies"):
+        for k,v in out[key].items():
+            np.testing.assert_allclose(v,previous[key][k],rtol=1e-10,atol=1e-12)
+    out["scene06e_self_test_pass"]=scene06e_self_test()
+    # Profile only outer catalogue strata; never profile the central fine groups.
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    morphology={}
+    for name,n in (("elliptical_exp",1.),("elliptical_dev",4.)):
+        qa,images=finite_elliptical_template(groups.shape,*xy,jac,source,n,kernels)
+        morphology[name]=qa
+        if images is None:
+            continue
+        template=np.column_stack([group_mean(v,groups,counts) for v in images])
+        qa["observed_mass"]=counts@template
+        models[name]=template
+        out["compact_response"][name]=template
+    results={};replays=0
+    for name,template in models.items():
+        for policy,sig in scales.items():
+            for sky,off in skies.items():
+                for prof in (False,True):
+                    key=name+":"+policy+":"+sky
+                    fit=fit_scene(data-off,sig,response,nodes,template,start,counts,core,node,area,
+                                  profile_rows=profile if prof else None)
+                    if not prof and key in previous["target_fits"]:
+                        old=previous["target_fits"][key]
+                        if fit["status"]!=old["status"]:
+                            raise ValueError("P7a status changed: "+key)
+                        for k in ("parameters","compact_flux_nMgy","galaxy_AB","objective"):
+                            np.testing.assert_allclose(fit[k],old[k],rtol=2e-5,atol=2e-6)
+                        replays+=1
+                    expected=fit["galaxy_support_nMgy"]+fit["compact_support_nMgy"]+fit["residual_signed_nMgy"]
+                    if prof:
+                        expected+=fit["nuisance_support_nMgy"]
+                    np.testing.assert_allclose(expected,fit["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
+                    results[key+":"+("outer_profile" if prof else "symmetric")]=fit
+    if replays!=18:
+        raise ValueError("P7a fit census differs")
+    # Four contiguous core-group folds, only one fixed scale/sky recipe.
+    # Prediction on excluded groups never profiles their residuals.
+    yy,xx=np.indices(groups.shape)
+    gx=group_mean(xx,groups,counts);gy=group_mean(yy,groups,counts)
+    quadrant=(gx>=xy[0]).astype(int)+2*(gy>=xy[1]).astype(int)
+    sig=scales["coherent_floor"];d=data-skies["constant_3fwhm_120"]
+    holdout={}
+    for name,template in models.items():
+        for prof in (False,True):
+            rows=[]
+            for q in range(4):
+                test=core&(quadrant==q);train=~test
+                row=dict(quadrant=q,n_test_groups=int(test.sum()),n_test_pixels=int(counts[test].sum()),test_group_indices=np.flatnonzero(test))
+                rows.append(row)
+                if test.sum()<12:
+                    row["status"]="BLOCKED_CORE_SUPPORT"
+                    continue
+                f=fit_scene(d[train],sig[train],[v[train] for v in response],nodes,
+                            None if template is None else template[train],start,counts[train],core[train],node,area,
+                            profile_rows=profile[train] if prof else None)
+                row["fit"]=f;row["status"]=f["status"]
+                if f["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                    continue
+                gal=np.column_stack([response[j][test]@sersic_intensity(nodes,*f["parameters"][j]) for j in range(2)])
+                comp=0. if template is None else template[test]*f["compact_flux_nMgy"]
+                resid=d[test]-gal-comp
+                row.update(heldout_signed_residual_nMgy=counts[test]@resid,
+                           heldout_abs_group_residual_nMgy=counts[test]@abs(resid),
+                           heldout_standardized_rms=np.sqrt(np.mean((resid/sig[test])**2,axis=0)))
+            holdout[name+":"+("outer_profile" if prof else "symmetric")]=rows
+    out.update(scene06e_status="DIAGNOSTIC_NOT_ADOPTED",baseline_replay_pass=True,n_baseline_replays=replays,
+               scene06e_policy="P7a frozen geometry/PSF/support; finite catalogue-shaped elliptical n=1/n=4 models, quadrature checked, no observed-support normalization. Same two conditional scales and three fixed skies; outer catalogue-stratum positive profiling only, central fine groups symmetric. Four spatial core-group folds at fixed coherent-floor/constant sky, no independent validation or model selection. No membership, calibrated covariance or sky adoption.",
+               morphology=morphology,profile_group_indices=np.flatnonzero(profile),target_fits=results,core_holdout=holdout,
+               n_target_fits=len(results),n_core_holdout_attempts=sum(map(len,holdout.values())),
+               science_adopted=False,independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -308,7 +499,14 @@ def main():
     p.add_argument("--central-report",type=Path,required=True)
     p.add_argument("--psf-stress-parent",type=Path,help="CORE-03d frozen P7a joint scene")
     p.add_argument("--finite-bridge-report",type=Path,help="CORE-03c frozen scale and provenance")
+    p.add_argument("--scene-morphology-report",type=Path,help="SCENE-06e frozen morphology experiment")
+    p.add_argument("--scene-baseline-report",type=Path,help="SCENE-06e frozen P7a joint scene")
     a=p.parse_args()
+    morphology_run=a.scene_morphology_report is not None
+    if morphology_run!=(a.scene_baseline_report is not None):
+        raise ValueError("Both SCENE-06e reports required together")
+    if morphology_run and (a.psf_stress_parent is not None or a.finite_bridge_report is not None):
+        raise ValueError("SCENE-06e and CORE-03d are separate modes")
     root=a.directory.resolve(strict=True)
     stress=a.psf_stress_parent is not None
     if stress != (a.finite_bridge_report is not None):
@@ -373,6 +571,21 @@ def main():
                     (q["release"],q["region"])!=(RELEASE,REGION) for q in (previous,bridge)) or
                 any(bridge[k] is not False for k in ("wings_validated","spatial_transfer_validated","noise_covariance_calibrated"))):
             raise ValueError("Unexpected frozen stress lineage")
+    if morphology_run:
+        if sha(a.scene_baseline_report)!=STRESS_PARENT_SHA or sha(a.scene_morphology_report)!=SCENE_MORPHOLOGY_SHA:
+            raise ValueError("Frozen SCENE-06e parents differ")
+        scene_previous=read(a.scene_baseline_report,"joint-scene.json")
+        morphology_receipt=read(a.scene_morphology_report,"robust-scale.json")
+        if (scene_previous["git_commit"]!="ce554a5f7f85f46b6fbc83c4d9fb70a87a9da261" or
+                scene_previous["parent_sha256"]!=dict(hashes,target=P4_SHA,injection=P5_SHA,central=P6_SHA) or
+                not scene_previous["synthetic_self_test_pass"] or
+                morphology_receipt["git_commit"]!="e3708f34cab6cc5fffe539287fca5bcde4da4e5a" or
+                morphology_receipt["n_morphology_records"]!=432 or not morphology_receipt["morphology_self_test_pass"] or
+                any(q["git_dirty"] or q["science_adopted"] or q["covariance_calibrated"] or not q["originals_unchanged"] or
+                    tuple(q["target"])!=TARGET or (q["release"],q["region"])!=(RELEASE,REGION)
+                    for q in (scene_previous,morphology_receipt)) or
+                any(morphology_receipt["parent_sha256"][k]!=v for k,v in dict(hashes,target=P4_SHA,injection=P5_SHA).items())):
+            raise ValueError("Unexpected SCENE-06e lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -451,7 +664,15 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if stress:
+    if morphology_run:
+        out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA)
+        # Actual local tangent Jacobian from symmetric native WCS offsets.
+        ra_j,dec_j=w.all_pix2world(np.array([cx-.5,cx+.5,cx,cx])+x0,
+                                 np.array([cy,cy,cy-.5,cy+.5])+y0,0)
+        e_j,n_j=offsets(ra_j,dec_j)
+        jac=np.array([[e_j[1]-e_j[0],e_j[3]-e_j[2]],[n_j[1]-n_j[0],n_j[3]-n_j[2]]])
+        run_scene06e(out,scene_previous,source,groups,counts,core,nodes,response,models,data,formal,scales,skies,start,node,area,(cx,cy),jac,kernels)
+    elif stress:
         out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,finite_bridge=BRIDGE_SHA)
         run_psf_stress(out,previous,bridge,w,x0,y0,x1,y1,node,area,scale,cx,cy,source,groups,
                        counts,core,nodes,response,models,data,formal,scales,skies,start,kernels)
@@ -484,7 +705,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
