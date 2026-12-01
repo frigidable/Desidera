@@ -1146,6 +1146,239 @@ def run_geom08c(out,previous,geom,scene,root,sc,kernels,node,entries,groups,coun
                independent_validation=False)
 
 
+# STRUCT-09a: conditional radial structure, shared fixed geometry, external sky.
+GEOM08C_SHA="a4d35acfa24e6f4ac2f2849a580be80c07f52fcb13db9d0471843bd66503fb11"
+STRUCT_OUTER_RE=(50.,80.)
+
+
+def radialize_adjoint(operator,node):
+    """Exact 0.25 arcsec interpolation matrix for one frozen geometry."""
+    from scipy.sparse import csr_matrix
+    A,e,n=operator
+    rad,_=ellipse(e,n,node)
+    step=.25
+    nodes=np.arange(0,np.ceil(rad.max()/step)*step+step*1.004,step)
+    r=rad/step;lo=np.floor(r).astype(int);alpha=r-lo
+    i=np.arange(len(rad))
+    P=csr_matrix((np.r_[1-alpha,alpha],(np.r_[i,i],np.r_[lo,lo+1])),
+                 shape=(len(rad),len(nodes)))
+    R=(A@P).toarray()
+    np.testing.assert_allclose(R.sum(axis=1),1.,rtol=1e-10,atol=1e-10)
+    return nodes,R
+
+
+def structure_basis(nodes,outer_re,q,area):
+    if outer_re is None:
+        return np.zeros_like(nodes)
+    return sersic_intensity(nodes,1./total(1.,outer_re,1.,q,area),outer_re,1.)
+
+
+def fit_structure(data,sigma,target,template,counts,profile,X,external,noise,node,area,
+                  start,outer_re,train):
+    """Single Sersic or Sersic plus fixed-Re exponential, joint constant sky.
+
+    The additional amplitude is a nonnegative analytic total flux, not
+    a membership claim. Geometry, masks and PSF are fixed. External
+    predictions contain both diffuse components.
+    """
+    from benchmark_bk5n_robust_scale import transformed
+    has=outer_re is not None
+    train=np.asarray(train,bool)
+    if train.shape!=(len(data),) or train.sum()<24 or template.shape!=data.shape or profile.shape!=train.shape:
+        raise ValueError("Invalid structure training support")
+    if any(not t["full_target_hull"] for t in external):
+        return dict(status="BLOCKED_EXTERNAL_SKY_SUPPORT")
+    units=np.maximum(np.asarray(noise),1e-8)
+    outer=np.column_stack([R@structure_basis(nodes,outer_re,node[2],area) for nodes,R in target])
+    outer_ext=[np.concatenate([R@structure_basis(nodes,outer_re,node[2],area) for nodes,R in t["radial"]])
+               for t in external]
+    ext_sigma=[np.sqrt(t["variance"]+noise[j]**2) for j,t in enumerate(external)]
+    lo=np.r_[np.log([.0001,5.,.35]*2),0.,0.,[-np.inf]*2,[0.,0.] if has else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),100.,100.,[np.inf]*2,[1000.,1000.] if has else []]
+    def parts(z):
+        p=np.exp(z[:6].reshape(2,3))
+        amp=z[10:12] if has else np.zeros(2)
+        sky=z[8:10]*units
+        inner=np.column_stack([R@sersic_intensity(nodes,*p[j]) for j,(nodes,R) in enumerate(target)])
+        halo=outer*amp
+        compact=template*z[6:8]
+        residual=data-inner-halo-compact-sky
+        nuisance=np.zeros_like(residual)
+        active=profile&train
+        nuisance[active]=np.maximum(residual[active],0.)
+        ext=[]
+        for j,t in enumerate(external):
+            gi=np.concatenate([R@sersic_intensity(nodes,*p[j]) for nodes,R in t["radial"]])
+            gh=outer_ext[j]*amp[j]
+            ext.append((gi,gh,t["data"]-gi-gh-sky[j]))
+        return p,amp,sky,inner,halo,compact,nuisance,residual-nuisance,ext
+    def objective(z):
+        *_,r,ext=parts(z)
+        v=[joint_transform(-r[train]/sigma[train]).ravel()]
+        for j,(_,_,r) in enumerate(ext):
+            v.append(transformed(-r,ext_sigma[j],2*ext_sigma[j]))
+        return np.concatenate(v)
+    initial=np.r_[np.log(np.asarray(start["parameters"])).ravel(),start["compact_flux_nMgy"],
+                  np.asarray(start["sky_coefficients_nMgy_pix"]).ravel()/units]
+    trials=[]
+    for fraction in ((0.,.10,.30) if has else (0.,)):
+        flux=np.asarray([total(*v,node[2],area) for v in start["parameters"]])
+        z0=np.r_[initial,flux*fraction if has else []]
+        z0=np.minimum(np.maximum(z0,lo+1e-10),hi-1e-10)
+        trials.append(least_squares(objective,z0,bounds=(lo,hi),x_scale="jac",
+                                    max_nfev=300,ftol=1e-9,xtol=1e-9,gtol=1e-9))
+    f=min(trials,key=lambda v:v.cost)
+    p,amp,sky,inner,halo,compact,nuisance,r,ext=parts(f.x)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5)
+                  or np.any(100-f.x[6:8]<1e-5) or (has and np.any(1000-amp<1e-5)))
+    # Zero outer amplitude is permitted (nested null). Rank is conditional
+    # on the chosen outer scale, not evidence that a halo is detected.
+    good=f.success and rank==len(f.x) and not boundary
+    flux=np.array([total(*v,node[2],area) for v in p])
+    obs=counts@data
+    sums=[counts@v for v in (inner,halo,compact,np.broadcast_to(sky,data.shape),nuisance,r)]
+    np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
+    # On withheld rows nuisance is identically zero, by construction.
+    test=~train
+    scores={}
+    for name,m in (("all",test),("complement",test&~profile),("catalogue",test&profile)):
+        scores[name]=dict(n_groups=int(m.sum()),n_pixels=int(counts[m].sum()),
+            mean_abs_standardized=np.mean(abs(r[m]/sigma[m]),axis=0) if m.any() else None,
+            rms_standardized=np.sqrt(np.mean((r[m]/sigma[m])**2,axis=0)) if m.any() else None,
+            signed_flux_nMgy=counts[m]@r[m] if m.any() else None)
+    # Intrinsic model cumulative and differential colour, not measured
+    # surface brightness; preserve separate inner and outer terms.
+    radii=np.array([5.,10.,20.,30.,40.,50.,60.,75.,100.,120.,150.,200.])
+    intensity=np.column_stack([sersic_intensity(radii,*p[j]) for j in range(2)])
+    intensity+=structure_basis(radii,outer_re,node[2],area)[:,None]*amp
+    enclosed=np.column_stack([flux[j]*gammainc(2*p[j,2],gammaincinv(2*p[j,2],.5)*(radii/p[j,1])**(1/p[j,2])) for j in range(2)])
+    if has:
+        enclosed+=gammainc(2.,gammaincinv(2.,.5)*radii/outer_re)[:,None]*amp
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if good else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,jacobian_rank=rank,n_parameters=len(f.x),
+                scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                scaled_singular_values=singular,parameters=p,outer_re_arcsec=outer_re,
+                outer_flux_nMgy=amp,outer_fraction=amp/(flux+amp),outer_near_zero=amp<1e-5,
+                compact_flux_nMgy=f.x[6:8],sky_coefficients_nMgy_pix=sky[:,None],
+                inner_total_nMgy=flux,galaxy_total_nMgy=flux+amp,galaxy_AB=22.5-2.5*np.log10(flux+amp),
+                objective=float(2*f.cost),all_start_objectives=[float(2*v.cost) for v in trials],
+                all_start_success=[bool(v.success) for v in trials],
+                training_indices=np.flatnonzero(train),test_indices=np.flatnonzero(test),heldout=scores,
+                observed_support_nMgy=obs,inner_support_nMgy=sums[0],outer_support_nMgy=sums[1],
+                compact_support_nMgy=sums[2],sky_support_nMgy=sums[3],nuisance_support_nMgy=sums[4],
+                residual_signed_nMgy=sums[5],inner_mean_nMgy_pix=inner,outer_mean_nMgy_pix=halo,
+                compact_mean_nMgy_pix=compact,nuisance_mean_nMgy_pix=nuisance,residual_nMgy_pix=r,
+                external={b:dict(inner_mean_nMgy_pix=v[0],outer_mean_nMgy_pix=v[1],residual_nMgy_pix=v[2])
+                          for b,v in zip(FIT_BANDS,ext)},
+                intrinsic_profile=dict(radius_arcsec=radii,intensity_nMgy_pix=intensity,
+                    color_gr=-2.5*np.log10(intensity[:,0]/intensity[:,1]),
+                    enclosed_flux_nMgy=enclosed,enclosed_fraction=enclosed/(flux+amp)))
+
+
+def structure09_self_test():
+    # Analytic oracle: finite observed radial sampling, known nonzero outer
+    # component and affine-free constant background. No PSF/mask adoption.
+    nodes=np.arange(0.,201.,.25)
+    R=np.eye(len(nodes))
+    ti=np.arange(0,320,4);si=np.arange(440,780,8)
+    target=[(nodes,R[ti])]*2
+    node=np.array([0.,0.,.67,0.]);area=.262**2
+    p=np.array([[.018,22.,.7],[.032,22.,.7]])
+    amp=np.array([15.,25.]);compact=np.array([1.,2.]);sky=np.array([.0001,-.0001])
+    template=np.zeros((len(ti),2));template[2]=.01
+    outer=structure_basis(nodes,50.,node[2],area)
+    data=np.column_stack([R[ti]@sersic_intensity(nodes,*p[j]) for j in range(2)])+outer[ti,None]*amp+template*compact+sky
+    ext=[dict(radial=[(nodes,R[si])],data=R[si]@sersic_intensity(nodes,*p[j])+outer[si]*amp[j]+sky[j],
+              variance=np.full(len(si),1e-10),full_target_hull=True) for j in range(2)]
+    start=dict(parameters=p,compact_flux_nMgy=compact,sky_coefficients_nMgy_pix=sky[:,None])
+    fit=fit_structure(data,np.full_like(data,.0005),target,template,np.ones(len(ti),int),
+                      np.zeros(len(ti),bool),np.ones((len(ti),1)),ext,np.full(2,.0005),
+                      node,area,start,50.,np.ones(len(ti),bool))
+    assert fit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(fit["outer_flux_nMgy"],amp,rtol=1e-4,atol=1e-5)
+    np.testing.assert_allclose(fit["parameters"],p,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(fit["sky_coefficients_nMgy_pix"],sky[:,None],rtol=1e-4,atol=1e-9)
+    return True
+
+
+def run_structure09(out,previous,sky_previous,scene,root,sc,kernels,node,entries,groups,counts,core,
+                    data,formal,scales,area,east,north,noise):
+    for old in (previous,sky_previous,scene):
+        for key in ("support_sha256","candidate_source","group_keys","counts"):
+            np.testing.assert_equal(out[key],old[key])
+        for key,value in (("raw_mean_nMgy_pix",data),("formal_mean_variance",formal)):
+            np.testing.assert_allclose(value,old[key],rtol=1e-10,atol=1e-12)
+        for key,value in scales.items():
+            np.testing.assert_allclose(value,old["scales"][key],rtol=1e-10,atol=1e-12)
+    out["structure09_self_test_pass"]=structure09_self_test()
+    ops=[native_geometry_adjoint(groups,counts,kernels[b],east,north) for b in FIT_BANDS]
+    external=sky_native_blocks(root,sc,kernels,node,entries,geometry_operators=True)
+    for b in FIT_BANDS:
+        for key in ("records","data","design","variance","quadrant","full_target_hull"):
+            np.testing.assert_equal(clean(external[b][key]),previous["sky07_external"][b][key])
+    out["sky07_external"]={b:{k:v for k,v in t.items() if k not in ("response","nodes","geometry_operators")} for b,t in external.items()}
+    out["compact_response"].update({k:np.asarray(previous["compact_response"][k]) for k in ("elliptical_exp","elliptical_dev")})
+    gx=group_mean(east,groups,counts);gy=group_mean(north,groups,counts)
+    # Freeze quadrant labels to original anchor, before radial fitting.
+    quadrant=(gx>=0).astype(int)+2*(gy>=0).astype(int)
+    profile=(~core)&(out["group_keys"][:,3]==1)
+    np.testing.assert_array_equal(np.flatnonzero(profile),scene["profile_group_indices"])
+    out["structure09_quadrant"]=quadrant
+    results={}
+    for key,rows in previous["geom08c_fits"].items():
+        name,prof,degree=key.split(":")
+        if degree!="constant":
+            continue
+        old=rows["full"]["fit"]
+        if old["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+            raise ValueError("Frozen structural reference blocked")
+        g=np.asarray(old["geometry_node"]);template=out["compact_response"][name]
+        np.testing.assert_allclose(template,scene["compact_response"][name],rtol=1e-10,atol=1e-12)
+        target=[radialize_adjoint(op,g) for op in ops]
+        ext=[]
+        for j,b in enumerate(FIT_BANDS):
+            t=dict(external[b])
+            t["radial"]=[radialize_adjoint(op,g) for op in t["geometry_operators"]]
+            ext.append(t)
+            p=old["parameters"][j]
+            nodes,R=target[j]
+            np.testing.assert_allclose(R@sersic_intensity(nodes,*p),np.asarray(old["target_galaxy_mean_nMgy_pix"])[:,j],rtol=1e-10,atol=1e-12)
+            np.testing.assert_allclose(np.concatenate([R@sersic_intensity(nodes,*p) for nodes,R in t["radial"]]),
+                                       old["external"][b]["galaxy_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+        mask=profile if prof=="outer_profile" else np.zeros(len(counts),bool)
+        fits={}
+        for tag in ("full","0","1","2","3"):
+            train=np.ones(len(counts),bool) if tag=="full" else quadrant!=int(tag)
+            # Fold starts are generic, not fitted on excluded target data.
+            start=old if tag=="full" else dict(parameters=[[.015,45.,1.],[.028,45.,1.]],
+                     compact_flux_nMgy=[5.,5.],sky_coefficients_nMgy_pix=[[0.],[0.]])
+            fits[tag]={}
+            for outer_re in (None,*STRUCT_OUTER_RE):
+                label="single" if outer_re is None else "outer_"+str(int(outer_re))
+                fit=fit_structure(data,scales["coherent_floor"],target,template,counts,mask,
+                                  np.ones((len(counts),1)),ext,noise,g,area,start,outer_re,train)
+                fits[tag][label]=fit
+                print("STRUCT-09a",key,tag,label,fit["status"],flush=True)
+            a=fits[tag]["single"]
+            if tag=="full" and a["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                np.testing.assert_allclose(a["objective"],old["objective"],rtol=1e-7,atol=1e-5)
+            for label in ("outer_50","outer_80"):
+                b=fits[tag][label]
+                if a["status"]==b["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                    b["delta_magnitude_vs_single"]=np.asarray(b["galaxy_AB"])-a["galaxy_AB"]
+                    b["delta_objective_vs_single"]=b["objective"]-a["objective"]
+        results[key]=dict(geometry_node=g,reference_objective=old["objective"],fits=fits)
+    if len(results)!=4 or sum(len(v) for q in results.values() for v in q["fits"].values())!=60:
+        raise ValueError("Structural experiment census differs")
+    out.update(structure09_status="DIAGNOSTIC_NOT_ADOPTED",structure09_fits=results,n_structure09_attempts=60,
+               structure09_policy="Four constant-sky GEOM-08c recipes, fixed full-data geometry and finite compact templates; same target and external native response, conditional weights and losses. Single Sersic versus additional nonnegative fixed Re=50 or 80 arcsec exponential, independent band fluxes; jointly refit constant sky. Full and four target-anchor quadrant omissions; external blocks retained, nuisance never profiled in omitted rows. Conditional holdout because geometry was estimated using full target. Intrinsic cumulative profiles are model-only, no measured tail restoration. No halo detection, independent validation or science adoption.",
+               independent_validation=False)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report"):
@@ -1162,8 +1395,12 @@ def main():
     p.add_argument("--sky-recovery-report",type=Path,help="GEOM-08a frozen SKY-07b")
     p.add_argument("--free-geometry-report",type=Path,help="GEOM-08c frozen GEOM-08a")
     p.add_argument("--geometry-recovery-report",type=Path,help="GEOM-08c frozen GEOM-08b")
+    p.add_argument("--joint-geometry-report",type=Path,help="STRUCT-09a frozen GEOM-08c")
     a=p.parse_args()
+    structure_run=a.joint_geometry_report is not None
     joint_geom=a.free_geometry_report is not None
+    if structure_run and not joint_geom:
+        raise ValueError("STRUCT-09a requires GEOM-08c parents")
     geom_run=a.joint_sky_report is not None
     if joint_geom!=(a.geometry_recovery_report is not None) or (joint_geom and not geom_run):
         raise ValueError("GEOM-08c requires GEOM-08a/b and SKY-07a/b parents")
@@ -1298,6 +1535,17 @@ def main():
                 geom_recovery["n_geom_recovery_attempts"]!=144 or not geom_recovery["geom_recovery_self_test_pass"] or
                 any(q["git_dirty"] or q["science_adopted"] or q["covariance_calibrated"] or not q["originals_unchanged"] for q in (free_geometry,geom_recovery))):
             raise ValueError("Unexpected GEOM-08c lineage")
+    if structure_run:
+        if sha(a.joint_geometry_report)!=GEOM08C_SHA:
+            raise ValueError("Frozen GEOM-08c differs")
+        structure_previous=read(a.joint_geometry_report,"joint-scene.json")
+        if (structure_previous["git_commit"]!="1354a400567adad4b21f10b39fa0779cd8b54eaf" or
+                structure_previous["parent_sha256"]!=dict(free_geometry["parent_sha256"],free_geometry=GEOM08A_SHA,geometry_recovery=GEOM08B_SHA) or
+                structure_previous["git_dirty"] or not structure_previous["originals_unchanged"] or
+                structure_previous["science_adopted"] or structure_previous["geometry_adopted"] or structure_previous["covariance_calibrated"] or
+                not structure_previous["geom08c_self_test_pass"] or not structure_previous["geom08c_response_replay_pass"] or
+                structure_previous["n_geom08c_attempts"]!=16):
+            raise ValueError("Unexpected STRUCT-09a lineage")
     x0,y0,x1,y1=ap["window_xyxy"];sl=np.s_[y0:y1,x0:x1]
     yy,xx=np.mgrid[y0:y1,x0:x1]
     images={}; ivars={}; validity={}; kernels={}; primary=None
@@ -1376,7 +1624,11 @@ def main():
         group_keys=keys,counts=counts,formal_mean_variance=formal,raw_mean_nMgy_pix=data,compact_response=block_templates,
         n_core_groups=int(core.sum()),n_outer_groups=int((~core).sum()),n_core_pixels=int(counts[core].sum()),
         scales=scales,skies=skies,synthetic={},target_fits={})
-    if joint_geom:
+    if structure_run:
+        out["parent_sha256"].update(structure_previous["parent_sha256"],joint_geometry=GEOM08C_SHA)
+        run_structure09(out,structure_previous,geom_previous,sky_previous,root,sc,kernels,node,entries,groups,counts,core,
+                        data,formal,scales,area,east,north,noise)
+    elif joint_geom:
         out["parent_sha256"].update(joint_scene=STRESS_PARENT_SHA,scene_morphology=SCENE_MORPHOLOGY_SHA,
                                    target_scene=TARGET_SCENE_SHA,joint_sky=JOINT_SKY_PARENT_SHA,sky_recovery=SKY_RECOVERY_PARENT_SHA,
                                    free_geometry=GEOM08A_SHA,geometry_recovery=GEOM08B_SHA)
@@ -1430,7 +1682,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]:raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
+    prefix="struct-09a-radial-models" if structure_run else "geom-08c-joint-geometry-sky" if joint_geom else "geom-08a-free-geometry" if geom_run else "sky-07a-joint-background" if sky_run else "scene-06e-target-decomposition" if morphology_run else "core-03d-psf-stress" if stress else "benchmark-bk5n-joint-scene"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
