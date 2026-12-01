@@ -823,28 +823,33 @@ def variable_geometry_prediction(operator,pars,node):
     return A@np.interp(rad,nodes,sersic_intensity(nodes,*pars))
 
 
-def fit_variable_geometry(data,sigma,operators,template,start,node,counts,profile,area,free):
+def fit_variable_geometry(data,sigma,operators,template,start,node,counts,profile,area,free,*,separable=False):
     """Conditional target-only refit with fixed archived background."""
     node=np.asarray(node,float);start=np.asarray(start,float)
-    if not (.25<node[2]<.95) or template.shape!=data.shape or profile.shape!=(len(data),):
+    has=template is not None
+    base=8 if has else 6
+    if not (.25<node[2]<.95) or (has and template.shape!=data.shape) or profile.shape!=(len(data),):
         raise ValueError("Unexpected geometry fit contract")
     # Optimize centroid offsets relative to the frozen node, in arcsec.
     # PA is a relative angle with one complete 180-degree interval.
     # q and centroid bounds are diagnostic, not population priors.
-    lo=np.r_[np.log([.0001,5.,.35]*2),0.,0.,[-15.,-15.,.25,-90.] if free else []]
-    hi=np.r_[np.log([2.,120.,4.]*2),100.,100.,[15.,15.,.95,90.] if free else []]
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if has else [],[-15.,-15.,.25,-90.] if free else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.,100.] if has else [],[15.,15.,.95,90.] if free else []]
     def parts(z):
         p=np.exp(z[:6].reshape(2,3))
-        g=np.array([node[0]+z[8],node[1]+z[9],z[10],node[3]+z[11]]) if free else node
+        g=np.array([node[0]+z[base],node[1]+z[base+1],z[base+2],node[3]+z[base+3]]) if free else node
         gal=np.column_stack([variable_geometry_prediction(operators[j],p[j],g) for j in range(2)])
-        comp=template*z[6:8]
+        comp=template*z[6:8] if has else np.zeros_like(gal)
         residual=data-gal-comp
         nuisance=np.zeros_like(residual);nuisance[profile]=np.maximum(residual[profile],0.)
         return p,g,gal,comp,nuisance,residual-nuisance
     def objective(z):
         *_,r=parts(z)
+        if separable:
+            from benchmark_bk5n_robust_scale import transformed
+            return transformed(-r,sigma,2*sigma).ravel()
         return joint_transform(-r/sigma).ravel()
-    initial=np.r_[np.log(start[:6]),start[6:8]]
+    initial=np.r_[np.log(start[:6]),start[6:8] if has else []]
     starts=([0.,0.,node[2],0.],[4.,-4.,max(.3,node[2]-.1),15.],
             [-4.,4.,min(.9,node[2]+.1),-15.]) if free else ([],)
     candidates=[]
@@ -863,7 +868,7 @@ def fit_variable_geometry(data,sigma,operators,template,start,node,counts,profil
     close=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
     # Zero compact amplitude is permitted; upper bound is not.
     # PA at either seam is flagged rather than interpreted as physical bound.
-    boundary=bool(close[:6].any() or np.any(100-f.x[6:8]<1e-5) or (free and close[8:].any()))
+    boundary=bool(close[:6].any() or (has and np.any(100-f.x[6:8]<1e-5)) or (free and close[base:].any()))
     flux=np.array([total(*v,g[2],area) for v in p])
     obs=counts@data
     sums=[counts@v for v in (gal,comp,nuisance,r)]
@@ -874,7 +879,7 @@ def fit_variable_geometry(data,sigma,operators,template,start,node,counts,profil
                 scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
                 scaled_singular_values=singular,geometry_node=g,
                 geometry_delta=[g[0]-node[0],g[1]-node[1],g[2]-node[2],(g[3]-node[3]+90)%180-90],
-                parameters=p,compact_flux_nMgy=f.x[6:8],galaxy_total_nMgy=flux,
+                parameters=p,compact_flux_nMgy=f.x[6:8] if has else [0.,0.],galaxy_total_nMgy=flux,
                 galaxy_AB=22.5-2.5*np.log10(flux),objective=float(2*f.cost),
                 all_start_objectives=[float(2*v.cost) for v in candidates],
                 all_start_success=[bool(v.success) for v in candidates],

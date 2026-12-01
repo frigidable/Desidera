@@ -987,6 +987,110 @@ def sky_recovery_self_test():
     return True
 
 
+# GEOM-08b: fixed versus free geometry on matched native injections.
+FREE_GEOMETRY_SHA="b6c1fef87188d3095c743cf5f4a2d6635d3cdc6a27e3b88dad072160c1ff23c8"
+SKY_RECOVERY_SHA="095bdc7ab499592700515b5c03e5673a894c6fa7bd3d006bad0f26f38405335f"
+
+
+def geom_recovery_groups(use,partition,xx,yy,keys,counts):
+    columns=np.column_stack((xx[use]//TILE,yy[use]//TILE,partition[use].astype(int)))
+    u,inv=np.unique(columns,axis=0,return_inverse=True)
+    lookup={tuple(k):i for i,k in enumerate(keys)}
+    if len(lookup)!=len(u) or set(lookup)!=set(map(tuple,u)):
+        raise ValueError("Geometry group identity differs")
+    groups=np.full(use.shape,-1,int)
+    groups[use]=np.array([lookup[tuple(k)] for k in u])[inv]
+    np.testing.assert_array_equal(np.bincount(groups[use],minlength=len(counts)),counts)
+    return groups
+
+
+def geometry_recovery_trials(blocks,nodes,noise,pars,truthflux,node,area,
+                             use,partition,sky,xx,yy,e,n,backgrounds,injected,ivars,kernels,local,prior,operators):
+    from benchmark_bk5n_joint_scene import variable_geometry_prediction,fit_variable_geometry,group_mean
+    groups=geom_recovery_groups(use,partition,xx,yy,blocks["keys"],blocks["counts"])
+    if np.any(use&sky) or any(v is None for v in local):
+        raise ValueError("Invalid frozen geometry recovery support")
+    counts=blocks["counts"]
+    sigma=conditional_sigma(counts,blocks["formal"],noise,TILE,"frozen")
+    flags=blocks["keys"][:,2]==1
+    for j in range(2):
+        assert_same(variable_geometry_prediction(operators[j],pars[j],node),blocks["signal"][:,j])
+    # Deliberately displaced truth, same integrated diffuse flux and size/index.
+    # No changing the fit mask, starting geometry or catalogue stratum.
+    shifted=np.array(node,float)+np.array([4.,-3.,-.10,15.])
+    if not .25<shifted[2]<.95:
+        raise ValueError("Shifted truth q outside experiment bounds")
+    result={}
+    for name,gtrue in (("reference",np.asarray(node,float)),("shifted",shifted)):
+        truth=np.asarray(pars,float).copy()
+        truth[:,0]*=node[2]/gtrue[2]
+        if name=="reference":
+            signal=injected
+        else:
+            rr,_=ellipse(e,n,gtrue)
+            grid=np.arange(0,np.ceil(rr.max()*4)/4+.251,.25)
+            signal=[fftconvolve(np.interp(rr,grid,sersic_intensity(grid,*truth[j])),kernels[b],mode="same")
+                    for j,b in enumerate(FIT_BANDS)]
+        # Same local median procedure as 06a; no truth subtraction in fit.
+        measured=[tile_sky(v+im,sky,xx,yy,e,n) for v,im in zip(backgrounds,signal)]
+        if any(v is None for v in measured):
+            raise ValueError("Frozen sky support changed")
+        for j in range(2):
+            assert_same(measured[j]["tile_ids"],local[j]["tile_ids"],exact=True)
+            if name=="reference":
+                assert_same(measured[j]["means"],local[j]["means"])
+        means=np.column_stack([group_mean(v,groups,counts) for v in signal])
+        for j in range(2):
+            assert_same(means[:,j],variable_geometry_prediction(operators[j],truth[j],gtrue))
+        if name=="reference":
+            assert_same(means,blocks["signal"])
+        offsets=np.array([v["offset"] for v in measured])
+        data=blocks["blank"]+means-offsets
+        np.testing.assert_allclose([total(*v,gtrue[2],area) for v in truth],truthflux,rtol=1e-10,atol=1e-10)
+        fits={}
+        for free in (False,True):
+            mode="free" if free else "fixed"
+            fit=fit_variable_geometry(data,sigma,operators,None,np.array([.015,45.,1.,.028,45.,1.]),
+                                      node,counts,flags,area,free,separable=True)
+            fit["recovery_status"]="INTERIOR_FULL_RANK" if fit["status"]=="DIAGNOSTIC_NOT_ADOPTED" else fit["status"]
+            if fit["recovery_status"]=="INTERIOR_FULL_RANK":
+                pp=np.asarray(fit["parameters"]);gn=np.asarray(fit["geometry_node"])
+                dm=-2.5*np.log10(np.asarray(fit["galaxy_total_nMgy"])/truthflux)
+                dc=float(dm[0]-dm[1]);dre=pp[:,1]/truth[:,1]-1;dn=pp[:,2]-truth[:,2]
+                dg=gn-gtrue;dg[3]=(dg[3]+90)%180-90
+                fit.update(delta_magnitude=dm,delta_color_gr=dc,relative_re_error=dre,delta_n=dn,
+                           signed_geometry_error=dg,center_error_arcsec=float(np.hypot(*dg[:2])),
+                           joint_engineering_pass=bool(np.all(abs(dm)<=.10) and abs(dc)<=.05 and
+                                                       np.all(abs(dre)<=.10) and np.all(abs(dn)<=.15)))
+                if name=="reference" and prior["profile_positive"]["recovery_status"]=="INTERIOR_FULL_RANK":
+                    fit["paired_delta_magnitude_vs_06a"]=dm-prior["profile_positive"]["delta_magnitude"]
+            fits[mode]=fit
+        result[name]=dict(truth_geometry=gtrue,truth_parameters=truth,truth_total_nMgy=truthflux,
+                          block_injected_mean_nMgy_pix=means,local_sky=measured,fits=fits)
+    return result
+
+
+def geom_recovery_self_test():
+    from benchmark_bk5n_joint_scene import native_geometry_adjoint,variable_geometry_prediction,fit_variable_geometry
+    yy,xx=np.indices((61,63),dtype=float)
+    e=(xx-31)*.8;n=(yy-30)*.8
+    use=(np.hypot(e,n)<17)&((xx+yy)%7!=0)
+    # Native disjoint four-pixel blocks for a small synthetic oracle.
+    u,inv=np.unique(np.column_stack((xx[use].astype(int)//4,yy[use].astype(int)//4)),axis=0,return_inverse=True)
+    groups=np.full(use.shape,-1,int);groups[use]=inv
+    counts=np.bincount(inv)
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    op=native_geometry_adjoint(groups,counts,k,e,n)
+    truth=np.array([1.3,-.9,.61,33.]);p=np.array([[.018,12.,.7],[.032,12.,.7]])
+    data=np.column_stack([variable_geometry_prediction(op,v,truth) for v in p])
+    fit=fit_variable_geometry(data,np.full_like(data,.0005),[op,op],None,p.ravel(),[0.,0.,.7,20.],
+                              counts,np.zeros(len(counts),bool),.8**2,True,separable=True)
+    assert fit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(fit["geometry_node"],truth,rtol=1e-4,atol=1e-4)
+    np.testing.assert_allclose(fit["parameters"],p,rtol=1e-4,atol=1e-7)
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
@@ -1000,7 +1104,12 @@ def main():
     p.add_argument("--member-knot-report",type=Path,help="SCENE-06c: native local PSF and diffuse recovery")
     p.add_argument("--native-knot-report",type=Path,help="SCENE-06d: extended-source morphology stress")
     p.add_argument("--joint-sky-report",type=Path,help="SKY-07b frozen SKY-07a")
+    p.add_argument("--sky-recovery-report",type=Path,help="GEOM-08b frozen SKY-07b")
+    p.add_argument("--free-geometry-report",type=Path,help="GEOM-08b frozen GEOM-08a")
     a=p.parse_args()
+    geometry_recovery=a.free_geometry_report is not None
+    if geometry_recovery!=(a.sky_recovery_report is not None) or (geometry_recovery and a.joint_sky_report is None):
+        raise ValueError("GEOM-08b requires SKY-07a/b and GEOM-08a")
     sky_recovery=a.joint_sky_report is not None
     if sky_recovery and (a.scene_nuisance_report is None or a.member_knot_report is not None or a.native_knot_report is not None):
         raise ValueError("SKY-07b requires SCENE-06a parents but not knot/morphology modes")
@@ -1116,6 +1225,22 @@ def main():
                 (sky_prior["release"],sky_prior["region"])!=(RELEASE,REGION) or
                 any(sky_prior["parent_sha256"][k]!=v for k,v in dict(hashes,target=P4_SHA,injection=P5_SHA).items())):
             raise ValueError("Unexpected SKY-07b lineage")
+    if geometry_recovery:
+        if sha(a.free_geometry_report)!=FREE_GEOMETRY_SHA or sha(a.sky_recovery_report)!=SKY_RECOVERY_SHA:
+            raise ValueError("Frozen GEOM-08b parents differ")
+        geom=read(a.free_geometry_report,"joint-scene.json")
+        recovery=read(a.sky_recovery_report,"robust-scale.json")
+        if (geom["git_commit"]!="a6e393f8e6634cc40e27e454d25e3b9df2dc3958" or
+                geom["n_geom08_attempts"]!=16 or not geom["geom08_self_test_pass"] or not geom["geom08_baseline_response_pass"] or
+                geom["parent_sha256"]["joint_sky"]!=JOINT_SKY_SHA or geom["parent_sha256"]["sky_recovery"]!=SKY_RECOVERY_SHA or
+                recovery["git_commit"]!="a5f83ef46556267c6eac37adca33d6662170b21f" or
+                recovery["n_sky_recovery_attempts"]!=288 or not recovery["sky_recovery_self_test_pass"] or
+                recovery["parent_sha256"]!=dict(knot_prior["parent_sha256"],scene_nuisance=SCENE_NUISANCE_SHA,joint_sky=JOINT_SKY_SHA) or
+                any(q["git_dirty"] or q["science_adopted"] or q["covariance_calibrated"] or not q["originals_unchanged"] for q in (geom,recovery))):
+            raise ValueError("Unexpected GEOM-08b lineage")
+        recovery_sites={(v["brick"],*v["center_xy_pix"]):v for v in recovery["positions"]}
+        if len(recovery_sites)!=18:
+            raise ValueError("Unexpected geometry site census")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -1195,7 +1320,12 @@ def main():
         out["local_influence_self_test_pass"]=influence_self_test()
         out["influence_policy"]="Fixed P5.3 archived separable soft-L1 solutions; frozen precision, frozen/white transition, zero/local constant sky. Numerical full score Hessian and implicit derivative in log parameters; formal independent native IVAR only, fixed-order median sky derivative. No spatial-kernel extrapolation, refit selection, bias correction, parameter covariance calibration or science adoption."
         out["sensitivity_keys"]=list(SENSITIVITY_KEYS)
-    if sky_recovery:
+    if geometry_recovery:
+        out["parent_sha256"].update(scene_nuisance=SCENE_NUISANCE_SHA,joint_sky=JOINT_SKY_SHA,
+                                    sky_recovery=SKY_RECOVERY_SHA,free_geometry=FREE_GEOMETRY_SHA)
+        out["geom_recovery_self_test_pass"]=geom_recovery_self_test()
+        out["geom_recovery_policy"]="Frozen P5.3 native support, 9 sites x 4 truths, reference and shifted geometry (+4,-3 arcsec, q-.10, PA+15 deg), flux preserved by I0 normalization. Same fixed mask and source strata; recompute median sky on injected image. Fixed vs free shared gr geometry with separable frozen precision/transition and positive profile on catalogue strata. Same sparse native adjoint as GEOM-08a, exact response checks. Generic start and three free starts. No truth-assisted fit, no compact additions, no joint sky reoptimization or independent validation."
+    elif sky_recovery:
         out["parent_sha256"].update(scene_nuisance=SCENE_NUISANCE_SHA,joint_sky=JOINT_SKY_SHA)
         out["sky_recovery_self_test_pass"]=sky_recovery_self_test()
         out["sky_recovery_policy"]="Frozen nine-site four-truth P5.3 injections and 95-120 arcsec local sky masks; exact >=50%-covered native sky tiles from archived median estimator. Disjoint sky/target supports, exact convolved diffuse response in both, target separable frozen precision/transition (as 06a), scalar external soft-L1 coherent-floor scale (as 07a). Constant/plane, symmetric/profile, modeled/omitted galaxy tail. Same data and masks across recipes; no truth used in fit start or sky inference. Full target support inside external tile-center hull required; retain blocked cases. Retrospective, no independent calibration or selection."
@@ -1287,6 +1417,7 @@ def main():
                         if t["knot_locations"]!=native_sites[(brick,cx,cy)]["knot_locations"]:
                             raise ValueError("Frozen SCENE-06c geometry differs")
                         morph=morphology_kernels(kernels,scale)
+                operators=None
                 for label,re,idx,mag_g in TRUTHS:
                     mags=np.array([mag_g,mag_g-COLOR]);truthflux=10**((22.5-mags)/2.5)
                     pars=np.array([[v/total(1.,re,idx,node[2],area),re,idx] for v in truthflux])
@@ -1335,7 +1466,20 @@ def main():
                             ae=ac["estimators"][estimator]
                             for field in ("tile_id","counts"):assert_same(er[field],ae[field],exact=True)
                             for field in ("block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):assert_same(er[field],ae[field])
-                            if estimator=="P5.3" and sky_recovery:
+                            if estimator=="P5.3" and geometry_recovery:
+                                from benchmark_bk5n_joint_scene import native_geometry_adjoint
+                                pe=knot_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
+                                se=recovery_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
+                                for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
+                                    for old in (pe,se):
+                                        assert_same(er[field],old[field],exact=field in ("tile_id","counts"))
+                                if operators is None:
+                                    groups=geom_recovery_groups(use,partition,xx,yy,blocks["keys"],counts)
+                                    operators=[native_geometry_adjoint(groups,counts,kernels[b],e,n) for b in FIT_BANDS]
+                                er["geometry_recovery"]=geometry_recovery_trials(blocks,nodes,noise,pars,truthflux,node,area,
+                                    use,partition,sky,xx,yy,e,n,backgrounds,injected,ivars,kernels,local,pe["fits"],operators)
+                                print(label,"geometry recovery",[(k,v["fits"]["free"]["status"]) for k,v in er["geometry_recovery"].items()],flush=True)
+                            elif estimator=="P5.3" and sky_recovery:
                                 pe=knot_sites[(brick,cx,cy)]["cases"][label]["estimators"][estimator]
                                 for field in ("tile_id","counts","block_blank_mean_nMgy_pix","block_injected_mean_nMgy_pix","formal_mean_variance"):
                                     assert_same(er[field],pe[field],exact=field in ("tile_id","counts"))
@@ -1442,7 +1586,15 @@ def main():
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
     if nfits!=(0 if knots else 288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
-    if sky_recovery:
+    if geometry_recovery:
+        measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
+        trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
+        rows=[f for q in trials for v in q.values() for f in v["fits"].values()]
+        if len(trials)!=36 or len(rows)!=144:
+            raise RuntimeError("Frozen geometry recovery census differs")
+        out.update(n_geom_recovery_attempts=len(rows),geom_recovery_status_counts={k:sum(f["recovery_status"]==k for f in rows) for k in sorted({f["recovery_status"] for f in rows})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=True)
+    elif sky_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["sky_recovery"] for t in measured for c in t["cases"].values()]
         rows=[f for q in trials for f in q["fits"].values()]
@@ -1501,7 +1653,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
