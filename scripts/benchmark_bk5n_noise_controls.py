@@ -35,12 +35,140 @@ TRUTHS=(("compact",20.,.7,17.),("reference",26.,.7,17.),
 COLOR=.65
 MODES=("signal_only","zero","local_constant")
 
+# CORE-05c1: exact native tile support and conditional independent-IVAR
+# propagation for a new, linear pixel-weighted sky estimator.
+def native_covariance_blocks(images, ivars, safe, sep, xx, yy, scale, center_xy):
+    from lsbpipe.photometry.block_covariance import (
+        correction_influence, independent_ivar_covariance)
+    bands=("g","r")
+    size=32
+    if (safe.dtype!=np.bool_ or any(a.shape!=safe.shape for a in
+            (sep,xx,yy,*[images[b] for b in bands],*[ivars[b] for b in bands]))
+            or not np.isfinite(scale) or scale<=0):
+        raise ValueError("Invalid native block inputs")
+    x0,y0=int(xx[0,0]),int(yy[0,0])
+    h,w=safe.shape
+    tiles=[]
+    for y in range((-y0)%size,h-size+1,size):
+        for x in range((-x0)%size,w-size+1,size):
+            sl=np.s_[y:y+size,x:x+size]
+            r=sep[sl]
+            role="test" if np.all(r<=90.) else ("sky" if np.all((r>=95.)&(r<=120.)) else None)
+            if role is None:
+                continue
+            m=safe[sl]
+            n=int(m.sum())
+            row=dict(tile_id=[(x+x0)//size,(y+y0)//size],role=role,
+                n_pixels=n,geometric_pixels=size**2,eligible=bool(n>=.8*size**2),
+                mask_sha256=hashlib.sha256(np.ascontiguousarray(m).tobytes()).hexdigest())
+            if row["eligible"]:
+                for b in bands:
+                    if not np.isfinite(images[b][sl][m]).all() or not np.isfinite(ivars[b][sl][m]).all() or np.any(ivars[b][sl][m]<=0):
+                        raise ValueError("Invalid retained pixel")
+                row["mean_nMgy_pix"]=[float(np.mean(images[b][sl][m],dtype=np.float64)) for b in bands]
+                row["formal_mean_variance"]=[float(np.sum(1./ivars[b][sl][m],dtype=np.float64)/n**2) for b in bands]
+            tiles.append(row)
+    active=[t for t in tiles if t["eligible"]]
+    sky=np.array([t["role"]=="sky" for t in active],dtype=bool)
+    out=dict(status="BLOCKED_SKY_OR_TEST_SUPPORT",science_adopted=False,
+        covariance_calibrated=False,band_order=list(bands),block_size_pix=size,
+        pixel_scale_arcsec=scale,minimum_fraction=.8,tiles=tiles,
+        n_sky=int(sky.sum()),n_test=int((~sky).sum()),groups={})
+    if sky.sum()<4 or (~sky).sum()<1:
+        return out
+    # Fixed geometric gate, no residual-based selection or source refill.
+    ids=np.asarray([t["tile_id"] for t in active],dtype=int)
+    n=np.asarray([t["n_pixels"] for t in active],dtype=float)
+    means=np.asarray([t["mean_nMgy_pix"] for t in active])
+    var=np.asarray([t["formal_mean_variance"] for t in active])
+    if not np.isfinite(var).all() or np.any(var<=0):
+        raise ValueError("Invalid formal tile variances")
+    center=np.asarray(center_xy,dtype=float)
+    if center.shape!=(2,) or not np.isfinite(center).all():
+        raise ValueError("Invalid site center")
+    xy=ids*size+(size-1)/2-center
+    octant=np.floor(np.mod(np.arctan2(xy[:,1],xy[:,0]),2*np.pi)/(np.pi/4)).astype(int)
+    out["n_sky_octants"]=len(set(octant[sky]))
+    if out["n_sky_octants"]<4:
+        return out
+    b=np.where(sky,n,0.)
+    b/=b.sum()
+    sky_mean=b@means
+    sky_var=(b*b)@var
+    out.update(status="LINEAR_NATIVE_BLOCK_OPERATOR_DIAGNOSTIC_ONLY",
+        sky_mean_nMgy_pix=sky_mean.tolist(),sky_formal_variance=sky_var.tolist(),
+        active_tile_ids=ids.tolist(),sky_influence=b.tolist(),
+        nominal_tile_xy_arcsec=(xy*scale).tolist())
+    for side in (1,2,4,8):
+        candidates={}
+        for i in np.flatnonzero(~sky):
+            candidates.setdefault(tuple(ids[i]//side),[]).append(int(i))
+        groups=[v for _,v in sorted(candidates.items()) if len(v)==side**2]
+        c=np.zeros((len(groups),len(active)))
+        for j,g in enumerate(groups):
+            c[j,g]=n[g]
+        total=c.sum(axis=1)
+        if not len(groups):
+            out["groups"][str(side)]=dict(n_groups=0,rows=[])
+            continue
+        L=correction_influence(c,total[:,None],np.zeros(len(groups)),b[None,:],
+                               np.zeros(len(active)),training_tiles=sky)
+        np.testing.assert_allclose(L.sum(axis=1),0.,rtol=0,atol=1e-8)
+        raw=c@means
+        corrected=L@means
+        formal=(c*c)@var
+        propagated=[]
+        for j in range(2):
+            q=-total[:,None]*b[None,:]
+            v=independent_ivar_covariance(formal[:,j],q,np.where(sky,var[:,j],0.))
+            np.testing.assert_allclose(v,np.diag(formal[:,j])+np.outer(total,total)*sky_var[j],
+                                       rtol=1e-10,atol=1e-12)
+            propagated.append(np.diag(v))
+        out["groups"][str(side)]=dict(n_groups=len(groups),rows=[
+            dict(tile_ids=ids[g].tolist(),n_pixels=int(total[i]),raw_nMgy=raw[i].tolist(),
+                 corrected_nMgy=corrected[i].tolist(),formal_variance=formal[i].tolist(),
+                 formal_plus_sky_variance=[float(v[i]) for v in propagated])
+            for i,g in enumerate(groups)])
+    return out
+
+
+def native_block_self_test():
+    yy,xx=np.mgrid[0:512,0:512]
+    center=(255.5,255.5)
+    scale=.5
+    sep=np.hypot(xx-center[0],yy-center[1])*scale
+    mask=np.ones(xx.shape,dtype=bool)
+    mask[240:245,240:245]=False
+    rng=np.random.default_rng(42)
+    images={b:rng.normal(size=xx.shape) for b in ("g","r")}
+    ivars={b:np.full(xx.shape,v) for b,v in (("g",4.),("r",9.))}
+    a=native_covariance_blocks(images,ivars,mask,sep,xx,yy,scale,center)
+    b=native_covariance_blocks({k:v+5. for k,v in images.items()},ivars,
+                               mask,sep,xx,yy,scale,center)
+    if a["status"]!="LINEAR_NATIVE_BLOCK_OPERATOR_DIAGNOSTIC_ONLY":
+        raise RuntimeError("Synthetic operator blocked")
+    if not any(t["eligible"] and t["n_pixels"]<1024 for t in a["tiles"]):
+        raise RuntimeError("Synthetic missing-pixel test absent")
+    for k in a["groups"]:
+        np.testing.assert_allclose([r["corrected_nMgy"] for r in a["groups"][k]["rows"]],
+                                   [r["corrected_nMgy"] for r in b["groups"][k]["rows"]],atol=1e-8)
+    blocked=native_covariance_blocks(images,ivars,np.zeros_like(mask),sep,xx,yy,scale,center)
+    if blocked["status"]!="BLOCKED_SKY_OR_TEST_SUPPORT":
+        raise RuntimeError("Synthetic empty support not blocked")
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
         p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--weight-report",type=Path,required=True)
+    p.add_argument("--noise-report",type=Path,help="Frozen T10a controls")
+    p.add_argument("--source-contrast-report",type=Path,help="CORE-05c1 frozen CORE-05b")
     a=p.parse_args()
+    native_blocks=a.source_contrast_report is not None
+    if native_blocks!=(a.noise_report is not None):
+        raise ValueError("Both CORE-05c1 parents required")
     root=a.directory.resolve(strict=True)
     paths={k:getattr(a,k+"_report") for k in ("download","scene","aperture","moffat","geometry","target")}
     hashes={k:sha(v) for k,v in paths.items()}
@@ -54,6 +182,26 @@ def main():
         or not weight["baseline_replay_pass"] or weight["baseline_replay_fits"]!=216
         or weight["git_commit"]!="f9acbb6b06292b5658902d56a97eea39c1a86504"):
         raise ValueError("Unexpected T02a lineage")
+    if native_blocks:
+        from validate_bk5n_noise_transfer import verify_replay
+        noise_sha="cc9d976fe84f4ac90e2f6a22422a29de50fa8eec1c1a024a11a0ecae98c8fe76"
+        contrast_sha="0ea9bd2366ebdeb69c5fa4139f64002ea30325dc0f5e843edd7a5b630d5ed120"
+        if sha(a.noise_report)!=noise_sha or sha(a.source_contrast_report)!=contrast_sha:
+            raise ValueError("Frozen CORE-05c1 parent hash differs")
+        old_noise=read(a.noise_report,"noise-controls.json")
+        contrast=read(a.source_contrast_report,"noise-transfer.json")
+        if (old_noise["parent_sha256"]!=dict(hashes,weight=weight_sha) or
+                old_noise["science_adopted"] or old_noise["covariance_calibrated"] or
+                old_noise["git_dirty"] or not old_noise["originals_unchanged"] or
+                contrast["parent_sha256"]["weight"]!=weight_sha or
+                contrast["parent_sha256"]["noise"]!=noise_sha or
+                contrast["git_commit"]!="20c4fcdf852f034a0b8b6b26f5407ba40a6f3b2b" or
+                not contrast["core05a_replay_pass"] or contrast["science_adopted"] or
+                contrast["covariance_calibrated"]):
+            raise ValueError("Unexpected CORE-05c1 lineage")
+        old_sites={(t["brick"],*t["center_xy_pix"]):t for t in old_noise["sites"]}
+        if len(old_sites)!=9:
+            raise ValueError("Frozen noise site census differs")
     ap=read(a.aperture_report,"aperture-report.json")
     ps=read(a.moffat_report,"psf0-report.json")
     prior=read(a.target_report,"spatial-target.json")
@@ -120,6 +268,10 @@ def main():
         sky_policy="Uninjected annulus 95-120 arcsec, frozen tile_sky gate. Test disks within 90 arcsec; no fitted sky using test pixels.",
         depth_policy="Signed sums and formal diagonal variance only. Fully safe and >=80% safe cohorts separately; no extrapolation to full area. No calibrated covariance or upper limits.",
         radii_arcsec=radii, sites=[], skipped_positions=[dict(brick=t["brick"],center_xy_pix=t["center_xy_pix"],status=t["status"]) for t in weight["positions"] if t["status"]!="EVALUATED_NOT_ADOPTED"])
+    if native_blocks:
+        out["native_block_self_test_pass"]=native_block_self_test()
+        out["parent_sha256"].update(noise=noise_sha,source_contrast=contrast_sha)
+        out["native_block_policy"]="CORE-05c1: fixed 32px full geometric tiles; >=80% common gr safe coverage. Disjoint sky/test, pixel-weighted constant sky alternative. Exact linear formal IVAR plus shared sky term; no correlated noise calibration or selection. Complete 1/2/4/8-side tile groups only; no imputation. Spatial hypotheses deferred."
     for brick in BRICKS:
         frames={b:frame_for(brick,b) for b in BANDS}
         g=frames["g"];w=g.wcs
@@ -166,6 +318,20 @@ def main():
                     entry=dict(bands=bands,safe_sha256=native_boolean_mask_sha256(safe),
                         sky_sha256=native_boolean_mask_sha256(sky),sky=skyfit,scales={})
                     rec["scenarios"][f"{group}:{int(k)}"]=entry
+                    if native_blocks:
+                        archived=old_sites[(brick,cx,cy)]
+                        for field in ("native_grid","pixel_area_arcsec2"):
+                            verify_replay(archived[field],clean(rec[field]))
+                        prev=archived["scenarios"][f"{group}:{int(k)}"]
+                        for field in ("bands","safe_sha256","sky_sha256","sky"):
+                            verify_replay(prev[field],clean(entry[field]))
+                        entry["scales"]=prev["scales"]
+                        if group=="gr":
+                            entry["native_covariance_blocks"]=native_covariance_blocks(
+                                images,ivars,safe,sep,xx,yy,scale,(cx,cy))
+                            q=entry["native_covariance_blocks"]
+                            print(brick,cx,cy,k,q["status"],q["n_test"],q["n_sky"],flush=True)
+                        continue
                     for radius in radii:
                         rp=radius/scale;pad=int(np.ceil(rp));step=2*pad+1
                         dy,dx=np.mgrid[-pad:pad+1,-pad:pad+1]
@@ -202,7 +368,8 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    dest=root/f"benchmark-bk5n-noise-controls-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    prefix="core-05c1-native-blocks" if native_blocks else "benchmark-bk5n-noise-controls"
+    dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("noise-controls.json",json.dumps(clean(out),indent=2,allow_nan=False))
