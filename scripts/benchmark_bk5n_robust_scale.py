@@ -1251,7 +1251,68 @@ def recovery13c_self_test():
     return True
 
 
-def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False):
+RECOVERY13C_SHA="35ca5e5bc246d7b47ee9b041a975af9dfa0b79eadad745b7a43947108e27d497"
+
+
+def recovery13d_mask_stress(ring,geom,keep,fine,partition,area,background,sky,compact,truth,model,corrected,true_cum,baseline):
+    """Fixed-scene source-neighborhood intervention; no causal sky attribution."""
+    from scipy.ndimage import distance_transform_edt
+    nr=len(true_cum)
+    distance=distance_transform_edt(~partition,sampling=np.sqrt(area)) if partition.any() else np.full(geom.shape,np.inf)
+    field=background-np.asarray(sky)
+    def sums(image,mask):
+        return np.column_stack([np.bincount(ring[mask],weights=image[...,j][mask],minlength=nr) for j in range(2)])
+    def counts(mask):
+        return np.bincount(ring[mask],minlength=nr)
+    strata={"protected_core":keep&fine,"near_0_2":keep&~fine&(distance<=2.),
+            "near_2_5":keep&~fine&(distance>2.)&(distance<=5.),"far_gt5":keep&~fine&(distance>5.)}
+    stratum={k:dict(ring_count=counts(m),field_ring_nMgy=sums(field,m),
+                   absolute_field_ring_nMgy=sums(abs(field),m)) for k,m in strata.items()}
+    np.testing.assert_array_equal(sum(v["ring_count"] for v in stratum.values()),counts(keep))
+    np.testing.assert_allclose(sum(v["field_ring_nMgy"] for v in stratum.values()),sums(field,keep),atol=1e-8,rtol=1e-10)
+    base=np.cumsum(sums(corrected,keep)+sums(model,geom&~keep),axis=0)
+    np.testing.assert_allclose(base,baseline,atol=1e-8,rtol=1e-10)
+    out=dict(strata=stratum,baseline_ring_count=counts(keep),geometric_ring_count=counts(geom),candidates={})
+    for width in (2.,5.):
+        removed=keep&~fine&(distance<=width)
+        retain=keep&~removed
+        cov=counts(retain)/np.maximum(counts(geom),1)
+        alt=np.cumsum(sums(corrected,retain)+sums(model,geom&~retain),axis=0)
+        terms=dict(removed_field_nMgy=-np.cumsum(sums(field,removed),axis=0),
+                   removed_compact_nMgy=-np.cumsum(sums(compact,removed),axis=0),
+                   new_model_error_nMgy=np.cumsum(sums(model-truth,removed),axis=0))
+        delta=sum(terms.values())
+        np.testing.assert_allclose(alt-base,delta,atol=1e-8,rtol=1e-10)
+        ok=bool(np.all(cov[counts(geom)>0]>=.30))
+        out["candidates"][str(width)]=dict(status="DIAGNOSTIC_NOT_ADOPTED" if ok else "BLOCKED_RING_SUPPORT",
+            removed_ring_count=counts(removed),retained_ring_count=counts(retain),ring_coverage=cov,
+            retained_sha256=native_boolean_mask_sha256(retain),delta_nMgy=delta,terms=terms,
+            restored_cumulative_nMgy=alt,
+            finite_aperture_scores={str(cut):recovery13_score(alt[i],true_cum[i]) for i,cut in ((6,60.),(7,75.))} if ok else {})
+    return out
+
+
+def recovery13d_self_test():
+    yy,xx=np.indices((33,33));ring=np.minimum(np.maximum(abs(xx-16),abs(yy-16))//2,7)
+    geom=np.ones_like(ring,bool);fine=(ring==0)
+    partition=(xx==24)&(yy==16);keep=geom&~partition
+    truth=np.stack((np.ones_like(xx,dtype=float),2.*np.ones_like(xx)),axis=-1)
+    model=truth.copy();sky=np.array([.1,.2])
+    background=np.broadcast_to(sky,truth.shape).copy()
+    background[16,25]+=[3.,4.]
+    compact=np.zeros_like(truth);corrected=truth+background-sky
+    def cum(v):
+        return np.cumsum(np.column_stack([np.bincount(ring.ravel(),weights=v[...,j].ravel(),minlength=8) for j in range(2)]),axis=0)
+    base=corrected.copy();base[~keep]=model[~keep]
+    out=recovery13d_mask_stress(ring,geom,keep,fine,partition,1.,background,sky,compact,truth,model,corrected,cum(truth),cum(base))
+    for v in out["candidates"].values():
+        assert v["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+        np.testing.assert_allclose(v["delta_nMgy"][-1],[-3.,-4.],atol=1e-10)
+        assert v["finite_aperture_scores"]["75.0"]["flux_color_pass"]
+    return True
+
+
+def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False):
     from benchmark_bk5n_joint_scene import (group_mean,joint_sky_fit,restoration_geometry,
         recovery_ring_sum,restore_aperture,restoration_weights,native_geometry_adjoint,
         radialize_adjoint,growth_curve_gls,TOTAL_EDGES)
@@ -1356,9 +1417,14 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
             compact_model=comp*np.asarray(fit["compact_flux_nMgy"])
             ext_data=np.column_stack([group_mean((values-model-compact_model)[...,j],sg,sc) for j in range(2)])
             ext_sigma=np.sqrt(sv+noise[None,:]**2)
-            sky_test=recovery13c_sky(S,ext_data,ext_sigma,quadrants,hull)
-            rec["external_sky_test"]=sky_test
             rec["external_sky_inputs"]=dict(design=S,residual_before_sky=ext_data,sigma=ext_sigma,quadrants=quadrants)
+            if mask_test:
+                for key,vv in rec["external_sky_inputs"].items():
+                    np.testing.assert_allclose(vv,prior_row["external_sky_inputs"][key],rtol=1e-10,atol=1e-12)
+                sky_test=prior_row["external_sky_test"]
+            else:
+                sky_test=recovery13c_sky(S,ext_data,ext_sigma,quadrants,hull)
+            rec["external_sky_test"]=sky_test
             D=np.stack((np.ones_like(e),e/100.,n/100.),axis=-1)
             old_sky=np.asarray(fit["sky_coefficients_nMgy_pix"])[:,0]
         for method,v in restored["methods"].items():
@@ -1409,7 +1475,23 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
                             residual_field_nMgy=residual,
                             finite_aperture_scores={str(cut):recovery13_score(alt[i],np.cumsum(true_ring,axis=0)[i])
                                                     for i,cut in ((6,60.),(7,75.))})
+            if mask_test:
+                for name,ss in score["external_sky_apertures"].items():
+                    prev=old["external_sky_apertures"][name]
+                    if ss["status"]!=prev["status"]:raise ValueError("RECOVERY-13c status differs")
+                    if ss["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                        for key in ("delta_sky_flux_nMgy","restored_cumulative_nMgy","residual_field_nMgy"):
+                            np.testing.assert_allclose(ss[key],prev[key],rtol=1e-10,atol=1e-8)
             rec["restoration_scores"][method]=score
+        if mask_test:
+            rec["catalogue_mask_stress"]=recovery13d_mask_stress(
+                ring,geom,keep,fine,partition,area,np.stack(backgrounds,axis=-1),
+                np.asarray(fit["sky_coefficients_nMgy_pix"])[:,0],
+                comp*(amps-np.asarray(fit["compact_flux_nMgy"])),truth["signal"],model,corrected,
+                np.cumsum(true_ring,axis=0),rec["restoration_scores"]["model"]["restored_cumulative_nMgy"])
+            np.testing.assert_allclose(np.cumsum(sum(
+                v["field_ring_nMgy"] for v in rec["catalogue_mask_stress"]["strata"].values()),axis=0),
+                rec["restoration_scores"]["model"]["error_decomposition"]["residual_field_nMgy"],rtol=1e-10,atol=1e-8)
         print("RECOVERY-13a",label,rec["status"],flush=True)
     return result
 
@@ -1441,12 +1523,15 @@ def main():
     p.add_argument("--asymptotic-report",type=Path,help="RECOVERY-13a frozen TOTAL-10f")
     p.add_argument("--recovery13a-report",type=Path,help="RECOVERY-13b: frozen fit replay and error decomposition")
     p.add_argument("--recovery13b-report",type=Path,help="RECOVERY-13c: external sky spatial holdout and fixed-aperture sensitivity")
+    p.add_argument("--recovery13c-report",type=Path,help="RECOVERY-13d: frozen catalogue-neighborhood mask stress")
     a=p.parse_args()
     recovery13=a.z_diagnostic_report is not None
+    recovery13d=a.recovery13c_report is not None
     recovery13c=a.recovery13b_report is not None
     recovery13b=a.recovery13a_report is not None
     if recovery13b and not recovery13:p.error("RECOVERY-13b requires RECOVERY-13a inputs")
     if recovery13c and not recovery13b:p.error("RECOVERY-13c requires both RECOVERY-13a and 13b receipts")
+    if recovery13d and not recovery13c:p.error("RECOVERY-13d requires RECOVERY-13a/b/c receipts")
     if recovery13!=(a.asymptotic_report is not None):
         p.error("RECOVERY-13a requires both frozen z and asymptotic receipts")
     if recovery13 and any(v is not None for v in (a.robust_scale_report,a.recovery_error_report,a.scene_contrast_report,
@@ -1698,6 +1783,20 @@ def main():
         out["parent_sha256"]["recovery13b"]=RECOVERY13B_SHA
         out.update(recovery13c_self_test_pass=recovery13c_self_test(),recovery13c_policy=
             "External-only robust constant/plane on archived fitted scene residual, four leave-quadrant-out predictions, fixed scene/masks/donors/fallback. Plane requires full target hull. No truth in candidate fitting or holdout; no automatic selection, no scene or GLS refits, no covariance calibration, no adoption.")
+    if recovery13d:
+        if sha(a.recovery13c_report)!=RECOVERY13C_SHA:raise ValueError("Frozen RECOVERY-13c receipt differs")
+        oldc=read(a.recovery13c_report,"robust-scale.json")
+        if (oldc["git_commit"]!="0f75a94d00e8bbb2032cf923a1bd591d2068538e" or oldc["git_dirty"]
+            or oldc["science_adopted"] or oldc["covariance_calibrated"] or oldc["independent_validation"]
+            or not oldc["originals_unchanged"] or not oldc["recovery13b_archived_fit_replay_pass"]
+            or not oldc["recovery13c_self_test_pass"] or oldc["parent_sha256"]!=out["parent_sha256"]
+            or oldc["recovery13c_sky_test_count"]!=26):
+            raise ValueError("Unexpected RECOVERY-13c receipt")
+        sites13={(v["brick"],*v["center_xy_pix"]):v for v in oldc["positions"]}
+        if len(sites13)!=18:raise ValueError("Unexpected RECOVERY-13c site census")
+        out["parent_sha256"]["recovery13c"]=RECOVERY13C_SHA
+        out.update(recovery13d_self_test_pass=recovery13d_self_test(),recovery13d_policy=
+            "Fixed scene and sky, original model-only missing-pixel estimator, catalogue partition dilated by 2 and 5 arcsec using local sqrt(pixel area) metric. Protected core unchanged; no truth or residual selection. Four distance/core strata, signed field sums and counts. Minimum retained 30 percent per geometric ring, no GLS or sky refits; exact replacement error attribution. Not causal contamination identification, optimal masking, calibrated uncertainty or adoption.")
     if scene:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
         out["scene_strata_self_test_pass"]=scene_strata_self_test()
@@ -1800,7 +1899,7 @@ def main():
                         for key in ("support_sha256","partition_sha256","sky_sha256","native_grid"):
                             if t[key]!=prior13[key]:raise ValueError("RECOVERY-13a site replay differs: "+key)
                     t["recovery13"]=recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,
-                        replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c)
+                        replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c,mask_test=recovery13d)
                     t["status"]="EVALUATED_NOT_ADOPTED"
                     continue
                 if knots and not sky_recovery:
@@ -2002,6 +2101,15 @@ def main():
                        recovery13c_status_counts={name:{k:sum(v["models"][name]["status"]==k for v in tests)
                        for k in sorted({v["models"][name]["status"] for v in tests})}
                        for name in ("constant","plane")})
+        if recovery13d:
+            if out["recovery13c_status_counts"]!=oldc["recovery13c_status_counts"]:raise ValueError("RECOVERY-13c census differs")
+            stress=[v["catalogue_mask_stress"] for v in rows if "catalogue_mask_stress" in v]
+            if len(stress)!=26:raise ValueError("RECOVERY-13d stress census differs")
+            candidates=[v for x in stress for v in x["candidates"].values()]
+            if len(candidates)!=52:raise ValueError("RECOVERY-13d candidate census differs")
+            out.update(recovery13d_stress_count=len(stress),recovery13d_candidate_count=len(candidates),
+                       recovery13d_status_counts={k:sum(v["status"]==k for v in candidates)
+                       for k in sorted({v["status"] for v in candidates})})
     elif geometry_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
@@ -2069,7 +2177,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
