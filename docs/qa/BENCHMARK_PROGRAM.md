@@ -18,9 +18,9 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [RECOVERY-13e COMPLETE_WITH_LIMITATIONS / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–e COMPLETE_WITH_LIMITATIONS / RECOVERY-13f PROPOSED / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
-| DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | NOT RUN |
+| DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
 | DB06 | NGC 4163 | 183.037083 | 36.169444 | development | NGC4214_region | outer_component | NOT RUN |
 | DB07 | NGC 4190 | 183.435833 | 36.633333 | development | NGC4214_region | outer_component | NOT RUN |
@@ -119,3 +119,8 @@ See [development checkpoint and priority gates](DEVELOPMENT_CHECKPOINT_20261201.
 ## 2026-12-02 — RECOVERY-13e diagnostic closeout
 
 See checkpoint section 53 for the verified receipt and paired GLS comparisons. DB02 tuning paused: no additional experiments on the same nine positions solely to optimize scores. Full uncertainty calibration, upstream transfer, PSF and science adoption remain HOLD/OPEN; no generic default promoted. DB03 remains deferred, DB14–24 reserved. DB04 KDG 90 is proposed as the next distinct development-field preflight, discovery-only pending user execution and explicit authorization of FITS acquisition. No changes to sample or split, no new branch, no main merge. Generic extraction remains pending transfer evidence.
+
+
+## 2026-12-02 — researcher correction: BK5N remains active
+
+Checkpoint section 54 supersedes the proposed DB02 closeout and DB04 transfer above. RECOVERY-13a–e diagnostic results are retained; stop redundant tuning on the same nine sites, not the BK5N development programme. Complete remaining conditional covariance, PSF, scene/sky, fractional photometry, native CCD/upstream transfer, recovery and generic production-core work on BK5N, with explicit blockers and unchanged scientific gates. DB03 and DB04 deferred; no next-object discovery/acquisition or reserved holdout evaluation until researcher authorization. Proposed next increment RECOVERY-13f, not yet implemented. Independent-field validation remains deferred and cannot be claimed from BK5N alone. No numerical changes, new branch, new file or merge.
