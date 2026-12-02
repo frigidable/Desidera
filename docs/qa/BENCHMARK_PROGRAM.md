@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–h COMPLETE_WITH_LIMITATIONS / RECOVERY-13i READY / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–i COMPLETE_WITH_LIMITATIONS / RECOVERY-13j READY / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -133,3 +133,6 @@ RECOVERY-13g executed (195/200 GLS admissible); no calibrated coherent hypothesi
 
 
 RECOVERY-13h executed (195/195 previously admissible GLS responses passed); fixed-geometry versus full exact-curvature SD changes typically below 1 percent. RECOVERY-13i fixed-donor alternative covariance and finite donor-switch diagnostic ready for local validation, checkpoint section 58. BK5N remains active; no other object or holdout acquisition authorized.
+
+
+RECOVERY-13i executed (75 fixed-donor responses, 300 aperture/geometry covariance cases, 200 finite geometry stresses); donor-switch effects small on integrated 75 arcsec flux for tested perturbations. RECOVERY-13j finite profiled active-set perturbation refits ready for local validation, checkpoint section 59. No calibrated covariance or science adoption. BK5N remains active; no other object or holdout acquisition authorized.
