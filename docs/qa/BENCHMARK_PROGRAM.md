@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–f COMPLETE_WITH_LIMITATIONS / RECOVERY-13g READY / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–g COMPLETE_WITH_LIMITATIONS / RECOVERY-13h READY / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -127,3 +127,6 @@ Checkpoint section 54 supersedes the proposed DB02 closeout and DB04 transfer ab
 
 
 RECOVERY-13f conditional white response diagnostic executed (25/26 admissible); RECOVERY-13g coherent group stress and fixed-geometry GLS ready for local validation, see checkpoint section 56. BK5N remains active; no other object or holdout acquisition authorized.
+
+
+RECOVERY-13g executed (195/200 GLS admissible); no calibrated coherent hypothesis or improved total accuracy demonstrated. RECOVERY-13h shared aperture/geometry covariance and exact-curvature GLS sensitivity ready for local validation, checkpoint section 57. BK5N remains active; no other object or holdout acquisition authorized.
