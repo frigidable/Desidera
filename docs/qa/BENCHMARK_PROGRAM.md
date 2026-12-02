@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / T05j COMPLETE DIAGNOSTIC / CORE-01 NEXT / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [RECOVERY-13e COMPLETE_WITH_LIMITATIONS / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -114,3 +114,8 @@ DB02 reopened for observation-level investigation; DB03 deferred at user's reque
 ## 2026-12-01 — consolidated development checkpoint
 
 See [development checkpoint and priority gates](DEVELOPMENT_CHECKPOINT_20261201.md), recorded after T05j. Pause the object-specific experimental sequence; BK5N remains active as the first real-data test for generic core increments. T05j relative-scale diagnostic completed, not calibrated; four individual exposures read, nine of twelve CP archive products byte-verified, three DQ masks forensic only. No scientific adoption or accuracy pass. CORE-01 proposed as the next bounded implementation increment; DB03 deferred and all 11 holdouts reserved. No new acquisition, branch, issue closure or main merge. Historical status records above remain evidence of their own dates.
+
+
+## 2026-12-02 — RECOVERY-13e diagnostic closeout
+
+See checkpoint section 53 for the verified receipt and paired GLS comparisons. DB02 tuning paused: no additional experiments on the same nine positions solely to optimize scores. Full uncertainty calibration, upstream transfer, PSF and science adoption remain HOLD/OPEN; no generic default promoted. DB03 remains deferred, DB14–24 reserved. DB04 KDG 90 is proposed as the next distinct development-field preflight, discovery-only pending user execution and explicit authorization of FITS acquisition. No changes to sample or split, no new branch, no main merge. Generic extraction remains pending transfer evidence.
