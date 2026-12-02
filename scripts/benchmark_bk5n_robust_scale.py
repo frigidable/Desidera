@@ -1091,6 +1091,191 @@ def geom_recovery_self_test():
     return True
 
 
+# RECOVERY-13a: fresh truth shapes on the nine previously screened native
+# sites. This is a joint-engineering test, NOT blind field validation.
+Z12_SHA="4f7ed1c82d0367a921d94dfc64781d1f3ff3d7fe2103e6ca97c0d735a59ef3e9"
+TOTAL13_PARENT_SHA="82e303ff375228c8e91a6bde8de4f5e17a6f17a9cb681ac8070b8b76ab50cd41"
+RECOVERY13_CASES=("shifted_sersic","band_gradient","asymmetric_envelope")
+
+
+def recovery13_groups(keep,xx,yy,ivar,e,n,kernels,area,*,fine=None,partition=None):
+    from benchmark_bk5n_joint_scene import make_groups,group_mean,native_geometry_adjoint
+    if fine is None:
+        # External sky: full native 64-pixel groups with >=50% occupancy.
+        ids,inv=np.unique(np.column_stack((xx[keep]//TILE,yy[keep]//TILE)),axis=0,return_inverse=True)
+        cc=np.bincount(inv)
+        selected=cc[inv]>=.5*TILE*TILE
+        m=keep.copy();m[keep]=selected
+        keys,groups,counts=make_groups(m,np.zeros_like(m),np.zeros_like(m),(int(xx[0,0]),int(yy[0,0])))
+    else:
+        keys,groups,counts=make_groups(keep,fine,partition,(int(xx[0,0]),int(yy[0,0])))
+    m=groups>=0
+    if len(counts)<12:
+        return None
+    variance=np.column_stack([np.bincount(groups[m],weights=1./v[m],minlength=len(counts))/counts**2 for v in ivar])
+    X=np.column_stack((np.ones(len(counts)),group_mean(e,groups,counts)/100.,group_mean(n,groups,counts)/100.))
+    ops=[native_geometry_adjoint(groups,counts,kernels[b],e,n) for b in FIT_BANDS]
+    return keys,groups,counts,variance,X,ops
+
+
+def recovery13_truth(label,e,n,node,area,kernels):
+    # Independent direct analytic sampling, not the fitting interpolation.
+    g=np.asarray(node,float)+np.array([2.5,-3.,-.06,17.])
+    if label=="band_gradient":
+        g=np.asarray(node,float)+np.array([-3.5,2.,.06,-13.])
+    if label=="asymmetric_envelope":
+        g=np.asarray(node,float)+np.array([4.,3.,-.08,23.])
+    shapes={"shifted_sersic":([21.,24.],[.82,.73],[17.2,16.55]),
+            "band_gradient":([33.,25.],[1.12,.62],[17.7,16.9]),
+            "asymmetric_envelope":([23.,28.],[.65,.85],[17.4,16.65])}
+    re,ind,mag=shapes[label];F=10**((22.5-np.array(mag))/2.5)
+    rr,_=ellipse(e,n,g)
+    # Odd angular modulation integrates to zero on every complete ellipse.
+    pa=np.deg2rad(g[3]);u=(e-g[0])*np.sin(pa)+(n-g[1])*np.cos(pa)
+    v=((e-g[0])*np.cos(pa)-(n-g[1])*np.sin(pa))/g[2]
+    theta=np.arctan2(v,u)
+    intrinsic=[]
+    outer=np.array([.18,.10]) if label=="asymmetric_envelope" else np.zeros(2)
+    for j in range(2):
+        p=[F[j]*(1-outer[j])/total(1.,re[j],ind[j],g[2],area),re[j],ind[j]]
+        model=sersic_intensity(rr,*p)
+        if label=="asymmetric_envelope":
+            model=model*(1.+[.30,.18][j]*np.cos(theta-.7))
+            model+=sersic_intensity(rr,F[j]*outer[j]/total(1.,52.,1.,g[2],area),52.,1.)
+        intrinsic.append(model)
+    signal=np.stack([fftconvolve(v,kernels[b],mode="same") for v,b in zip(intrinsic,FIT_BANDS)],axis=-1)
+    return dict(geometry=g,total_flux=F,inner_re=re,inner_n=ind,outer_fraction=outer,signal=signal)
+
+
+def recovery13_score(estimate,truth):
+    estimate=np.asarray(estimate,float);truth=np.asarray(truth,float)
+    if not np.isfinite(estimate).all() or not np.isfinite(truth).all() or np.any(truth<=0):
+        raise ValueError("Invalid recovery score")
+    dm=-2.5*np.log10(estimate/truth) if np.all(estimate>0) else None
+    return dict(estimate_nMgy=estimate,truth_nMgy=truth,relative_error=estimate/truth-1.,
+                delta_mag=dm,delta_color_gr=float(dm[0]-dm[1]) if dm is not None else None,
+                flux_color_pass=bool(dm is not None and np.all(abs(dm)<=.10) and abs(dm[0]-dm[1])<=.05))
+
+
+def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise):
+    from benchmark_bk5n_joint_scene import (group_mean,joint_sky_fit,restoration_geometry,
+        recovery_ring_sum,restore_aperture,restoration_weights,native_geometry_adjoint,
+        radialize_adjoint,growth_curve_gls,TOTAL_EDGES)
+    from scipy.spatial import Delaunay,QhullError
+    rad,_=ellipse(e,n,node);geom=rad<75.
+    if not np.array_equal(use,base&geom) or np.any(use&sky):
+        raise ValueError("Unexpected frozen recovery support")
+    if np.any(geom[[0,-1]]) or np.any(geom[:,[0,-1]]):
+        raise ValueError("Clipped injection aperture")
+    # Compact nuisance position supplied by an external-position oracle only.
+    # No truth amplitude, geometry, Sersic index or total flux in fit starts.
+    point=np.zeros_like(e)
+    point.ravel()[np.argmin((e-2.)**2+(n+2.)**2)]=1.
+    comp=np.stack([fftconvolve(point,kernels[b],mode="same") for b in FIT_BANDS],axis=-1)
+    amps=np.array([3.,5.])
+    ext=recovery13_groups(sky,xx,yy,ivars,e,n,kernels,area)
+    if ext is None:
+        return {k:dict(status="BLOCKED_EXTERNAL_SKY_SUPPORT") for k in RECOVERY13_CASES}
+    _,sg,sc,sv,S,sops=ext
+    try:
+        hull=bool(np.all(Delaunay(S[:,1:]).find_simplex(np.column_stack((e[use],n[use]))/100.)>=0))
+    except QhullError:
+        hull=False
+    quadrants=(S[:,1]>=0).astype(int)+2*(S[:,2]>=0).astype(int)
+    # Common finite-aperture truth on the original nominal ellipse;
+    # neither truth nor fitted geometry changes aperture membership.
+    result={}
+    for label in RECOVERY13_CASES:
+        truth=recovery13_truth(label,e,n,node,area,kernels)
+        # One predeclared extra occultation for the asymmetric case.
+        occult=(np.hypot(e-20.,n-15.)<12.) if label=="asymmetric_envelope" else np.zeros_like(use)
+        train=use&~occult
+        fine=np.hypot(e,n)<10.
+        tg=recovery13_groups(train,xx,yy,ivars,e,n,kernels,area,fine=fine,partition=partition)
+        if tg is None:
+            result[label]=dict(status="BLOCKED_TARGET_SUPPORT");continue
+        keys,groups,counts,var,X,ops=tg
+        profile=(keys[:,0]==1)&(keys[:,3]==1)
+        core=keys[:,0]==0
+        # Coadd images already include real noise and source residuals.
+        # Injection leaves IVAR/catalogue frozen; no new source Poisson noise.
+        values=np.stack(backgrounds,axis=-1)+truth["signal"]+comp*amps
+        data=np.column_stack([group_mean(values[...,j],groups,counts) for j in range(2)])
+        templates=np.column_stack([group_mean(comp[...,j],groups,counts) for j in range(2)])
+        if not np.all(np.any(templates>1e-10,axis=0)):
+            result[label]=dict(status="BLOCKED_COMPACT_SUPPORT");continue
+        external={b:dict(data=group_mean(values[...,j],sg,sc),variance=sv[:,j],
+                         design=S,quadrant=quadrants,full_target_hull=hull,
+                         geometry_operators=[sops[j]]) for j,b in enumerate(FIT_BANDS)}
+        fit=joint_sky_fit(data,np.sqrt(var+noise[None,:]**2),None,None,templates,
+            np.array([[.015,45.,1.],[.028,45.,1.]]),counts,core,node,area,X,
+            external,noise,"constant",profile,geometry_operators=ops)
+        rec=dict(status=fit["status"],fit=fit,truth={k:v for k,v in truth.items() if k!="signal"},
+                 truth_compact_flux_nMgy=amps,n_training_pixels=int(train.sum()),
+                 n_training_groups=len(counts),n_sky_groups=len(sc),sky_hull=hull,
+                 training_sha256=native_boolean_mask_sha256(train),n_extra_occulted=int((use&occult).sum()))
+        result[label]=rec
+        if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":continue
+        g=np.asarray(fit["geometry_node"]);p=np.asarray(fit["parameters"]);rr,_=ellipse(e,n,g)
+        nodes=np.arange(0,np.ceil(rr.max()*4)/4+.251,.25)
+        model=np.stack([fftconvolve(np.interp(rr,nodes,sersic_intensity(nodes,*p[j])),kernels[b],mode="same")
+                        for j,b in enumerate(FIT_BANDS)],axis=-1)
+        np.testing.assert_allclose(np.column_stack([group_mean(model[...,j],groups,counts) for j in range(2)]),
+                                   fit["target_galaxy_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+        corrected=values-np.asarray(fit["sky_coefficients_nMgy_pix"])[:,0]-comp*fit["compact_flux_nMgy"]
+        # The profiled positive nuisance is a loss device, not physical flux.
+        # Never subtract its group mean as a source model.
+        keep=train&~(partition&~fine)
+        geometry=restoration_geometry(rad,e,n,g,area)
+        corrected[~keep]=np.nan
+        archived=dict(corrected_ring_flux_nMgy=recovery_ring_sum(corrected,keep,geometry),
+                      model_diffuse_ring_flux_nMgy=recovery_ring_sum(model,keep,geometry))
+        restored=restore_aperture(geometry,keep,train,corrected,model,archived)
+        true_ring=recovery_ring_sum(truth["signal"],geom,geometry)
+        full_truth=true_ring.sum(axis=0)
+        rec.update(truth_aperture_ring_nMgy=true_ring,scene_total_score=recovery13_score(fit["galaxy_total_nMgy"],truth["total_flux"]),
+                   center_error_arcsec=float(np.linalg.norm(g[:2]-truth["geometry"][:2])),
+                   q_error=float(g[2]-truth["geometry"][2]),pa_error_deg=float((g[3]-truth["geometry"][3]+90)%180-90),
+                   compact_error_nMgy=np.asarray(fit["compact_flux_nMgy"])-amps,restoration_scores={})
+        ring=geometry["ring"];gg=np.full(rad.shape,-1,int);gg[geom]=ring[geom]
+        gc=np.bincount(gg[geom],minlength=8)
+        response=[]
+        for b in FIT_BANDS:
+            nd,R=radialize_adjoint(native_geometry_adjoint(gg,gc,kernels[b],e,n),g)
+            response.append((nd,np.cumsum(R*gc[:,None],axis=0)))
+        start=np.column_stack((fit["galaxy_total_nMgy"],p[:,1:]))
+        for method,v in restored["methods"].items():
+            cum=np.asarray(v["restored_cumulative_flux_nMgy"])
+            L,F=restoration_weights(geometry,keep,method)
+            pred=L@corrected[keep]+np.array([model[m].sum(axis=0) for m in F])
+            np.testing.assert_allclose(pred,cum,rtol=1e-10,atol=1e-9)
+            # Conditional white donor-only covariance, including donor reuse.
+            # Deliberately NOT the full TOTAL-10e joint-fit covariance.
+            C=np.zeros((16,16))
+            for j in range(2):
+                C[j::2,j::2]=(L*(1./ivars[j][keep]))@L.T
+            score=dict(finite_aperture=recovery13_score(cum[-1],full_truth),
+                       restored_cumulative_nMgy=cum,donor_ring_counts=v["donor_ring_counts"],
+                       fallback_ring_counts=v["model_ring_counts"],donor_white_covariance_nMgy2=C,
+                       growth_fits={})
+            for cutoff in (60.,75.):
+                gf=growth_curve_gls(cum,C,response,g[2],area,cutoff,None,start)
+                score["growth_fits"][str(cutoff)]=gf
+                if gf["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                    gf["truth_score"]=recovery13_score(gf["total_flux_nMgy"],truth["total_flux"])
+            rec["restoration_scores"][method]=score
+        print("RECOVERY-13a",label,rec["status"],flush=True)
+    return result
+
+
+def recovery13_self_test():
+    from benchmark_bk5n_joint_scene import geom08c_self_test,total10e_self_test,total10f_self_test
+    assert geom08c_self_test() and total10e_self_test() and total10f_self_test()
+    assert recovery13_score([12.,24.],[12.,24.])["flux_color_pass"]
+    assert not recovery13_score([-1.,24.],[12.,24.])["flux_color_pass"]
+    return True
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
@@ -1106,7 +1291,15 @@ def main():
     p.add_argument("--joint-sky-report",type=Path,help="SKY-07b frozen SKY-07a")
     p.add_argument("--sky-recovery-report",type=Path,help="GEOM-08b frozen SKY-07b")
     p.add_argument("--free-geometry-report",type=Path,help="GEOM-08b frozen GEOM-08a")
+    p.add_argument("--z-diagnostic-report",type=Path,help="RECOVERY-13a frozen CCD-11c; independent z HOLD")
+    p.add_argument("--asymptotic-report",type=Path,help="RECOVERY-13a frozen TOTAL-10f")
     a=p.parse_args()
+    recovery13=a.z_diagnostic_report is not None
+    if recovery13!=(a.asymptotic_report is not None):
+        p.error("RECOVERY-13a requires both frozen z and asymptotic receipts")
+    if recovery13 and any(v is not None for v in (a.robust_scale_report,a.recovery_error_report,a.scene_contrast_report,
+            a.scene_nuisance_report,a.member_knot_report,a.native_knot_report,a.joint_sky_report,a.sky_recovery_report,a.free_geometry_report)):
+        p.error("RECOVERY-13a is a separate mode, not a replay of earlier fitting modes")
     geometry_recovery=a.free_geometry_report is not None
     if geometry_recovery!=(a.sky_recovery_report is not None) or (geometry_recovery and a.joint_sky_report is None):
         raise ValueError("GEOM-08b requires SKY-07a/b and GEOM-08a")
@@ -1311,6 +1504,21 @@ def main():
         sky_annulus_arcsec=[SKY_INNER,SKY_OUTER],target_guard_arcsec=TARGET_GUARD,
         modes=MODES,positions=[],precision_policies=POLICIES,transition_policies=POLICIES,
         robust_policy="Bandwise separable soft-L1: sum 2*(tau/sigma)^2*(sqrt(1+(r/tau)^2)-1), tau=2*conditional_sigma of independently selected transition policy. Near zero precision=1/sigma^2; influence=1/sqrt(1+(r/tau)^2). Coupled joint soft-L1 replays retained as bridge; not equivalent to separable diagonal cells. Conditional loss, no likelihood or covariance calibration.")
+    if recovery13:
+        if sha(a.z_diagnostic_report)!=Z12_SHA or sha(a.asymptotic_report)!=TOTAL13_PARENT_SHA:
+            raise ValueError("Frozen RECOVERY-13a parent differs")
+        z12=json.loads(a.z_diagnostic_report.read_text(encoding="utf-8-sig"))
+        if z12["science_adopted"] or z12["quarantine_used"] or z12["git_dirty"] or not z12["comparison"]["self_test_pass"] or z12["parent_sha256"]["asymptotic"]!=TOTAL13_PARENT_SHA:
+            raise ValueError("Unexpected Z12 parent")
+        t13=read(a.asymptotic_report,"joint-scene.json")
+        if t13["science_adopted"] or t13["covariance_calibrated"] or not t13["total10f_self_test_pass"]:
+            raise ValueError("Unexpected TOTAL-10f parent")
+        if git("rev-parse","HEAD:scripts/benchmark_bk5n_joint_scene.py")!="916a985f89e41038b03dc9306b548036e01ad2c7":
+            raise ValueError("Frozen joint scene helper differs")
+        out["parent_sha256"].update(z12=Z12_SHA,asymptotic=TOTAL13_PARENT_SHA)
+        out.update(recovery13_self_test_pass=recovery13_self_test(),z_status="HOLD_NATIVE_DIFFUSE_PROFILE_ANOMALY",
+                   independent_validation=False,recovery13_cases=RECOVERY13_CASES,
+                   recovery13_policy="Nine pre-screened sites, three new analytic injected g/r truths per site; joint constant sky and free geometry, known compact position and fitted amplitude, positive outer nuisance, frozen masks plus fixed additional occultation for asymmetric envelope. Direct analytic truth samples, same finite core kernels. Three missing-light estimators; conditional donor-only white GLS at 60/75 arcsec, NOT TOTAL-10e full shared fit-data covariance. No detection, deblending, independent fields, calibrated covariance, or photometry adoption. Truth used for simulation and scoring, not fit initialization or shape selection.")
     if scene:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
         out["scene_strata_self_test_pass"]=scene_strata_self_test()
@@ -1407,6 +1615,10 @@ def main():
                 for key in ("support_sha256","partition_sha256","sky_sha256","observed_pixels","partition_pixels","native_grid"):
                     if t[key]!=oldsite[key]:raise ValueError("T02a site replay differs: "+key)
                 print(cx,cy,"occupancy",t["partition_fraction"],flush=True)
+                if recovery13:
+                    t["recovery13"]=recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise)
+                    t["status"]="EVALUATED_NOT_ADOPTED"
+                    continue
                 if knots and not sky_recovery:
                     if knot_sites[(brick,cx,cy)]["status"]!="EVALUATED_NOT_ADOPTED":
                         raise ValueError("Frozen SCENE-06a site differs")
@@ -1580,13 +1792,19 @@ def main():
                 t["status"]="EVALUATED_NOT_ADOPTED"
         del frames,g
     out["position_counts"]={k:sum(t["status"]==k for t in out["positions"]) for k in sorted({t["status"] for t in out["positions"]})}
-    if out["position_counts"]!=previous["position_counts"] or out["baseline_replay_fits"]!=(0 if influence else 432):
+    if out["position_counts"]!=previous["position_counts"] or out["baseline_replay_fits"]!=(0 if influence or recovery13 else 432):
         raise RuntimeError("T02a replay census differs")
     for t in out["positions"]:
         if t["status"]!=oldsites[(t["brick"],*t["center_xy_pix"])]["status"]:raise RuntimeError("T02a site status differs")
     nfits=sum(len(e["fits"]) for t in out["positions"] for c in t["cases"].values() for e in c["estimators"].values())
-    if nfits!=(0 if knots else 288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
-    if geometry_recovery:
+    if nfits!=(0 if knots or recovery13 else 288 if scene else 144 if influence else 1800):raise RuntimeError("Fit census differs")
+    if recovery13:
+        rows=[v for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED" for v in t["recovery13"].values()]
+        if len(rows)!=27:raise ValueError("Recovery13 planned census differs")
+        out.update(n_recovery13_attempts=len(rows),recovery13_status_counts={k:sum(v["status"]==k for v in rows) for k in sorted({v["status"] for v in rows})},
+                   baseline_replay_pass=False,nonlinear_refits_performed=any("fit" in v for v in rows),
+                   masked_flux_reconstructed=any("restoration_scores" in v for v in rows))
+    elif geometry_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
         rows=[f for q in trials for v in q.values() for f in v["fits"].values()]
@@ -1653,7 +1871,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
