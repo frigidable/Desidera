@@ -3252,6 +3252,42 @@ def ccd11b_self_test():
     return True
 
 
+def ccd11_select_row(rows,items,exp):
+    """Resolve one catalogue row by exact exposure/detector/HDU identity."""
+    if set(items)!={"ooi","oow","ood"}:
+        raise ValueError("Incomplete CCD triplet")
+    identities={(str(v["expnum"]),str(v["ccdname"]).strip().upper(),int(v["image_hdu"]))
+                for v in items.values()}
+    if len(identities)!=1:
+        raise ValueError("CCD triplet identities disagree: "+str(sorted(identities)))
+    identity=next(iter(identities))
+    if identity[0]!=str(exp):
+        raise ValueError("Unexpected exposure identity: "+str(identity))
+    matches=[r for r in rows if str(r["expnum"])==identity[0] and r["filter"]=="z"
+             and str(r["ccdname"]).strip().upper()==identity[1] and int(r["image_hdu"])==identity[2]]
+    if len(matches)!=1:
+        raise ValueError("Expected exactly one CCD lineage row for "+str(identity)+"; found "+str(len(matches)))
+    row=matches[0]
+    if int(row["height"])<=0 or int(row["width"])<=0:
+        raise ValueError("Invalid CCD lineage dimensions")
+    return row
+
+
+def ccd11_identity_self_test():
+    first=dict(expnum=77275,filter="z",ccdname="CCD1",image_hdu=1,height=2000,width=4000)
+    wanted=dict(first,ccdname="CCD3",image_hdu=3,height=4000,width=4000)
+    items={role:dict(expnum="77275",ccdname="CCD3",image_hdu=3) for role in ("ooi","oow","ood")}
+    for rows in ([first,wanted],[wanted,first]):
+        assert ccd11_select_row(rows,items,"77275") is wanted
+    for rows,bad in (([first],items),([wanted,wanted],items),([wanted],dict(items,ood=dict(items["ood"],image_hdu=2))),([dict(wanted,filter="r")],items)):
+        try:
+            ccd11_select_row(rows,bad,"77275")
+        except ValueError:
+            continue
+        raise AssertionError("Ambiguous/mismatched identity accepted")
+    return True
+
+
 def ccd11b_main():
     from benchmark_bk5n_ccd_download import digest,frozen,LINEAGE_SHA
     from benchmark_bk5n_ccd_matched import CCD_SHA,SCENE_SHA,sky_geometry,compare_wcs,tile_summary
@@ -3299,13 +3335,21 @@ def ccd11b_main():
                 raise ValueError("Original differs "+rel)
     verify()
     assert ccd11b_self_test()
-    row=next(r for r in lineage["samples"]["dr11/1508p682"]["rows"] if str(r["expnum"])=="77275" and r["filter"]=="z")
-    items={v["role"]:v for v in ccd["results"] if v["expnum"]=="77275"}
-    if set(items)!={"ooi","oow","ood"} or any(v["status"]!="ARCHIVE_BYTES_VERIFIED" or strict.get(v["relative_path"])!=v["sha256"] for v in items.values()):
+    assert ccd11_identity_self_test()
+    selected=[v for v in ccd["results"] if str(v["expnum"])=="77275"]
+    items={v["role"]:v for v in selected}
+    if len(selected)!=3 or set(items)!={"ooi","oow","ood"} or any(v["status"]!="ARCHIVE_BYTES_VERIFIED" or strict.get(v["relative_path"])!=v["sha256"] for v in items.values()):
         raise ValueError("Strict triplet differs")
+    row=ccd11_select_row(lineage["samples"]["dr11/1508p682"]["rows"],items,"77275")
+    identity=dict(expnum=str(row["expnum"]),filter=row["filter"],ccdname=row["ccdname"],
+                  image_hdu=int(row["image_hdu"]),height=int(row["height"]),width=int(row["width"]))
+    print("CCD-11b exact lineage identity:",identity,flush=True)
     arrays={};headers={}
     for role,item in items.items():
-        arrays[role],headers[role],_=read_product(root/item["relative_path"],row,item)
+        try:
+            arrays[role],headers[role],_=read_product(root/item["relative_path"],row,item)
+        except ValueError as exc:
+            raise ValueError("Strict CCD read failed for "+role+" "+str(identity)+": "+str(exc)) from exc
     im,wt,dq=(arrays[k] for k in ("ooi","oow","ood"));w=WCS(headers["ooi"]).celestial
     for role in ("oow","ood"):
         if compare_wcs(w,headers[role],im.shape)["status"]!="MATCH":
@@ -3380,7 +3424,8 @@ def ccd11b_main():
         raise RuntimeError("Checkout changed")
     out=dict(status="DIAGNOSTIC_NOT_ADOPTED",git_commit=commit,git_dirty=False,science_adopted=False,
              calibration_adopted=False,psf_adopted=False,covariance_calibrated=False,quarantine_used=False,
-             originals_unchanged=True,synthetic_self_test_pass=True,exposure="77275",filter="z",
+             originals_unchanged=True,synthetic_self_test_pass=True,identity_self_test_pass=True,
+             exposure="77275",filter="z",detector_identity=identity,
              parent_sha256=dict(preflight=CCD11A_SHA,download=DOWNLOAD_SHA,lineage=LINEAGE_SHA,ccd=CCD_SHA,scene=SCENE_SHA),
              pixel_area_arcsec2=area,conditional_catalogue_zero_point=float(row["ccdzpt"]),
              n_catalogue_stars=len(stars),common_free_fit_ids=common,stellar_fits=records,sky=skies,
