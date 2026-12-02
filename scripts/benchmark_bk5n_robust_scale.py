@@ -1312,7 +1312,49 @@ def recovery13d_self_test():
     return True
 
 
-def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False):
+RECOVERY13D_SHA="57f1ae473199a46e56e695715e6448f34419d41bfc9f893289b0f4fc858cf6ac"
+
+
+def recovery13e_moments(site_errors,held):
+    """Leave-site-out uncentered ring-error second moments; equal site weights."""
+    if held not in site_errors or len(site_errors)<3:raise ValueError("Insufficient site cohort")
+    T=np.kron(np.tril(np.ones((8,8))),np.eye(2))
+    D=np.kron(np.eye(8)-np.eye(8,k=-1),np.eye(2))
+    training=[]
+    for site,errors in sorted(site_errors.items()):
+        if site==held:continue
+        E=np.asarray(errors,float)
+        if E.ndim!=3 or E.shape[1:]!=(8,2) or not np.isfinite(E).all() or len(E)==0:
+            raise ValueError("Invalid training errors")
+        R=E.reshape(-1,16)@D.T
+        training.append(dict(site=list(site),n_cases=len(R),ring_second_moment=R.T@R/len(R)))
+    M=np.mean([v["ring_second_moment"] for v in training],axis=0)
+    if np.any(np.diag(M)<=0):raise ValueError("Degenerate empirical second moment")
+    candidates={}
+    for shrink in (.5,1.):
+        S=(1-shrink)*M+shrink*np.diag(np.diag(M))
+        C=T@S@T.T
+        np.linalg.cholesky(C)
+        np.testing.assert_allclose(D@C@D.T,S,rtol=1e-10,atol=1e-8)
+        candidates[str(shrink)]=dict(ring_second_moment=S,cumulative_second_moment=C)
+    return dict(held_site=list(held),training=training,raw_ring_second_moment=M,candidates=candidates)
+
+
+def recovery13e_self_test():
+    a=("a",1,2);b=("a",3,4);c=("b",5,6)
+    u=np.arange(1.,17.).reshape(8,2)
+    errors={a:[100*u],b:[u,2*u],c:[3*u]}
+    r=recovery13e_moments(errors,a)
+    errors[a]=[-999*u]
+    t=recovery13e_moments(errors,a)
+    np.testing.assert_array_equal(r["raw_ring_second_moment"],t["raw_ring_second_moment"])
+    z=np.diff(u,axis=0,prepend=np.zeros((1,2))).ravel()
+    np.testing.assert_allclose(r["raw_ring_second_moment"],5.75*np.outer(z,z),atol=1e-12)
+    assert [v["n_cases"] for v in r["training"]]==[2,1]
+    return True
+
+
+def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None):
     from benchmark_bk5n_joint_scene import (group_mean,joint_sky_fit,restoration_geometry,
         recovery_ring_sum,restore_aperture,restoration_weights,native_geometry_adjoint,
         radialize_adjoint,growth_curve_gls,TOTAL_EDGES)
@@ -1492,6 +1534,25 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
             np.testing.assert_allclose(np.cumsum(sum(
                 v["field_ring_nMgy"] for v in rec["catalogue_mask_stress"]["strata"].values()),axis=0),
                 rec["restoration_scores"]["model"]["error_decomposition"]["residual_field_nMgy"],rtol=1e-10,atol=1e-8)
+        if empirical is not None:
+            # No held-out truth or morphology label is used to construct the weights.
+            # The uncentered empirical moment already includes real field/noise,
+            # fitted sky and reconstruction errors; do not add donor IVAR again.
+            baseline=rec["restoration_scores"]["model"]
+            cum=np.asarray(baseline["restored_cumulative_nMgy"])
+            trial={}
+            for name,moment in empirical["candidates"].items():
+                C=np.asarray(moment["cumulative_second_moment"])
+                sd=np.sqrt(np.diag(C)).reshape(8,2)
+                err=cum-np.cumsum(true_ring,axis=0)
+                trial[name]=dict(aperture_rms_nMgy=sd,aperture_inside_rms=abs(err)<=sd,
+                                 growth_fits={})
+                for cutoff in (60.,75.):
+                    gf=growth_curve_gls(cum,C,response,g[2],area,cutoff,None,start)
+                    trial[name]["growth_fits"][str(cutoff)]=gf
+                    if gf["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                        gf["truth_score"]=recovery13_score(gf["total_flux_nMgy"],truth["total_flux"])
+            rec["empirical_moment_gls"]=trial
         print("RECOVERY-13a",label,rec["status"],flush=True)
     return result
 
@@ -1524,14 +1585,17 @@ def main():
     p.add_argument("--recovery13a-report",type=Path,help="RECOVERY-13b: frozen fit replay and error decomposition")
     p.add_argument("--recovery13b-report",type=Path,help="RECOVERY-13c: external sky spatial holdout and fixed-aperture sensitivity")
     p.add_argument("--recovery13c-report",type=Path,help="RECOVERY-13d: frozen catalogue-neighborhood mask stress")
+    p.add_argument("--recovery13d-report",type=Path,help="RECOVERY-13e: leave-site-out empirical moment GLS")
     a=p.parse_args()
     recovery13=a.z_diagnostic_report is not None
+    recovery13e=a.recovery13d_report is not None
     recovery13d=a.recovery13c_report is not None
     recovery13c=a.recovery13b_report is not None
     recovery13b=a.recovery13a_report is not None
     if recovery13b and not recovery13:p.error("RECOVERY-13b requires RECOVERY-13a inputs")
     if recovery13c and not recovery13b:p.error("RECOVERY-13c requires both RECOVERY-13a and 13b receipts")
     if recovery13d and not recovery13c:p.error("RECOVERY-13d requires RECOVERY-13a/b/c receipts")
+    if recovery13e and not recovery13d:p.error("RECOVERY-13e requires RECOVERY-13a/b/c/d receipts")
     if recovery13!=(a.asymptotic_report is not None):
         p.error("RECOVERY-13a requires both frozen z and asymptotic receipts")
     if recovery13 and any(v is not None for v in (a.robust_scale_report,a.recovery_error_report,a.scene_contrast_report,
@@ -1797,6 +1861,27 @@ def main():
         out["parent_sha256"]["recovery13c"]=RECOVERY13C_SHA
         out.update(recovery13d_self_test_pass=recovery13d_self_test(),recovery13d_policy=
             "Fixed scene and sky, original model-only missing-pixel estimator, catalogue partition dilated by 2 and 5 arcsec using local sqrt(pixel area) metric. Protected core unchanged; no truth or residual selection. Four distance/core strata, signed field sums and counts. Minimum retained 30 percent per geometric ring, no GLS or sky refits; exact replacement error attribution. Not causal contamination identification, optimal masking, calibrated uncertainty or adoption.")
+    if recovery13e:
+        if sha(a.recovery13d_report)!=RECOVERY13D_SHA:raise ValueError("Frozen RECOVERY-13d receipt differs")
+        oldd=read(a.recovery13d_report,"robust-scale.json")
+        if (oldd["git_commit"]!="4ea6d19377956d8c3fe585d04cf410772f79a869" or oldd["git_dirty"]
+            or oldd["science_adopted"] or oldd["covariance_calibrated"] or oldd["independent_validation"]
+            or not oldd["originals_unchanged"] or not oldd["recovery13d_self_test_pass"]
+            or oldd["parent_sha256"]!=out["parent_sha256"] or oldd["recovery13d_candidate_count"]!=52):
+            raise ValueError("Unexpected RECOVERY-13d receipt")
+        sites13={(v["brick"],*v["center_xy_pix"]):v for v in oldd["positions"]}
+        errors={}
+        for site,v in sites13.items():
+            for case in v.get("recovery13",{}).values():
+                if case["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                    aerr=case["restoration_scores"]["model"]["error_decomposition"]["error_nMgy"]
+                    errors.setdefault(site,[]).append(aerr)
+        if len(errors)!=9 or sum(map(len,errors.values()))!=26:raise ValueError("Empirical training census differs")
+        moments13={site:recovery13e_moments(errors,site) for site in errors}
+        out["parent_sha256"]["recovery13d"]=RECOVERY13D_SHA
+        out.update(recovery13e_self_test_pass=recovery13e_self_test(),
+            recovery13e_policy="Model-only baseline, leave entire position out (all morphologies), equal weight per training site, signed ring-error uncentered second moment with fixed .5 and 1 diagonal shrinkage. No bias subtraction, no additional IVAR (already includes field noise), no truth-based model choice. Refit only GLS at 60/75 with same forward response, starts and fixed scene. Empirical risk weighting, NOT calibrated covariance, independent validation or Gaussian interval coverage. Nearby positions/bricks may share exposures.",
+            recovery13e_training=[moments13[k] for k in sorted(moments13)])
     if scene:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
         out["scene_strata_self_test_pass"]=scene_strata_self_test()
@@ -1899,7 +1984,8 @@ def main():
                         for key in ("support_sha256","partition_sha256","sky_sha256","native_grid"):
                             if t[key]!=prior13[key]:raise ValueError("RECOVERY-13a site replay differs: "+key)
                     t["recovery13"]=recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,
-                        replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c,mask_test=recovery13d)
+                        replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c,mask_test=recovery13d,
+                        empirical=moments13[(brick,cx,cy)] if recovery13e else None)
                     t["status"]="EVALUATED_NOT_ADOPTED"
                     continue
                 if knots and not sky_recovery:
@@ -2110,6 +2196,13 @@ def main():
             out.update(recovery13d_stress_count=len(stress),recovery13d_candidate_count=len(candidates),
                        recovery13d_status_counts={k:sum(v["status"]==k for v in candidates)
                        for k in sorted({v["status"] for v in candidates})})
+        if recovery13e:
+            if out["recovery13d_status_counts"]!=oldd["recovery13d_status_counts"]:raise ValueError("RECOVERY-13d census differs")
+            trials=[v["empirical_moment_gls"] for v in rows if "empirical_moment_gls" in v]
+            fits=[f for t in trials for v in t.values() for f in v["growth_fits"].values()]
+            if len(trials)!=26 or len(fits)!=104:raise ValueError("RECOVERY-13e fit census differs")
+            out.update(recovery13e_attempts=len(fits),recovery13e_status_counts={k:sum(v["status"]==k for v in fits)
+                       for k in sorted({v["status"] for v in fits})})
     elif geometry_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
@@ -2177,7 +2270,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
