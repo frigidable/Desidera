@@ -1938,7 +1938,137 @@ def recovery13i_scene(prior,stress,restoration,rad,e,n,g,p,area,kernels,geometry
     return dict(status="CONDITIONAL_RESTORATION_STRESS",methods=out,switches=switches)
 
 
-def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None,fit_cov=False,coherent_test=False,geometry_gls=False,restoration_cov=False):
+RECOVERY13I_SHA="53232bac726b66731522abab2e5a17dfa6f6b9fa6ae46eff47b677a568f1c945"
+
+
+def recovery13j_objective(mu,y,sig,profile):
+    """Exact RECOVERY-13a objective, with profiled positive excess."""
+    from benchmark_kdg61_spatial_injection import joint_transform
+    nt=2*len(profile)
+    r=(mu-y)/sig
+    rt=r[:nt].reshape(-1,2).copy()
+    rt[profile]=np.maximum(rt[profile],0.)
+    return np.concatenate([joint_transform(rt).ravel(),
+                           transformed(r[nt:],np.ones_like(r[nt:]),2.)])
+
+
+def recovery13j_refit(predict,z,y,sig,profile,lo,hi):
+    return least_squares(lambda t:recovery13j_objective(predict(t),y,sig,profile),
+                         z,bounds=(lo,hi),x_scale="jac",max_nfev=300,
+                         ftol=1e-8,xtol=1e-8,gtol=1e-8)
+
+
+def recovery13j_self_test():
+    # One profiled two-band group and two unprofiled external observations.
+    # A positive observation perturbation is absorbed by the profiled term.
+    # A negative perturbation must change the fitted parameter.
+    pred=lambda z:np.repeat(z[0],4)
+    z=np.zeros(1);sig=np.ones(4);profile=np.array([True])
+    lo=np.array([-5.]);hi=np.array([5.])
+    plus=recovery13j_refit(pred,z,np.array([1.,0.,0.,0.]),sig,profile,lo,hi)
+    minus=recovery13j_refit(pred,z,np.array([-1.,0.,0.,0.]),sig,profile,lo,hi)
+    assert plus.success and minus.success
+    np.testing.assert_allclose(plus.x,z,atol=1e-10)
+    assert -1.<minus.x[0]<0.
+    np.testing.assert_allclose(recovery13j_objective(pred(z),np.array([1.,0.,0.,0.]),sig,profile),0.)
+    assert np.linalg.norm(recovery13j_objective(pred(z),np.array([-1.,0.,0.,0.]),sig,profile))>0.
+    return True
+
+
+def recovery13j_scene(fit,prior,stress,restoration,node,data,var,templates,profile,ops,external,noise,
+                      rad,e,n,area,kernels,geometry,keep,corrected,model,comp,groups):
+    from benchmark_bk5n_joint_scene import variable_geometry_prediction,restoration_weights
+    units=np.maximum(noise,1e-8)
+    g=np.asarray(fit["geometry_node"]);nt=len(data)
+    z=np.r_[np.log(np.asarray(fit["parameters"])).ravel(),fit["compact_flux_nMgy"],
+            np.asarray(fit["sky_coefficients_nMgy_pix"])[:,0]/units,
+            g[0]-node[0],g[1]-node[1],g[2],(g[3]-node[3]+90)%180-90]
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.,0.],[-np.inf,-np.inf],[-15.,-15.,.25,-90.]]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.,100.],[np.inf,np.inf],[15.,15.,.95,90.]]
+    y=np.concatenate([data.ravel()]+[external[b]["data"] for b in FIT_BANDS])
+    sig=np.concatenate([np.sqrt(var+noise[None,:]**2).ravel()]+
+                       [np.sqrt(external[b]["variance"]+noise[j]**2) for j,b in enumerate(FIT_BANDS)])
+    def geom(t):
+        return np.array([node[0]+t[10],node[1]+t[11],t[12],node[3]+t[13]])
+    def predict(t):
+        pp=np.exp(t[:6].reshape(2,3));gn=geom(t)
+        sky=t[8:10]*units
+        gal=np.column_stack([variable_geometry_prediction(ops[j],pp[j],gn) for j in range(2)])
+        target=gal+templates*t[6:8]+sky
+        ext=[variable_geometry_prediction(external[b]["geometry_operators"][0],pp[j],gn)+sky[j]
+             for j,b in enumerate(FIT_BANDS)]
+        return np.concatenate([target.ravel()]+ext)
+    mu=predict(z)
+    expected=np.concatenate([(np.asarray(fit["target_galaxy_mean_nMgy_pix"])+fit["target_compact_mean_nMgy_pix"]+
+                              fit["target_sky_mean_nMgy_pix"]).ravel()]+
+                             [np.asarray(fit["external"][b]["galaxy_mean_nMgy_pix"])+fit["external"][b]["sky_mean_nMgy_pix"]
+                              for b in FIT_BANDS])
+    np.testing.assert_allclose(mu,expected,rtol=1e-10,atol=1e-12)
+    residual=recovery13j_objective(mu,y,sig,profile)
+    np.testing.assert_allclose(residual@residual,fit["objective"],rtol=1e-9,atol=1e-8)
+    eligible=np.flatnonzero(np.repeat(profile,2))
+    if not len(eligible):
+        return dict(status="BLOCKED_NO_PROFILE_GROUP",trials=[])
+    # Select solely by the archived standardized margin to the kink,
+    # not by injected truth, error, or whether the prior Hessian passed.
+    row=int(eligible[np.argmin(abs((mu-y)[eligible]/sig[eligible]))])
+    group,band=divmod(row,2)
+    def active(pred,obs):
+        return ((pred-obs)[eligible]>0)
+    active0=active(mu,y)
+    L,F=restoration_weights(geometry,keep,"model")
+    base=L@corrected[keep]+np.array([model[m].sum(axis=0) for m in F])
+    np.testing.assert_allclose(base,restoration["model"]["restored_cumulative_nMgy"],rtol=1e-10,atol=1e-9)
+    linear=prior["status"]=="CONDITIONAL_MODEL_WHITE_COVARIANCE"
+    if linear:
+        np.testing.assert_allclose(z,prior["parameters_scaled"],rtol=1e-10,atol=1e-12)
+        A=np.asarray(prior["influence"]);B=np.asarray(prior["effective_subtraction_jacobian"])
+        M=np.asarray(stress["raw_group_operator"])
+    retained_group=groups[keep]==group
+    trials=[]
+    for sign in (-1.,1.):
+        delta=sign*sig[row]
+        yy=y.copy();yy[row]+=delta
+        rec=dict(sign=sign,perturbation_nMgy_pix=delta,
+                 initial_switch_count=int(np.sum(active(mu,yy)!=active0)),
+                 selected_active_before=bool(mu[row]>y[row]),
+                 selected_active_after_input=bool(mu[row]>yy[row]))
+        trials.append(rec)
+        f=recovery13j_refit(predict,z,yy,sig,profile,lo,hi)
+        r0=recovery13j_objective(mu,yy,sig,profile)
+        norm=np.linalg.norm(f.jac,axis=0)
+        rank=int(np.linalg.matrix_rank(f.jac/np.maximum(norm,1e-30)))
+        near=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
+        good=bool(f.success and rank==14 and not near.any() and
+                  2*f.cost<=r0@r0+1e-8*max(1.,r0@r0))
+        rec.update(status="DIAGNOSTIC_NOT_ADOPTED" if good else "BLOCKED_LOCAL_REFIT",
+                   success=bool(f.success),rank=rank,near_bounds=near,nfev=f.nfev,
+                   objective_before_refit=float(r0@r0),objective_after_refit=float(2*f.cost),
+                   parameters_scaled=f.x,parameter_delta=f.x-z)
+        if not good:continue
+        mu1=predict(f.x)
+        rr,_=ellipse(e,n,geom(f.x));nd=np.arange(0,np.ceil(rr.max()*4)/4+.251,.25)
+        pp=np.exp(f.x[:6].reshape(2,3))
+        model1=np.stack([fftconvolve(np.interp(rr,nd,sersic_intensity(nd,*pp[j])),kernels[b],mode="same")
+                         for j,b in enumerate(FIT_BANDS)],axis=-1)
+        retained=corrected[keep]-(f.x[8:10]-z[8:10])*units-comp[keep]*(f.x[6:8]-z[6:8])
+        retained[retained_group,band]+=delta
+        updated=L@retained+np.array([model1[m].sum(axis=0) for m in F])
+        rec.update(final_switch_count=int(np.sum(active(mu1,yy)!=active0)),
+                   selected_active_after_refit=bool(mu1[row]>yy[row]),
+                   restored_cumulative_nMgy=updated,aperture_delta_nMgy=updated-base)
+        if linear:
+            dp=A[:,row]*delta
+            df=(M[:,row]*delta-B@dp).reshape(8,2)
+            rec.update(linear_parameter_delta=dp,linear_aperture_delta_nMgy=df,
+                       nonlinear_parameter_remainder=f.x-z-dp,
+                       nonlinear_aperture_remainder_nMgy=updated-base-df)
+    return dict(status="CONDITIONAL_ACTIVE_SET_STRESS",selected_row=row,selected_group=group,
+                selected_band=FIT_BANDS[band],standardized_margin=float((mu-y)[row]/sig[row]),
+                retained_group_pixels=int(retained_group.sum()),linear_parent_available=linear,trials=trials)
+
+
+def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None,fit_cov=False,coherent_test=False,geometry_gls=False,restoration_cov=False,active_stress=False):
     from benchmark_bk5n_joint_scene import (group_mean,joint_sky_fit,restoration_geometry,
         recovery_ring_sum,restore_aperture,restoration_weights,native_geometry_adjoint,
         radialize_adjoint,growth_curve_gls,TOTAL_EDGES)
@@ -2156,9 +2286,16 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
                     band=np.r_[np.tile([0,1],nt),np.zeros(ns,int),np.ones(ns,int)]
                     if restoration_cov:
                         rec["geometry_gls_response"]=prior_row["geometry_gls_response"]
-                        rec["restoration_covariance_stress"]=recovery13i_scene(rec["full_fit_response"],rec["coherent_stress"],
-                            rec["restoration_scores"],rad,e,n,g,p,area,kernels,geometry,keep,corrected,model,comp,
-                            groups,counts,ivars,noise,true_ring)
+                        if active_stress:
+                            rec["restoration_covariance_stress"]=prior_row["restoration_covariance_stress"]
+                            rec["active_set_stress"]=recovery13j_scene(fit,rec["full_fit_response"],rec["coherent_stress"],
+                                rec["restoration_scores"],node,data,var,templates,profile,ops,external,noise,
+                                rad,e,n,area,kernels,geometry,keep,corrected,model,comp,groups)
+                            print("RECOVERY-13j",label,rec["active_set_stress"]["status"],flush=True)
+                        else:
+                            rec["restoration_covariance_stress"]=recovery13i_scene(rec["full_fit_response"],rec["coherent_stress"],
+                                rec["restoration_scores"],rad,e,n,g,p,area,kernels,geometry,keep,corrected,model,comp,
+                                groups,counts,ivars,noise,true_ring)
                         print("RECOVERY-13i",label,rec["restoration_covariance_stress"]["status"],flush=True)
                     else:
                         rec["geometry_gls_response"]=recovery13h_scene(rec["full_fit_response"],rec["coherent_stress"],
@@ -2211,8 +2348,10 @@ def main():
     p.add_argument("--recovery13f-report",type=Path,help="RECOVERY-13g: conditional coherent group stresses and GLS")
     p.add_argument("--recovery13g-report",type=Path,help="RECOVERY-13h: joint aperture and fitted geometry response in GLS")
     p.add_argument("--recovery13h-report",type=Path,help="RECOVERY-13i: alternative fixed-donor covariance and donor switching")
+    p.add_argument("--recovery13i-report",type=Path,help="RECOVERY-13j: finite data perturbation and profiled active-set refits")
     a=p.parse_args()
     recovery13=a.z_diagnostic_report is not None
+    recovery13j=a.recovery13i_report is not None
     recovery13i=a.recovery13h_report is not None
     recovery13h=a.recovery13g_report is not None
     recovery13g=a.recovery13f_report is not None
@@ -2229,6 +2368,7 @@ def main():
     if recovery13g and not recovery13f:p.error("RECOVERY-13g requires RECOVERY-13a/b/c/d/e/f receipts")
     if recovery13h and not recovery13g:p.error("RECOVERY-13h requires RECOVERY-13a/b/c/d/e/f/g receipts")
     if recovery13i and not recovery13h:p.error("RECOVERY-13i requires RECOVERY-13a/b/c/d/e/f/g/h receipts")
+    if recovery13j and not recovery13i:p.error("RECOVERY-13j requires RECOVERY-13a/b/c/d/e/f/g/h/i receipts")
     if recovery13!=(a.asymptotic_report is not None):
         p.error("RECOVERY-13a requires both frozen z and asymptotic receipts")
     if recovery13 and any(v is not None for v in (a.robust_scale_report,a.recovery_error_report,a.scene_contrast_report,
@@ -2570,6 +2710,20 @@ def main():
         out["parent_sha256"]["recovery13h"]=RECOVERY13H_SHA
         out.update(recovery13i_self_test_pass=recovery13i_self_test(),recovery13i_policy=
             "Frozen scene, fit influence, all prior GLS and geometry responses; model/isophote/symmetry fixed donor covariance with exact white overlap, coherent stresses and flux-geometry cross. Two 13f derivative scales for fallback. Eight finite one-axis geometry stresses (+/- .5 arcsec center, .02 q, 2 deg PA), fixed aperture and retained pixels; separate smooth model change and donor reassignment. No new GLS or scene fits, no active-set reoptimization, no covariance-weight derivative, no probability assigned to stress envelopes, no adoption.")
+    if recovery13j:
+        if sha(a.recovery13i_report)!=RECOVERY13I_SHA:raise ValueError("Frozen RECOVERY-13i receipt differs")
+        oldi=read(a.recovery13i_report,"robust-scale.json")
+        if (oldi["git_commit"]!="e9ebb57e9449a4e32ae89f88237b03a0546da885" or oldi["git_dirty"]
+            or oldi["science_adopted"] or oldi["covariance_calibrated"] or oldi["independent_validation"]
+            or not oldi["originals_unchanged"] or not oldi["recovery13i_self_test_pass"]
+            or oldi["parent_sha256"]!=out["parent_sha256"] or oldi["recovery13i_method_attempts"]!=75
+            or oldi["recovery13i_switch_attempts"]!=200):
+            raise ValueError("Unexpected RECOVERY-13i receipt")
+        sites13={(v["brick"],*v["center_xy_pix"]):v for v in oldi["positions"]}
+        if len(sites13)!=18:raise ValueError("Unexpected RECOVERY-13i site census")
+        out["parent_sha256"]["recovery13i"]=RECOVERY13I_SHA
+        out.update(recovery13j_self_test_pass=recovery13j_self_test(),recovery13j_policy=
+            "Frozen earlier results; all 26 admissible original scene fits, including one blocked local Hessian. Select one profiled group-band nearest zero standardized pre-profile residual; perturb its data by +/- one fixed conditional scale. Exact original objective and bounds, warm start at archived fit, no truth selection. Fixed nominal aperture, model-only fallback and retained support, coherent offset within selected group. Count active-set switches before/after refit; compare exact finite parameter and aperture changes with archived local linear influence where available. Stress only, not probabilistic noise calibration, no global restart, no new GLS or adoption.")
     if scene:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
         out["scene_strata_self_test_pass"]=scene_strata_self_test()
@@ -2673,7 +2827,7 @@ def main():
                             if t[key]!=prior13[key]:raise ValueError("RECOVERY-13a site replay differs: "+key)
                     t["recovery13"]=recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,
                         replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c,mask_test=recovery13d,
-                        empirical=moments13[(brick,cx,cy)] if recovery13e else None,fit_cov=recovery13f,coherent_test=recovery13g,geometry_gls=recovery13h,restoration_cov=recovery13i)
+                        empirical=moments13[(brick,cx,cy)] if recovery13e else None,fit_cov=recovery13f,coherent_test=recovery13g,geometry_gls=recovery13h,restoration_cov=recovery13i,active_stress=recovery13j)
                     t["status"]="EVALUATED_NOT_ADOPTED"
                     continue
                 if knots and not sky_recovery:
@@ -2923,6 +3077,17 @@ def main():
                        recovery13i_method_status_counts={k:sum(v["status"]==k for v in methods) for k in sorted({v["status"] for v in methods})},
                        recovery13i_switch_attempts=len(switches),
                        recovery13i_switch_status_counts={k:sum(v["status"]==k for v in switches) for k in sorted({v["status"] for v in switches})})
+        if recovery13j:
+            for key in ("recovery13i_method_status_counts","recovery13i_switch_status_counts"):
+                if out[key]!=oldi[key]:raise ValueError("RECOVERY-13i census differs")
+            trials=[v["active_set_stress"] for v in rows if "active_set_stress" in v]
+            refits=[m for v in trials for m in v["trials"]]
+            if len(trials)!=26:raise ValueError("RECOVERY-13j census differs")
+            out.update(recovery13j_attempts=len(trials),recovery13j_refit_attempts=len(refits),
+                       recovery13j_local_refits_performed=bool(refits),
+                       recovery13j_status_counts={k:sum(v["status"]==k for v in trials) for k in sorted({v["status"] for v in trials})},
+                       recovery13j_refit_status_counts={k:sum(v["status"]==k for v in refits) for k in sorted({v["status"] for v in refits})},
+                       nonlinear_refits_performed=bool(refits))
     elif geometry_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
@@ -2990,7 +3155,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="recovery-13i-restoration-covariance" if recovery13i else "recovery-13h-geometry-gls" if recovery13h else "recovery-13g-coherent-gls" if recovery13g else "recovery-13f-fit-response" if recovery13f else "recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="recovery-13j-active-set" if recovery13j else "recovery-13i-restoration-covariance" if recovery13i else "recovery-13h-geometry-gls" if recovery13h else "recovery-13g-coherent-gls" if recovery13g else "recovery-13f-fit-response" if recovery13f else "recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
