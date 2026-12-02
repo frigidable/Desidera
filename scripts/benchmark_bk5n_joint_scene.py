@@ -3288,6 +3288,188 @@ def ccd11_identity_self_test():
     return True
 
 
+CCD11B_SHA="146f05e3c07db0a2abd0a9ea958f6d3924df898f1b0bc1896a14d942ca8bcd7b"
+
+
+def ccd11c_signed_amplitude(y,t,sigma):
+    """Signed one-parameter robust fit; no clipping or positive flux prior."""
+    y=np.asarray(y,float);t=np.asarray(t,float);sigma=np.asarray(sigma,float)
+    if len(y)<8 or not np.isfinite(y).all() or not np.isfinite(t).all() or not np.isfinite(sigma).all() or np.any(sigma<=0) or not np.any(t):
+        return dict(status="BLOCKED_SUPPORT")
+    start=float(np.sum(t*y/sigma**2)/np.sum(t*t/sigma**2))
+    f=least_squares(lambda v:(y-v[0]*t)/sigma,[start],loss="soft_l1",f_scale=2.,
+                    x_scale="jac",ftol=1e-10,xtol=1e-10,gtol=1e-10)
+    r=y-f.x[0]*t
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success else "BLOCKED_FIT",
+                amplitude_nMgy=float(f.x[0]),objective=float(2*f.cost),n_groups=len(y),
+                mean_abs_standardized=float(np.mean(abs(r/sigma))))
+
+
+def ccd11c_self_test():
+    t=np.linspace(.00001,.001,80);sig=np.full_like(t,.0001)
+    for amplitude in (-40.,180.):
+        f=ccd11c_signed_amplitude(amplitude*t,t,sig)
+        assert f["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+        np.testing.assert_allclose(f["amplitude_nMgy"],amplitude,rtol=1e-10)
+    return True
+
+
+def ccd11c_ring_summary(data,model,keep,rad,east,north,area):
+    out=[]
+    for lo,hi in zip(TOTAL_EDGES[:-1],TOTAL_EDGES[1:]):
+        geom=(rad>=lo)&(rad<hi)
+        for q in ("all","0","1","2","3"):
+            m=geom&keep
+            if q!="all":
+                m&=(east>=0 if int(q)%2 else east<0)&(north>=0 if int(q)>=2 else north<0)
+            n=int(m.sum())
+            row=dict(lo_arcsec=float(lo),hi_arcsec=float(hi),quadrant=q,n_pixels=n)
+            if n:
+                a=data[m];b=model[m]
+                row.update(mean_observed_SB=float(a.mean()/area),mean_model_SB=float(b.mean()/area),
+                           mean_residual_SB=float((a-b).mean()/area),
+                           signed_observed_nMgy=float(a.sum()),signed_model_nMgy=float(b.sum()),
+                           signed_residual_nMgy=float((a-b).sum()))
+            out.append(row)
+    return out
+
+
+def ccd11c_compare(root,a,cal,prior,row,w,window,area,east,north,r,rad,safe,im,wt,scene,node):
+    from benchmark_bk5n_ccd_matched import sky_geometry,tile_summary,pair_geometry,stats
+    assert ccd11c_self_test()
+    if sha(a.asymptotic_report)!=TOTAL10F_SHA or sha(a.moffat_report)!=MOFFAT_SHA:
+        raise ValueError("Frozen structural/PSF receipt differs")
+    tot=read(a.asymptotic_report,"joint-scene.json")
+    if tot["science_adopted"] or tot["git_dirty"] or not tot["originals_unchanged"] or not tot["total10f_self_test_pass"]:
+        raise ValueError("Invalid structural parent")
+    t=tot["total10f_fits"]["elliptical_dev:outer_profile:constant"]
+    np.testing.assert_array_equal(node,t["geometry_node"])
+    p=np.asarray(t["supports"]["outer_complement"]["isophote_then_model"]["fits"]["corrected_white:75:single"]["parameters_total_re_n"])
+    # Unit-flux radial shapes only, no colour prior or use of gr fluxes.
+    shapes={"g_shape":p[0,1:],"r_shape":p[1,1:]}
+    common=cal["common_free_fit_ids"];records=cal["stellar_fits"]
+    near=sorted(common,key=lambda i:records[i]["offset_arcsec"])[:8]
+    alpha=float(np.median([records[i]["fits"]["moffat"]["width_pix"] for i in near]))
+    beta=float(np.median([records[i]["fits"]["moffat"]["beta"] for i in near]))
+    y,x=np.mgrid[-15:16,-15:16]
+    ck=ccd11_psf_shape(x,y,0.,0.,alpha,beta,order=8);ck/=ck.sum()
+    ps=read(a.moffat_report,"psf0-report.json")
+    with zipfile.ZipFile(a.moffat_report) as z:
+        raw=z.read("z-kernel.npy")
+    if ps["bands"]["z"]["status"]!="EXPERIMENTAL_CORE_ONLY" or hashlib.sha256(raw).hexdigest()!=ps["bands"]["z"]["kernel_sha256"]:
+        raise ValueError("Frozen coadd z core differs")
+    zk=np.load(io.BytesIO(raw),allow_pickle=False)
+    np.testing.assert_allclose(zk.sum(),1.,rtol=1e-10,atol=1e-10)
+    frame=load_native_legacy_quartet(root,release=RELEASE,region=REGION,brick=BRICK,band="z")
+    cw=frame.wcs;cwin,ccenter,ca,ce,cn,cr=sky_geometry(cw,frame.shape)
+    ax,ay,bx,by=cwin;csl=np.s_[ay:by,ax:bx]
+    ci=frame.image_nMgy[csl];cv=frame.valid[csl];ciw=frame.invvar_nMgy2[csl]
+    cer,_=ellipse(ce,cn,node)
+    x0,y0,x1,y1=window
+    factor=10**((22.5-float(row["ccdzpt"]))/2.5)
+    np.testing.assert_allclose(float(row["ccdzpt"]),cal["conditional_catalogue_zero_point"],atol=1e-12)
+    fullcat=scene["bands"]["z"]["near_or_large_sources"]
+    def veto(cat,ww,win,shape,pa,guard):
+        ra=np.array([v["ra_deg"] for v in cat]);dec=np.array([v["dec_deg"] for v in cat])
+        size=np.array([max(0.,float(v["shape_r_arcsec"] or 0.)) for v in cat])
+        xx,yy=ww.all_world2pix(ra,dec,0)
+        if not np.isfinite([xx,yy]).all():raise ValueError("Nonfinite catalogue projection")
+        return circle_union(shape,np.column_stack((xx-win[0],yy-win[1])),np.maximum(guard,3*size)/np.sqrt(pa))
+    cat=[v for v in fullcat if not(v["source_brick"]=="1508p682" and int(v["objid"])==3540)]
+    # Retain exactly the previous T05f exception, not an adopted membership.
+    grids={"ccd":(im.astype(float)*factor,wt.astype(float)/factor**2,safe,east,north,r,rad,area,ck,w,window),
+           "coadd":(ci,ciw,cv,ce,cn,cr,cer,ca,zk,cw,cwin)}
+    profiles={};corrected={};models={};masks={}
+    for name,(data,ivar,valid,e,n,rr,er,pa,kernel,ww,win) in grids.items():
+        template={}
+        nodes=np.arange(0,np.ceil(er.max()*4)/4+.251,.25)
+        for label,(re,ind) in shapes.items():
+            val=sersic_intensity(nodes,1./total(1.,re,ind,node[2],pa),re,ind)
+            template[label]=fftconvolve(np.interp(er,nodes,val),kernel,mode="same")
+        profiles[name]={};corrected[name]={};models[name]={};masks[name]={}
+        for guard in (4.5,9.):
+            target_veto=veto(cat,ww,win,data.shape,pa,guard)
+            sky_veto=veto(fullcat,ww,win,data.shape,pa,guard)
+            keep=valid&~target_veto&(er<75.)
+            if np.any(keep[0]) or np.any(keep[-1]) or np.any(keep[:,0]) or np.any(keep[:,-1]):
+                raise ValueError("Target touches crop edge")
+            yy,xx=np.indices(data.shape)
+            keys=np.column_stack(((yy[keep]+win[1])//16,(xx[keep]+win[0])//16))
+            _,inv=np.unique(keys,axis=0,return_inverse=True)
+            groups=np.full(data.shape,-1,int);groups[keep]=inv;counts=np.bincount(inv)
+            formal=np.bincount(inv,weights=1./ivar[keep],minlength=len(counts))/counts**2
+            for inner in (120.,150.):
+                key=str(guard)+":"+str(inner)
+                sk=valid&~sky_veto&(rr>=inner)&(rr<=210.)
+                if name=="ccd":
+                    rawsky=tile_summary(im,sk,e,n,(win[0],win[1]))
+                    old=cal["sky"][key]
+                    np.testing.assert_equal(clean(rawsky["blocks"]),old["blocks"])
+                    if int(sk.sum())!=old["safe_pixels"]:raise ValueError("CCD sky replay differs")
+                    sky=old["fits"]
+                else:
+                    rawsky=tile_summary(data,sk,e,n,(win[0],win[1]))
+                    if rawsky["status"]!="CONDITIONAL_SKY":
+                        profiles[name][key]=dict(status="BLOCKED_SKY_SUPPORT");continue
+                    sky=ccd11_sky_models(rawsky["blocks"])
+                block=np.array([v["mean"] for v in rawsky["blocks"]])
+                unit=factor if name=="ccd" else 1.
+                record=dict(status="DIAGNOSTIC_NOT_ADOPTED",n_pixels=int(keep.sum()),n_groups=len(counts),sky_blocks=rawsky["blocks"],sky_fits=sky,fits={})
+                profiles[name][key]=record
+                for fam in ("constant","plane"):
+                    co=sky["full"][fam]
+                    if co["status"]!="DIAGNOSTIC_NOT_ADOPTED":continue
+                    c=np.asarray(co["coefficients_counts_per_s_pix"])*unit
+                    bg=c[0] if fam=="constant" else c[0]+c[1]*e/100.+c[2]*n/100.
+                    data0=data-bg
+                    noise=max(float(co["training_scale_counts_per_s_pix"])*unit,1e-12)
+                    sigma=np.sqrt(formal+noise**2)
+                    y=group_mean(data0,groups,counts)
+                    tag=key+":"+fam;corrected[name][tag]=data0;masks[name][tag]=keep
+                    for label,unit_model in template.items():
+                        fit=ccd11c_signed_amplitude(y,group_mean(unit_model,groups,counts),sigma)
+                        record["fits"][fam+":"+label]=fit
+                        if fit["status"]!="DIAGNOSTIC_NOT_ADOPTED":continue
+                        model=fit["amplitude_nMgy"]*unit_model
+                        fit["rings"]=ccd11c_ring_summary(data0,model,keep,er,e,n,pa)
+                        models[name][tag+":"+label]=model
+                print("CCD-11c",name,key,flush=True)
+    # Native reciprocal centers: common masks and membership in both
+    # ellipses, no interpolated intensities or equal-footprint claim.
+    yy,xx,iy,ix,dist=pair_geometry(w,cw,window,cwin,r,cr)
+    paired={}
+    for tag in sorted(set(corrected["ccd"])&set(corrected["coadd"])):
+        good=masks["ccd"][tag][iy,ix]&masks["coadd"][tag][yy,xx]
+        a0=corrected["ccd"][tag][iy,ix]/area;b0=corrected["coadd"][tag][yy,xx]/ca
+        rec=dict(n_pairs=int(good.sum()),rings=[],model_residual_comparisons={})
+        for lo,hi in zip(TOTAL_EDGES[:-1],TOTAL_EDGES[1:]):
+            m=good&(rad[iy,ix]>=lo)&(rad[iy,ix]<hi)&(cer[yy,xx]>=lo)&(cer[yy,xx]<hi)
+            for q in ("all","0","1","2","3"):
+                sel=m.copy()
+                if q!="all":
+                    sel&=(ce[yy,xx]>=0 if int(q)%2 else ce[yy,xx]<0)&(cn[yy,xx]>=0 if int(q)>=2 else cn[yy,xx]<0)
+                rec["rings"].append(dict(lo_arcsec=float(lo),hi_arcsec=float(hi),quadrant=q,
+                     ccd_SB=stats(a0[sel]),coadd_SB=stats(b0[sel]),difference_SB=stats(a0[sel]-b0[sel])))
+        # Fixed, previously flagged anomaly location, not selected on
+        # these fits. Compare excess after own native PSF model.
+        spot=good&(np.hypot(ce[yy,xx]-24.65886274243196,cn[yy,xx]-8.537716368073234)<5.)
+        for label in shapes:
+            k=tag+":"+label
+            if k not in models["ccd"] or k not in models["coadd"]:continue
+            u=a0-models["ccd"][k][iy,ix]/area
+            v=b0-models["coadd"][k][yy,xx]/ca
+            rec["model_residual_comparisons"][label]=dict(ccd_peak_residual_SB=stats(u[spot]),
+                coadd_peak_residual_SB=stats(v[spot]),paired_peak_difference_SB=stats((u-v)[spot]),
+                all_residual_difference_SB=stats((u-v)[good]))
+        paired[tag]=rec
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED",self_test_pass=True,shape_parameters_re_n=shapes,
+                conditional_factor_nMgy_per_counts_s=factor,ccd_psf=dict(nearest_ids=near,alpha_pix=alpha,beta=beta,
+                finite_kernel_shape=ck.shape,continuous_fwhm_arcsec=2*alpha*np.sqrt(2**(1/beta)-1)*np.sqrt(area)),
+                coadd_psf_kernel_shape=zk.shape,native=profiles,paired=paired,
+                pair_separation_arcsec=stats(dist),
+                policy="Fixed gr geometry, two fixed gr radial shapes, signed z amplitudes independently fit on native 16px groups with formal variance plus external block MAD floor; constant/plane backgrounds from independent angular sky support, no restored pixels. Coadd z frozen finite core, CCD nearest-eight median Moffat finite 31px normalized core integrated 8x8. Same angular catalogue veto except earlier target objid3540 exclusion for target only. Reciprocal native center comparisons with both ring memberships; not equal pixel footprints, PSF matching, independent photons or calibration. Fixed 5 arcsec anomaly spot from prior CCD audit. No free z morphology, total flux adoption or calibrated error.")
+
+
 def ccd11b_main():
     from benchmark_bk5n_ccd_download import digest,frozen,LINEAGE_SHA
     from benchmark_bk5n_ccd_matched import CCD_SHA,SCENE_SHA,sky_geometry,compare_wcs,tile_summary
@@ -3299,7 +3481,12 @@ def ccd11b_main():
     p.add_argument("--ccd11-calibration-diagnostic",action="store_true",required=True)
     for name in ("directory","preflight-report","download-report","lineage-report","ccd-report","scene-report"):
         p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--calibration-report",type=Path,help="CCD-11c frozen 11b")
+    p.add_argument("--asymptotic-report",type=Path)
+    p.add_argument("--moffat-report",type=Path)
     a=p.parse_args()
+    if a.calibration_report is not None and (a.asymptotic_report is None or a.moffat_report is None):
+        p.error("CCD-11c requires --asymptotic-report and --moffat-report")
     root=a.directory.resolve(strict=True);repo=Path(__file__).resolve().parent.parent
     def git(*args):
         return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
@@ -3366,6 +3553,30 @@ def ccd11b_main():
     old=prior["exposures"]["77275"]["guard_census"]["128"]
     assert int(((rad<75.)&safe).sum())==old["target_strict_pixels"]
     assert int((safe&(r>=120.)&(r<=210.)).sum())==old["sky_strict_pixels_before_catalogue_veto"]
+    if a.calibration_report is not None:
+        cal=frozen(a.calibration_report,CCD11B_SHA)
+        if (cal["git_commit"]!="8114716efcfec5bcb0195a7f9fd302885e696d92" or cal["git_dirty"]
+                or not cal["originals_unchanged"] or cal["science_adopted"] or cal["quarantine_used"]
+                or cal["calibration_adopted"] or cal["psf_adopted"] or cal["covariance_calibrated"]
+                or not cal["identity_self_test_pass"] or not cal["synthetic_self_test_pass"]
+                or cal["detector_identity"]!=identity or len(cal["common_free_fit_ids"])!=22
+                or cal["parent_sha256"]!=dict(preflight=CCD11A_SHA,download=DOWNLOAD_SHA,lineage=LINEAGE_SHA,ccd=CCD_SHA,scene=SCENE_SHA)):
+            raise ValueError("Unexpected CCD-11b receipt")
+        evidence=ccd11c_compare(root,a,cal,prior,row,w,window,area,east,north,r,rad,safe,im[sl],wt[sl],scene,node)
+        verify()
+        if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:
+            raise RuntimeError("Checkout changed")
+        out=dict(status="DIAGNOSTIC_NOT_ADOPTED",git_commit=commit,git_dirty=False,science_adopted=False,
+                 calibration_adopted=False,psf_adopted=False,covariance_calibrated=False,quarantine_used=False,
+                 originals_unchanged=True,detector_identity=identity,
+                 parent_sha256=dict(cal["parent_sha256"],calibration=CCD11B_SHA,asymptotic=TOTAL10F_SHA,moffat=MOFFAT_SHA),
+                 comparison=evidence)
+        stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        dest=root/f"ccd-11c-z-native-comparison-{stamp}.json"
+        with dest.open("x",encoding="utf-8") as handle:
+            json.dump(clean(out),handle,indent=2,allow_nan=False)
+        print("Report:",dest,flush=True)
+        return 0
     catalog=[]
     for brick in BRICKS:
         frame=load_native_legacy_quartet(root,release=RELEASE,region=REGION,brick=brick,band="z")
