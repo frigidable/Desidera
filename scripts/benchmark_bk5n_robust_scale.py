@@ -1554,7 +1554,106 @@ def recovery13f_scene(fit,node,data,var,templates,profile,ops,external,noise,e,n
     return out
 
 
-def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None,fit_cov=False):
+RECOVERY13F_SHA="ecf99ce98dfaded557e09f938acc0ade7c67291934ee4066d2e9702da001959f"
+
+
+def recovery13g_group_hypotheses(pos,band,noise):
+    """Same predeclared group-offset stresses as TOTAL-10b, not calibrated."""
+    from scipy.spatial.distance import cdist
+    pos=np.asarray(pos,float);band=np.asarray(band,int);noise=np.asarray(noise,float)
+    if (pos.shape!=(len(band),2) or not np.isfinite(pos).all()
+        or noise.shape!=(2,) or not np.isfinite(noise).all() or np.any(noise<0)
+        or np.any((band<0)|(band>1))):
+        raise ValueError("Invalid coherent group design")
+    same=band[:,None]==band[None,:]
+    amplitude=noise[band,None]*noise[band][None,:]
+    spatial=np.exp(-cdist(pos,pos)/33.536)
+    return {"white_plus_group_independent":np.diag(noise[band]**2),
+            "white_plus_exp33p5_rho0":amplitude*spatial*same,
+            "white_plus_exp33p5_rho0p7":amplitude*spatial*np.where(same,1.,.7)}
+
+
+def recovery13g_self_test():
+    from benchmark_bk5n_joint_scene import aperture_covariance_propagation
+    pos=np.array([[0.,0.],[0.,0.],[30.,0.],[30.,0.]])
+    band=np.array([0,1,0,1]);noise=np.array([.1,.2])
+    K=recovery13g_group_hypotheses(pos,band,noise)
+    A=np.array([[.4,.1,.2,.3]])
+    B=np.array([[1.],[2.]])
+    # Four group means over disjoint one-pixel groups; raw aperture overlaps
+    # fitted data. Here D=identity and M is the exact raw aperture operator.
+    M=np.array([[1.,0.,0.,0.],[1.,0.,1.,0.]])
+    var=np.array([.2,.3,.4,.5])
+    V=(M*var)@M.T;W=M*var
+    out=aperture_covariance_propagation(V,W,var,A,B,M,K)
+    J=M-B@A
+    for name,k in K.items():
+        np.testing.assert_allclose(np.diag(k),noise[band]**2,atol=1e-14)
+        assert np.linalg.eigvalsh(k)[0]>=-1e-12
+        np.testing.assert_allclose(out[name],J@(np.diag(var)+k)@J.T,atol=1e-12)
+    return True
+
+
+def recovery13g_scene(prior,baseline,groups,counts,sg,sc,var,sv,X,S,noise,keep,geometry,ivars,comp,
+                      response,g,area,start,truth):
+    from benchmark_bk5n_joint_scene import restoration_weights,aperture_covariance_propagation,growth_curve_gls
+    if prior["status"]!="CONDITIONAL_MODEL_WHITE_COVARIANCE":
+        return dict(status="BLOCKED_PARENT_RESPONSE",parent_status=prior["status"],growth_fits={})
+    nt=len(counts);ns=len(sc)
+    formal=np.concatenate([var.ravel(),sv[:,0],sv[:,1]])
+    np.testing.assert_allclose(formal,prior["group_formal_variance"],rtol=1e-10,atol=1e-12)
+    pos=np.vstack((np.repeat(X[:,1:]*100.,2,axis=0),S[:,1:]*100.,S[:,1:]*100.))
+    band=np.r_[np.tile([0,1],nt),np.zeros(ns,int),np.ones(ns,int)]
+    A=np.asarray(prior["influence"]);B=np.asarray(prior["effective_subtraction_jacobian"])
+    np.testing.assert_allclose(np.asarray(prior["hessian"])@A,prior["score_data_response"],rtol=1e-8,atol=1e-9)
+    L,F=restoration_weights(geometry,keep,"model")
+    gid=groups[keep]
+    if np.any(gid<0) or np.any((groups>=0)&(sg>=0)):
+        raise ValueError("Overlapping fit groups")
+    M=np.zeros((16,len(formal)));W=np.zeros_like(M)
+    V=np.zeros((16,16));sub=np.zeros_like(B);units=np.maximum(noise,1e-8)
+    for j in range(2):
+        vv=1./ivars[j][keep]
+        V[j::2,j::2]=(L*vv)@L.T
+        sub[j::2,6+j]=L@comp[...,j][keep]
+        sub[j::2,8+j]=L.sum(axis=1)*units[j]
+        for i in range(len(L)):
+            M[2*i+j,j:2*nt:2]=np.bincount(gid,weights=L[i],minlength=nt)
+            W[2*i+j,j:2*nt:2]=np.bincount(gid,weights=L[i]*vv,minlength=nt)/counts
+    np.testing.assert_allclose(M.sum(axis=1),L.sum(axis=1).repeat(2),rtol=0,atol=1e-8)
+    np.testing.assert_allclose(V,baseline["donor_white_covariance_nMgy2"],rtol=1e-10,atol=1e-9)
+    np.testing.assert_allclose(W,prior["raw_fit_white_cross"],rtol=1e-10,atol=1e-9)
+    np.testing.assert_allclose(sub-np.asarray(prior["fallback_jacobian"]),B,rtol=1e-10,atol=1e-9)
+    K=recovery13g_group_hypotheses(pos,band,noise)
+    cov=aperture_covariance_propagation(V,W,formal,A,B,M,K)
+    for name,value in prior["covariance"].items():
+        np.testing.assert_allclose(cov[name],value,rtol=1e-10,atol=1e-9)
+    response_group=M-B@A
+    parameter_white=(A*formal)@A.T
+    parameter_cov={"corrected_white":parameter_white}
+    for name,k in K.items():
+        parameter_cov[name]=parameter_white+A@k@A.T
+    cum=np.asarray(baseline["restored_cumulative_nMgy"])
+    true_cum=np.cumsum(truth["ring"],axis=0)
+    err=cum-true_cum
+    trials={}
+    for name in ("corrected_white",*K):
+        C=cov[name]
+        sd=np.sqrt(np.diag(C)).reshape(8,2)
+        case=dict(aperture_sigma_nMgy=sd,aperture_inside_sigma=abs(err)<=sd,
+                  growth_fits={})
+        for cutoff in (60.,75.):
+            gf=growth_curve_gls(cum,C,response,g[2],area,cutoff,None,start)
+            case["growth_fits"][str(cutoff)]=gf
+            if gf["status"]=="DIAGNOSTIC_NOT_ADOPTED":
+                gf["truth_score"]=recovery13_score(gf["total_flux_nMgy"],truth["total"])
+        trials[name]=case
+    return dict(status="CONDITIONAL_COHERENT_STRESS",group_positions_arcsec=pos,group_band=band,
+                noise_floor_nMgy_pix=noise,raw_group_operator=M,net_group_operator=response_group,
+                covariance=cov,parameter_covariance=parameter_cov,growth_fits=trials)
+
+
+def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None,fit_cov=False,coherent_test=False):
     from benchmark_bk5n_joint_scene import (group_mean,joint_sky_fit,restoration_geometry,
         recovery_ring_sum,restore_aperture,restoration_weights,native_geometry_adjoint,
         radialize_adjoint,growth_curve_gls,TOTAL_EDGES)
@@ -1760,9 +1859,16 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
                             gf["truth_score"]=recovery13_score(gf["total_flux_nMgy"],truth["total_flux"])
             rec["empirical_moment_gls"]=trial
         if fit_cov:
-            rec["full_fit_response"]=recovery13f_scene(fit,node,data,var,templates,profile,ops,external,noise,
-                e,n,area,kernels,groups,counts,sg,sc,sv,keep,geometry,comp,model,corrected,
-                rec["restoration_scores"]["model"],ivars)
+            if coherent_test:
+                rec["full_fit_response"]=prior_row["full_fit_response"]
+                rec["coherent_stress"]=recovery13g_scene(rec["full_fit_response"],
+                    rec["restoration_scores"]["model"],groups,counts,sg,sc,var,sv,X,S,noise,keep,
+                    geometry,ivars,comp,response,g,area,start,dict(ring=true_ring,total=truth["total_flux"]))
+                print("RECOVERY-13g",label,rec["coherent_stress"]["status"],flush=True)
+            else:
+                rec["full_fit_response"]=recovery13f_scene(fit,node,data,var,templates,profile,ops,external,noise,
+                    e,n,area,kernels,groups,counts,sg,sc,sv,keep,geometry,comp,model,corrected,
+                    rec["restoration_scores"]["model"],ivars)
             print("RECOVERY-13f",label,rec["full_fit_response"]["status"],flush=True)
         print("RECOVERY-13a",label,rec["status"],flush=True)
     return result
@@ -1798,8 +1904,10 @@ def main():
     p.add_argument("--recovery13c-report",type=Path,help="RECOVERY-13d: frozen catalogue-neighborhood mask stress")
     p.add_argument("--recovery13d-report",type=Path,help="RECOVERY-13e: leave-site-out empirical moment GLS")
     p.add_argument("--recovery13e-report",type=Path,help="RECOVERY-13f: conditional full fitted-data white covariance")
+    p.add_argument("--recovery13f-report",type=Path,help="RECOVERY-13g: conditional coherent group stresses and GLS")
     a=p.parse_args()
     recovery13=a.z_diagnostic_report is not None
+    recovery13g=a.recovery13f_report is not None
     recovery13f=a.recovery13e_report is not None
     recovery13e=a.recovery13d_report is not None
     recovery13d=a.recovery13c_report is not None
@@ -1810,6 +1918,7 @@ def main():
     if recovery13d and not recovery13c:p.error("RECOVERY-13d requires RECOVERY-13a/b/c receipts")
     if recovery13e and not recovery13d:p.error("RECOVERY-13e requires RECOVERY-13a/b/c/d receipts")
     if recovery13f and not recovery13e:p.error("RECOVERY-13f requires RECOVERY-13a/b/c/d/e receipts")
+    if recovery13g and not recovery13f:p.error("RECOVERY-13g requires RECOVERY-13a/b/c/d/e/f receipts")
     if recovery13!=(a.asymptotic_report is not None):
         p.error("RECOVERY-13a requires both frozen z and asymptotic receipts")
     if recovery13 and any(v is not None for v in (a.robust_scale_report,a.recovery_error_report,a.scene_contrast_report,
@@ -2109,6 +2218,20 @@ def main():
         out["parent_sha256"]["recovery13e"]=RECOVERY13E_SHA
         out.update(recovery13f_self_test_pass=recovery13f_self_test(),recovery13f_policy=
             "First conditional shared fit-data response: 14 parameters, actual joint target soft-L1 and external scalar soft-L1, fixed active set, two finite-difference steps incl nonlinear curvature; model-only frozen masks/donors, fitted geometry in fallback. Exact white overlap with fit groups. Block unstable or bound responses. No coherent calibration, discrete support derivative, new nonlinear/GLS refits or adoption.")
+    if recovery13g:
+        if sha(a.recovery13f_report)!=RECOVERY13F_SHA:raise ValueError("Frozen RECOVERY-13f receipt differs")
+        oldf=read(a.recovery13f_report,"robust-scale.json")
+        if (oldf["git_commit"]!="dcc9e51285f5b023da314bf5411f22e69d9df058" or oldf["git_dirty"]
+            or oldf["science_adopted"] or oldf["covariance_calibrated"] or oldf["independent_validation"]
+            or not oldf["originals_unchanged"] or not oldf["recovery13f_self_test_pass"]
+            or oldf["parent_sha256"]!=out["parent_sha256"] or oldf["recovery13f_attempts"]!=26
+            or oldf["recovery13f_status_counts"]!={"BLOCKED_SCORE_HESSIAN":1,"CONDITIONAL_MODEL_WHITE_COVARIANCE":25}):
+            raise ValueError("Unexpected RECOVERY-13f receipt")
+        sites13={(v["brick"],*v["center_xy_pix"]):v for v in oldf["positions"]}
+        if len(sites13)!=18:raise ValueError("Unexpected RECOVERY-13f site census")
+        out["parent_sha256"]["recovery13f"]=RECOVERY13F_SHA
+        out.update(recovery13g_self_test_pass=recovery13g_self_test(),recovery13g_policy=
+            "Frozen RECOVERY-13f influence and model-only restoration, same TOTAL-10b uncalibrated group offset hypotheses: independent groups, exponential length 33.536 arcsec with gr rho=0 and .7. Rebuild exact raw group aperture operator and white overlap, propagate coherent response and parameter covariance; no empirical moment addition. Four conditional matrices incl corrected white, GLS at 60/75 with fixed archived response geometry, not full geometry-dependent GLS covariance. Preserve blocked parent, no scene refits or adoption.")
     if scene:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
         out["scene_strata_self_test_pass"]=scene_strata_self_test()
@@ -2212,7 +2335,7 @@ def main():
                             if t[key]!=prior13[key]:raise ValueError("RECOVERY-13a site replay differs: "+key)
                     t["recovery13"]=recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,
                         replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c,mask_test=recovery13d,
-                        empirical=moments13[(brick,cx,cy)] if recovery13e else None,fit_cov=recovery13f)
+                        empirical=moments13[(brick,cx,cy)] if recovery13e else None,fit_cov=recovery13f,coherent_test=recovery13g)
                     t["status"]="EVALUATED_NOT_ADOPTED"
                     continue
                 if knots and not sky_recovery:
@@ -2436,6 +2559,14 @@ def main():
             if len(trials)!=26:raise ValueError("RECOVERY-13f response census differs")
             out.update(recovery13f_attempts=len(trials),recovery13f_status_counts={k:sum(v["status"]==k for v in trials)
                        for k in sorted({v["status"] for v in trials})})
+        if recovery13g:
+            if out["recovery13f_status_counts"]!=oldf["recovery13f_status_counts"]:raise ValueError("RECOVERY-13f census differs")
+            trials=[v["coherent_stress"] for v in rows if "coherent_stress" in v]
+            fits=[gf for v in trials for t in v["growth_fits"].values() for gf in t["growth_fits"].values()]
+            if len(trials)!=26 or len(fits)!=200:raise ValueError("RECOVERY-13g census differs")
+            out.update(recovery13g_attempts=len(trials),recovery13g_status_counts={k:sum(v["status"]==k for v in trials)
+                       for k in sorted({v["status"] for v in trials})},recovery13g_gls_attempts=len(fits),
+                       recovery13g_gls_status_counts={k:sum(v["status"]==k for v in fits) for k in sorted({v["status"] for v in fits})})
     elif geometry_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
@@ -2503,7 +2634,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="recovery-13f-fit-response" if recovery13f else "recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="recovery-13g-coherent-gls" if recovery13g else "recovery-13f-fit-response" if recovery13f else "recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
