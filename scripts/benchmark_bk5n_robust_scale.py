@@ -1450,9 +1450,30 @@ def recovery13f_self_test():
     assert v["status"]=="CONDITIONAL_SCORE_RESPONSE"
     oracle=np.linalg.solve((X/sig[:,None]).T@(X/sig[:,None]),(X/sig[:,None]**2).T)
     np.testing.assert_allclose(v["influence"],oracle,rtol=1e-8,atol=1e-9)
-    # Nonzero robust residual, known linear compact/sky terms and nonlinear
-    # curvature. Direct check of the implicit derivative by perturbed fits.
-    # This first gate also reuses the established exact pixel-overlap oracle.
+    # Nonzero residual and a nonlinear prediction. Compare the implicit
+    # response with a fresh fit to perturbed observations.
+    N=rng.normal(size=48)*.3
+    def prediction(t):
+        return X@t+N*t[0]**2
+    obs=prediction(z)+rng.normal(size=48)*.25
+    profile=np.zeros(16,bool);profile[::3]=True
+    def residual(t,obs):
+        r=(prediction(t)-obs)/sig
+        rt=r[:32].reshape(16,2).copy()
+        rt[profile]=np.maximum(rt[profile],0.)
+        h=np.sqrt(1.+np.sum(rt**2,axis=1)/4.)
+        return np.r_[(rt*np.sqrt(2/(h+1))[:,None]).ravel(),
+                     r[32:]*np.sqrt(2/(np.hypot(1.,r[32:]/2)+1))]
+    def solve(obs,start):
+        f=least_squares(lambda t:residual(t,obs),start,ftol=1e-13,xtol=1e-13,gtol=1e-13)
+        assert f.success
+        return f.x
+    zz=solve(obs,z)
+    v=recovery13f_score_response(prediction,zz,obs,sig,profile,lin,np.full(14,1e-5))
+    assert v["status"]=="CONDITIONAL_SCORE_RESPONSE"
+    direction=rng.normal(size=len(obs));h=1e-3
+    observed=(solve(obs+h*direction,zz)-solve(obs-h*direction,zz))/(2*h)
+    np.testing.assert_allclose(v["influence"]@direction,observed,rtol=3e-3,atol=2e-5)
     assert total10b_self_test()
     return True
 
@@ -1472,8 +1493,8 @@ def recovery13f_scene(fit,node,data,var,templates,profile,ops,external,noise,e,n
     steps=np.array([.0002]*6+[.01,.01,.0002,.0002,.005,.005,.0001,.01])
     def geom(t):
         return np.array([node[0]+t[10],node[1]+t[11],t[12],node[3]+t[13]])
-    y=np.r_[data.ravel(),*[external[b]["data"] for b in FIT_BANDS]]
-    sig=np.r_[np.sqrt(var+noise[None,:]**2).ravel(),*[np.sqrt(sv[:,j]+noise[j]**2) for j in range(2)]]
+    y=np.concatenate([data.ravel()]+[external[b]["data"] for b in FIT_BANDS])
+    sig=np.concatenate([np.sqrt(var+noise[None,:]**2).ravel()]+[np.sqrt(sv[:,j]+noise[j]**2) for j in range(2)])
     formal=np.r_[var.ravel(),sv[:,0],sv[:,1]]
     linear=np.zeros((len(y),14))
     for j in range(2):
@@ -1485,11 +1506,11 @@ def recovery13f_scene(fit,node,data,var,templates,profile,ops,external,noise,e,n
         gal=np.column_stack([variable_geometry_prediction(ops[j],p[j],gn) for j in range(2)])
         ext=[variable_geometry_prediction(external[b]["geometry_operators"][0],p[j],gn)
              for j,b in enumerate(FIT_BANDS)]
-        return np.r_[gal.ravel(),*ext]+linear@t
-    expected=np.r_[(np.asarray(fit["target_galaxy_mean_nMgy_pix"])+fit["target_compact_mean_nMgy_pix"]+
-                   fit["target_sky_mean_nMgy_pix"]).ravel(),
-                  *[np.asarray(fit["external"][b]["galaxy_mean_nMgy_pix"])+fit["external"][b]["sky_mean_nMgy_pix"]
-                    for b in FIT_BANDS]]
+        return np.concatenate([gal.ravel()]+ext)+linear@t
+    expected=np.concatenate([(np.asarray(fit["target_galaxy_mean_nMgy_pix"])+fit["target_compact_mean_nMgy_pix"]+
+                   fit["target_sky_mean_nMgy_pix"]).ravel()]+
+                  [np.asarray(fit["external"][b]["galaxy_mean_nMgy_pix"])+fit["external"][b]["sky_mean_nMgy_pix"]
+                    for b in FIT_BANDS])
     np.testing.assert_allclose(predict(z),expected,rtol=1e-10,atol=1e-12)
     out=recovery13f_score_response(predict,z,y,sig,profile,linear,steps)
     if out["status"]!="CONDITIONAL_SCORE_RESPONSE":return out
