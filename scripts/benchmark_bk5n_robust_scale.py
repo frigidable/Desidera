@@ -2068,7 +2068,76 @@ def recovery13j_scene(fit,prior,stress,restoration,node,data,var,templates,profi
                 retained_group_pixels=int(retained_group.sum()),linear_parent_available=linear,trials=trials)
 
 
-def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None,fit_cov=False,coherent_test=False,geometry_gls=False,restoration_cov=False,active_stress=False):
+RECOVERY13J_SHA="3ea336e6d6b7dbc23eb7dbcab97d69f2012dab4da6c8104004ddd215f9b8fbc3"
+
+
+def native_fractional_measurement(design,keep,corrected,model,truth,ivars):
+    """Signed observed flux; separate missing-model term and white covariance."""
+    ids=design["flat_indices"];pa=design["pixel_area_arcsec2"]
+    mask=np.asarray(keep,bool).ravel()[ids]
+    values=corrected.reshape(-1,2)[ids];mod=model.reshape(-1,2)[ids]
+    signal=truth.reshape(-1,2)[ids]
+    if not np.isfinite(values[mask]).all() or not np.isfinite(mod).all() or not np.isfinite(signal).all():
+        raise ValueError("Invalid fractional photometry inputs")
+    variances=[]
+    for iv in ivars:
+        v=iv.ravel()[ids][mask]
+        if not np.isfinite(v).all() or np.any(v<=0):raise ValueError("Invalid retained IVAR")
+        variances.append(1./v)
+    out={}
+    for name,W in design["weights"].items():
+        R=W[:,mask]
+        observed=R@values[mask]
+        missing=W[:,~mask]@mod[~mask]
+        full=observed+missing
+        truth_flux=W@signal
+        valid_area=R@pa[mask];imaged_area=W@pa
+        ag=design["geometric_area_arcsec2"]
+        ann=np.diff(R,axis=0,prepend=np.zeros((1,R.shape[1])))
+        ann_flux=ann@values[mask]
+        ann_area=ann@pa[mask]
+        np.testing.assert_allclose(np.cumsum(ann_flux,axis=0),observed,rtol=1e-10,atol=1e-9)
+        np.testing.assert_allclose(np.cumsum(ann_area),valid_area,rtol=1e-10,atol=1e-9)
+        C=np.zeros((2*len(W),2*len(W)))
+        C_ann=np.zeros_like(C)
+        for j,var in enumerate(variances):
+            C[j::2,j::2]=(R*var)@R.T
+            C_ann[j::2,j::2]=(ann*var)@ann.T
+        T=np.kron(np.tril(np.ones((len(W),len(W)))),np.eye(2))
+        np.testing.assert_allclose(T@C_ann@T.T,C,rtol=1e-10,atol=1e-9)
+        intensity=np.divide(ann_flux,ann_area[:,None],out=np.full_like(ann_flux,np.nan),where=ann_area[:,None]>0)
+        out[name]=dict(observed_cumulative_nMgy=observed,model_infill_cumulative_nMgy=missing,
+            restored_cumulative_nMgy=full,truth_cumulative_nMgy=truth_flux,
+            observed_ring_nMgy=ann_flux,valid_cumulative_area_arcsec2=valid_area,
+            imaged_cumulative_area_arcsec2=imaged_area,geometric_cumulative_area_arcsec2=ag,
+            valid_ring_area_arcsec2=ann_area,observed_ring_intensity_nMgy_arcsec2=intensity,
+            observed_white_covariance_nMgy2=C,observed_ring_white_covariance_nMgy2=C_ann,
+            restored_scores={str(cut):recovery13_score(full[i],truth_flux[i]) for i,cut in ((6,60.),(7,75.))})
+    return out
+
+
+def native_fractional_self_test():
+    from lsbpipe.geometry import sky_fractional_aperture_weights
+    yy,xx=np.indices((41,41),dtype=float)
+    transform=lambda x,y:(x-20.2+.13*(y-20.3),.9*(y-20.3))
+    e,n=transform(xx,yy);edges=np.array([0.,2.,3.,4.,5.,6.,7.,8.,9.])
+    # Off-center rotated ellipse on an affine, non-square pixel grid.
+    D=sky_fractional_aperture_weights(xx,yy,e,n,[0.,0.,.7,34.],edges,transform)
+    np.testing.assert_allclose(D["pixel_area_arcsec2"],.9,rtol=0,atol=1e-12)
+    W=D["weights"]["16"]
+    np.testing.assert_allclose(W@D["pixel_area_arcsec2"],D["geometric_area_arcsec2"],rtol=.01,atol=.06)
+    # Constant signed field with one invalid pixel, positive truth and model.
+    keep=np.ones_like(xx,bool);keep[20,20]=False
+    signal=np.stack((np.full_like(xx,-.9),np.full_like(xx,1.8)),axis=-1)
+    model=np.abs(signal);ivar=[np.full_like(xx,4.),np.full_like(xx,2.)]
+    out=native_fractional_measurement(D,keep,signal,model,model,ivar)
+    for v in out.values():
+        np.testing.assert_allclose(v["observed_cumulative_nMgy"][:,0],-v["valid_cumulative_area_arcsec2"],atol=1e-12)
+        np.testing.assert_allclose(v["observed_cumulative_nMgy"][:,1],2*v["valid_cumulative_area_arcsec2"],atol=1e-12)
+    return True
+
+
+def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,*,replay=None,field_test=False,mask_test=False,empirical=None,fit_cov=False,coherent_test=False,geometry_gls=False,restoration_cov=False,active_stress=False,fractional_wcs=None):
     from benchmark_bk5n_joint_scene import (group_mean,joint_sky_fit,restoration_geometry,
         recovery_ring_sum,restore_aperture,restoration_weights,native_geometry_adjoint,
         radialize_adjoint,growth_curve_gls,TOTAL_EDGES)
@@ -2096,6 +2165,16 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
     # Common finite-aperture truth on the original nominal ellipse;
     # neither truth nor fitted geometry changes aperture membership.
     result={}
+    if fractional_wcs is not None:
+        from lsbpipe.geometry import sky_fractional_aperture_weights
+        w,ra0,dec0=fractional_wcs
+        def pixel_to_offsets(x,y):
+            ra,dec=w.all_pix2world(x,y,0)
+            return (ra-ra0)*np.cos(np.deg2rad(dec0))*3600.,(dec-dec0)*3600.
+        fractional=sky_fractional_aperture_weights(xx,yy,e,n,node,TOTAL_EDGES,pixel_to_offsets)
+        ids=fractional["flat_indices"]
+        for i,cut in enumerate(TOTAL_EDGES[1:]):
+            np.testing.assert_array_equal(fractional["weights"]["center"][i]>0,rad.ravel()[ids]<cut)
     for label in RECOVERY13_CASES:
         truth=recovery13_truth(label,e,n,node,area,kernels)
         # One predeclared extra occultation for the asymmetric case.
@@ -2288,9 +2367,31 @@ def recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels
                         rec["geometry_gls_response"]=prior_row["geometry_gls_response"]
                         if active_stress:
                             rec["restoration_covariance_stress"]=prior_row["restoration_covariance_stress"]
-                            rec["active_set_stress"]=recovery13j_scene(fit,rec["full_fit_response"],rec["coherent_stress"],
-                                rec["restoration_scores"],node,data,var,templates,profile,ops,external,noise,
-                                rad,e,n,area,kernels,geometry,keep,corrected,model,comp,groups)
+                            if fractional_wcs is not None:
+                                rec["active_set_stress"]=prior_row["active_set_stress"]
+                                # Extend the same hard/catalogue/occultation policy
+                                # to the subpixel boundary beyond the center aperture.
+                                keep_all=base&~occult&~(partition&~fine)
+                                np.testing.assert_array_equal(keep_all&geom,keep)
+                                raw_corrected=values-np.asarray(fit["sky_coefficients_nMgy_pix"])[:,0]-comp*fit["compact_flux_nMgy"]
+                                cases=native_fractional_measurement(fractional,keep_all,raw_corrected,model,truth["signal"],ivars)
+                                center=cases["center"]
+                                np.testing.assert_allclose(center["restored_cumulative_nMgy"],
+                                    rec["restoration_scores"]["model"]["restored_cumulative_nMgy"],rtol=1e-10,atol=1e-9)
+                                np.testing.assert_allclose(center["truth_cumulative_nMgy"],np.cumsum(true_ring,axis=0),rtol=1e-10,atol=1e-9)
+                                np.testing.assert_allclose(center["observed_white_covariance_nMgy2"],
+                                    rec["restoration_scores"]["model"]["donor_white_covariance_nMgy2"],rtol=1e-10,atol=1e-9)
+                                rec["native_fractional_apertures"]=dict(status="DIAGNOSTIC_NOT_ADOPTED",cases=cases,
+                                    boundary_guard_arcsec=fractional["boundary_guard_arcsec"],
+                                    max_sampled_radial_change_arcsec=fractional["max_sampled_radial_change_arcsec"],
+                                    boundary_pixel_count=fractional["boundary_pixel_count"],
+                                    pixel_area_range_arcsec2=[float(fractional["pixel_area_arcsec2"].min()),float(fractional["pixel_area_arcsec2"].max())],
+                                    local_scalar_area_arcsec2=area)
+                                print("APERTURE-F6a",label,"DIAGNOSTIC_NOT_ADOPTED",flush=True)
+                            else:
+                                rec["active_set_stress"]=recovery13j_scene(fit,rec["full_fit_response"],rec["coherent_stress"],
+                                    rec["restoration_scores"],node,data,var,templates,profile,ops,external,noise,
+                                    rad,e,n,area,kernels,geometry,keep,corrected,model,comp,groups)
                             print("RECOVERY-13j",label,rec["active_set_stress"]["status"],flush=True)
                         else:
                             rec["restoration_covariance_stress"]=recovery13i_scene(rec["full_fit_response"],rec["coherent_stress"],
@@ -2349,8 +2450,10 @@ def main():
     p.add_argument("--recovery13g-report",type=Path,help="RECOVERY-13h: joint aperture and fitted geometry response in GLS")
     p.add_argument("--recovery13h-report",type=Path,help="RECOVERY-13i: alternative fixed-donor covariance and donor switching")
     p.add_argument("--recovery13i-report",type=Path,help="RECOVERY-13j: finite data perturbation and profiled active-set refits")
+    p.add_argument("--recovery13j-report",type=Path,help="APERTURE-F6a: WCS native fractional aperture convergence")
     a=p.parse_args()
     recovery13=a.z_diagnostic_report is not None
+    fractional_test=a.recovery13j_report is not None
     recovery13j=a.recovery13i_report is not None
     recovery13i=a.recovery13h_report is not None
     recovery13h=a.recovery13g_report is not None
@@ -2369,6 +2472,7 @@ def main():
     if recovery13h and not recovery13g:p.error("RECOVERY-13h requires RECOVERY-13a/b/c/d/e/f/g receipts")
     if recovery13i and not recovery13h:p.error("RECOVERY-13i requires RECOVERY-13a/b/c/d/e/f/g/h receipts")
     if recovery13j and not recovery13i:p.error("RECOVERY-13j requires RECOVERY-13a/b/c/d/e/f/g/h/i receipts")
+    if fractional_test and not recovery13j:p.error("APERTURE-F6a requires all RECOVERY-13a through j receipts")
     if recovery13!=(a.asymptotic_report is not None):
         p.error("RECOVERY-13a requires both frozen z and asymptotic receipts")
     if recovery13 and any(v is not None for v in (a.robust_scale_report,a.recovery_error_report,a.scene_contrast_report,
@@ -2724,6 +2828,20 @@ def main():
         out["parent_sha256"]["recovery13i"]=RECOVERY13I_SHA
         out.update(recovery13j_self_test_pass=recovery13j_self_test(),recovery13j_policy=
             "Frozen earlier results; all 26 admissible original scene fits, including one blocked local Hessian. Select one profiled group-band nearest zero standardized pre-profile residual; perturb its data by +/- one fixed conditional scale. Exact original objective and bounds, warm start at archived fit, no truth selection. Fixed nominal aperture, model-only fallback and retained support, coherent offset within selected group. Count active-set switches before/after refit; compare exact finite parameter and aperture changes with archived local linear influence where available. Stress only, not probabilistic noise calibration, no global restart, no new GLS or adoption.")
+    if fractional_test:
+        if sha(a.recovery13j_report)!=RECOVERY13J_SHA:raise ValueError("Frozen RECOVERY-13j receipt differs")
+        oldj=read(a.recovery13j_report,"robust-scale.json")
+        if (oldj["git_commit"]!="762a006110993ad10392cb4803b285b234bfc3b7" or oldj["git_dirty"]
+            or oldj["science_adopted"] or oldj["covariance_calibrated"] or oldj["independent_validation"]
+            or not oldj["originals_unchanged"] or not oldj["recovery13j_self_test_pass"]
+            or oldj["parent_sha256"]!=out["parent_sha256"] or oldj["recovery13j_refit_attempts"]!=52
+            or oldj["recovery13j_refit_status_counts"]!={"DIAGNOSTIC_NOT_ADOPTED":52}):
+            raise ValueError("Unexpected RECOVERY-13j receipt")
+        sites13={(v["brick"],*v["center_xy_pix"]):v for v in oldj["positions"]}
+        if len(sites13)!=18:raise ValueError("Unexpected RECOVERY-13j site census")
+        out["parent_sha256"]["recovery13j"]=RECOVERY13J_SHA
+        out.update(native_fractional_self_test_pass=native_fractional_self_test(),native_fractional_policy=
+            "Fixed nominal sky ellipse on proven common native grz grid. Native WCS subpixel midpoints 4/8/16 vs center. Same hard and source masks, extended only over fractional boundary. Local angular plane as in archived scene; per-pixel angular quadrilateral area approximation, no intensity resampling or new fit. Separate signed measured, model-infill and truth fluxes; white observed ring and cumulative covariance includes shared boundary pixels. No claim of complete restored covariance, independent-band grids, exact spherical area, calibrated errors or science adoption.")
     if scene:
         out["parent_sha256"].update(robust=ROBUST_SHA,recovery=RECOVERY_SHA,source_contrast=SCENE_CONTRAST_SHA)
         out["scene_strata_self_test_pass"]=scene_strata_self_test()
@@ -2827,7 +2945,8 @@ def main():
                             if t[key]!=prior13[key]:raise ValueError("RECOVERY-13a site replay differs: "+key)
                     t["recovery13"]=recovery13_trials(base,use,partition,sky,xx,yy,e,n,backgrounds,ivars,kernels,node,area,noise,
                         replay=prior13["recovery13"] if prior13 is not None else None,field_test=recovery13c,mask_test=recovery13d,
-                        empirical=moments13[(brick,cx,cy)] if recovery13e else None,fit_cov=recovery13f,coherent_test=recovery13g,geometry_gls=recovery13h,restoration_cov=recovery13i,active_stress=recovery13j)
+                        empirical=moments13[(brick,cx,cy)] if recovery13e else None,fit_cov=recovery13f,coherent_test=recovery13g,geometry_gls=recovery13h,restoration_cov=recovery13i,active_stress=recovery13j,
+                        fractional_wcs=(w,ra0,dec0) if fractional_test else None)
                     t["status"]="EVALUATED_NOT_ADOPTED"
                     continue
                 if knots and not sky_recovery:
@@ -3088,6 +3207,13 @@ def main():
                        recovery13j_status_counts={k:sum(v["status"]==k for v in trials) for k in sorted({v["status"] for v in trials})},
                        recovery13j_refit_status_counts={k:sum(v["status"]==k for v in refits) for k in sorted({v["status"] for v in refits})},
                        nonlinear_refits_performed=bool(refits))
+        if fractional_test:
+            if out["recovery13j_refit_status_counts"]!=oldj["recovery13j_refit_status_counts"]:raise ValueError("RECOVERY-13j census differs")
+            trials=[v["native_fractional_apertures"] for v in rows if "native_fractional_apertures" in v]
+            if len(trials)!=26 or any(set(t["cases"])!={"center","4","8","16"} for t in trials):
+                raise ValueError("APERTURE-F6a census differs")
+            out.update(native_fractional_attempts=len(trials),native_fractional_measurements=4*len(trials),
+                       recovery13j_refits_replayed=True,nonlinear_refits_performed=False)
     elif geometry_recovery:
         measured=[t for t in out["positions"] if t["status"]=="EVALUATED_NOT_ADOPTED"]
         trials=[c["estimators"]["P5.3"]["geometry_recovery"] for t in measured for c in t["cases"].values()]
@@ -3155,7 +3281,7 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=out["git_commit"]: raise RuntimeError("Checkout changed")
     out["originals_unchanged"]=True
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    prefix="recovery-13j-active-set" if recovery13j else "recovery-13i-restoration-covariance" if recovery13i else "recovery-13h-geometry-gls" if recovery13h else "recovery-13g-coherent-gls" if recovery13g else "recovery-13f-fit-response" if recovery13f else "recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
+    prefix="aperture-f6a-native-fractional" if fractional_test else "recovery-13j-active-set" if recovery13j else "recovery-13i-restoration-covariance" if recovery13i else "recovery-13h-geometry-gls" if recovery13h else "recovery-13g-coherent-gls" if recovery13g else "recovery-13f-fit-response" if recovery13f else "recovery-13e-empirical-gls" if recovery13e else "recovery-13d-mask-stress" if recovery13d else "recovery-13c-external-sky" if recovery13c else "recovery-13b-error-decomposition" if recovery13b else "recovery-13a-end-to-end" if recovery13 else "geom-08b-injection-recovery" if geometry_recovery else "sky-07b-injection-recovery" if sky_recovery else "scene-06d-morphology" if extended else "scene-06c-native-knot" if local_knots else "scene-06b-member-knot" if knots else "scene-06a-source-nuisance" if scene else "core-05d2a-parameter-influence" if influence else "benchmark-bk5n-robust-scale"
     dest=root/f"{prefix}-{stamp}.zip";tmp=dest.with_suffix(".partial")
     try:
         with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
