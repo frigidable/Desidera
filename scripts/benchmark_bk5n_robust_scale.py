@@ -2891,8 +2891,159 @@ def ccd_f9a_main():
     return 0
 
 
+CCD_F9A_SHA="5319b864300b6a1f97f6d0fedab8a2819a366557226bcf4a1839fef45d993337"
+CCD_F9B_OLD_DOWNLOAD_SHA="2de8cb0700416327050395cc0adba04378d0169c9cdff5cfff1ebe2fd8dba425"
+
+
+def ccd_f9b_exposures(inv):
+    import re
+    groups={}
+    for r in inv["candidates"]:
+        cam,exp,ccd,band=r["physical_ccd_identity"]
+        m=r["appearances"][0]["metadata"]
+        if (r["status"]!="METADATA_CANDIDATE_NOT_VERIFIED" or r["metadata_conflicts"] or r["missing_identity_fields"]
+            or tuple(r["exposure_identity"])!=(cam,exp) or str(m["expnum"])!=exp or m["ccdname"]!=ccd or m["filter"]!=band):
+            raise ValueError("Candidate identity differs")
+        name=Path(m["image_filename"]).name
+        instrument="ksb" if cam=="90prime" and band in ("g","r") else "k4m" if cam=="mosaic" and band=="z" else None
+        token="zd" if band=="z" else band
+        match=re.fullmatch(r"("+str(instrument)+r"_\d{6}_\d{6})_ooi_"+token+r"_ls9\.fits\.fz",name)
+        if instrument is None or not match:raise ValueError("Unrecognized frozen OOI basename: "+name)
+        item=groups.setdefault((cam,exp),dict(camera=cam,expnum=exp,band=band,
+            prefix=match.group(1),ooi_basename=name,ccds=[]))
+        if item["ooi_basename"]!=name or item["band"]!=band:raise ValueError("Exposure filename conflict")
+        if any(q["ccdname"]==ccd or q["image_hdu"]==m["image_hdu"] for q in item["ccds"]):
+            raise ValueError("Duplicate detector or HDU")
+        item["ccds"].append(dict(ccdname=ccd,image_hdu=m["image_hdu"],width=m["width"],height=m["height"],
+            plver=m.get("plver"),plprocid=m.get("plprocid"),target75_candidate=r["target75_candidate"],
+            rectangle_contains75=any(a["rectangle"].get("rectangle_contains_target75",False) for a in r["appearances"])))
+    result=list(groups.values())
+    if len(result)!=15 or len({q["prefix"] for q in result})!=15 or sum(len(q["ccds"]) for q in result)!=18:
+        raise ValueError("Frozen F9a exposure census differs")
+    return result
+
+
+def ccd_f9b_match(item,receipts):
+    from pathlib import PurePosixPath
+    from benchmark_bk5n_ccd_archive import FIELDS,parse_response,API
+    records={}
+    for field in ("archive_filename","original_filename"):
+        q=receipts.get(field,{})
+        if q.get("parse_status")!="PARSED" or q.get("http_status")!=200 or q.get("limit_reached"):
+            return dict(status="HOLD_QUERY",products={},inventory=[])
+        spec=dict(outfields=FIELDS,search=[[field,item["prefix"],"contains"]])
+        raw=q["response_body_utf8"].encode("utf-8")
+        if (q["query"]!=spec or q["endpoint"]!=API or q["response_bytes"]!=len(raw)
+            or q["response_sha256"]!=hashlib.sha256(raw).hexdigest()):
+            raise ValueError("Archive receipt provenance differs")
+        body=json.loads(raw);rows=parse_response(body,FIELDS)
+        if (rows!=q["rows"] or body[0]!=q["response_metadata"] or len(rows)>=100
+            or len(rows)!=q["raw_record_count"] or body[0].get("PARAMETERS",{}).get("json_payload")!=spec):
+            raise ValueError("Archive response replay differs")
+        for r in rows:
+            digest=r["md5sum"].lower()
+            if digest in records and records[digest]!=r:
+                return dict(status="HOLD_CONFLICTING_ARCHIVE_RECORD",products={},inventory=list(records.values()))
+            records[digest]=r
+    products={}
+    expected_instrument="90prime" if item["camera"]=="90prime" else "mosaic3"
+    for role in ("ooi","oow","ood"):
+        name=item["ooi_basename"].replace("_ooi_","_"+role+"_",1)
+        matches=[r for r in records.values() if PurePosixPath(str(r["archive_filename"])).name==name]
+        good=(len(matches)==1 and str(matches[0]["instrument"]).casefold()==expected_instrument
+              and str(matches[0]["proc_type"]).casefold()=="instcal" and bool(matches[0]["original_filename"]))
+        products[role]=dict(expected_basename=name,matching_records=matches,
+            status="METADATA_EXACT_BASENAME_CANDIDATE" if good else "HOLD_MISSING_AMBIGUOUS_OR_INSTRUMENT")
+    good=all(v["status"]=="METADATA_EXACT_BASENAME_CANDIDATE" for v in products.values())
+    if good:
+        rr=[v["matching_records"][0] for v in products.values()]
+        good=(len({r["md5sum"].lower() for r in rr})==3
+              and len({PurePosixPath(str(r["original_filename"])).name for r in rr})==1)
+        if item["camera"]=="mosaic":
+            good=good and PurePosixPath(str(rr[0]["original_filename"])).name=="mos3."+item["expnum"]+".fits"
+    return dict(status="METADATA_TRIPLET_CANDIDATE_NOT_VERIFIED" if good else "HOLD_TRIPLET_METADATA",
+                products=products,inventory=list(records.values()))
+
+
+def ccd_f9b_main():
+    from benchmark_bk5n_ccd_archive import query,self_test
+    p=argparse.ArgumentParser(description="CCD-F9b exact basename archive metadata lookup only")
+    for name in ("directory","ccd-f9a-report","ccd-f9b-old-download"):
+        p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--query-metadata",action="store_true")
+    a=p.parse_args();root=a.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    sources={"ccd_f9a":(a.ccd_f9a_report,CCD_F9A_SHA),"historical_ccd_download":(a.ccd_f9b_old_download,CCD_F9B_OLD_DOWNLOAD_SHA)}
+    for name,(path,digest) in sources.items():
+        if sha(path)!=digest:raise ValueError("Frozen receipt differs: "+name)
+    inv=json.loads(a.ccd_f9a_report.read_text(encoding="utf-8-sig"))
+    old=json.loads(a.ccd_f9b_old_download.read_text(encoding="utf-8-sig"))
+    if (inv["git_commit"]!="f143ee855bb1e6b3a9e4fd7c5149243666421fcc"
+        or inv["git_dirty"] or inv["science_adopted"] or not inv["metadata_only"]
+        or inv["downloads"] or len(inv["candidates"])!=18 or old["science_adopted"] or old["git_dirty"]
+        or old["parent_sha256"]["lineage"]!=CCD_F9A_LINEAGE_SHA):
+        raise ValueError("Unexpected parent receipt")
+    selected=ccd_f9b_exposures(inv);self_test()
+    old_by_key={(str(v["expnum"]),v["role"]):v for v in old["results"]}
+    if len(old_by_key)!=12 or len(old["results"])!=12:raise ValueError("Historical product census differs")
+    rows=[];control=None
+    if a.query_metadata:
+        try:control=query()
+        except Exception as exc:control=dict(parse_status="BLOCKED_TRANSPORT",error=type(exc).__name__,message=str(exc))
+    service_ok=bool(control and control.get("parse_status")=="PARSED" and control.get("http_status")==200 and len(control["rows"])==1)
+    for item in selected:
+        receipt={}
+        if service_ok:
+            for field in ("archive_filename","original_filename"):
+                try:receipt[field]=query(field,item["prefix"])
+                except Exception as exc:receipt[field]=dict(parse_status="BLOCKED_TRANSPORT",error=type(exc).__name__,message=str(exc))
+        try:
+            result=ccd_f9b_match(item,receipt) if service_ok else dict(status="HOLD_SERVICE_CONTROL" if a.query_metadata else "NOT_QUERIED",products={},inventory=[])
+        except (ValueError,KeyError,TypeError) as exc:
+            result=dict(status="HOLD_RESPONSE_REPLAY",products={},inventory=[],error=str(exc))
+        history={}
+        if item["camera"]=="mosaic":
+            for role in ("ooi","oow","ood"):
+                prior=old_by_key.get((item["expnum"],role))
+                if prior is None:continue
+                hits=result["products"].get(role,{}).get("matching_records",[])
+                expected=prior["expected_md5"].lower()
+                current=[r["md5sum"].lower() for r in hits]
+                transfer=prior.get("transfer",{})
+                quarantine=transfer.get("quarantine",{})
+                actual=quarantine.get("actual_md5") or transfer.get("actual_md5")
+                history[role]=dict(previous_status=prior["status"],previous_expected_md5=expected,
+                    previous_quarantined_or_received_md5=actual,current_exact_basename_md5=current,
+                    old_expected_still_listed=expected in current,
+                    old_received_now_listed=bool(actual and actual.lower() in current),
+                    prior_byte_status_unchanged=True)
+        rows.append(dict(**item,queries=receipt,result=result,historical_comparison=history))
+        print("CCD-F9b",item["camera"],item["expnum"],item["band"],result["status"],flush=True)
+    for name,(path,digest) in sources.items():
+        if sha(path)!=digest:raise RuntimeError("Receipt changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9b",git_commit=commit,git_dirty=False,science_adopted=False,
+        parent_sha256={k:v[1] for k,v in sources.items()},metadata_only=True,native_fits_read=False,downloads=False,
+        queries_authorized=a.query_metadata,control_query=control,service_control_pass=service_ok,
+        exact_cp_identity_verified=False,calibration_adopted=False,psf_adopted=False,independence_certified=False,
+        synthetic_parser_self_test_pass=True,rows=rows,exposure_count=len(rows),
+        triplet_metadata_candidates=sum(v["result"]["status"]=="METADATA_TRIPLET_CANDIDATE_NOT_VERIFIED" for v in rows),
+        policy="15 unique exposure prefixes, two bounded metadata searches each plus service control. Exact basename role selection, instrument/InstCal and common raw filename consistency. Preserve raw response bodies, malformed/ambiguous/missing states and historical z expected/received digest comparisons. No FITS retrieval, archive byte acceptance, quarantine promotion or calibration.")
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"ccd-f9b-archive-metadata-{stamp}.json"
+    with dest.open("x",encoding="utf-8") as f:json.dump(clean(out),f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     import sys
+    if "--ccd-f9a-report" in sys.argv[1:]:
+        return ccd_f9b_main()
     if "--ccd-f9a-lineage-report" in sys.argv[1:]:
         return ccd_f9a_main()
     if "--psf-f6b-parent" in sys.argv[1:]:
