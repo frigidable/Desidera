@@ -351,8 +351,209 @@ def f9c_main():
     return 0 if not args.download_ls9 or out["all_pilot_headers_match"] else 2
 
 
+F9C_SHA="50af50ac6c86d96ddb4b6c8bddae78a77578f67de9ee97cb202fed59573a2014"
+F9D_RETRY=("82230079","oow")
+
+
+def f9d_header_evidence(path,item):
+    """Evidence only: no 90Prime unit, mask, identity or WCS acceptance."""
+    import numpy as np
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from benchmark_bk5n_ccd_lineage import TARGET
+    with fits.open(path,mode="readonly",memmap=True,lazy_load_hdus=False) as hdul:
+        hdul.verify("exception")
+        i=item["image_hdu"];h=hdul[i]
+        if tuple(h.shape)!=(item["height"],item["width"]):
+            raise ValueError("Frozen CCD shape differs")
+        headers={name:[dict(keyword=c.keyword,value=str(c.value),comment=str(c.comment))
+                        for c in header.cards]
+                 for name,header in (("primary",hdul[0].header),("selected",h.header))}
+        expected=PurePosixPath(item["archive_record"]["original_filename"]).name
+        raw_hits=[]
+        for name,cards in headers.items():
+            for c in cards:
+                val=c["value"].strip().replace("\\","/")
+                if PurePosixPath(val).name==expected:
+                    raw_hits.append(dict(header=name,**c))
+        evidence=dict(headers=headers,expected_raw_filename=expected,
+                      exact_raw_filename_card_hits=raw_hits)
+        # Inspect numerical values in the stored physical-array convention
+        # exposed by Astropy, without applying our own gain or exposure scale.
+        data=np.asarray(h.data)
+        if data.shape!=(item["height"],item["width"]) or data.dtype.kind not in "iuf":
+            raise ValueError("Unexpected array type or shape")
+        samp=data[::32,::32];finite=np.isfinite(samp);val=samp[finite]
+        evidence["sample_statistics"]=dict(stride_pix=32,dtype=str(data.dtype),
+            sample_count=int(samp.size),finite_count=int(finite.sum()),
+            zero_count=int(np.count_nonzero(val==0)),negative_count=int(np.count_nonzero(val<0)),
+            positive_count=int(np.count_nonzero(val>0)),
+            quantiles=dict(zip(("min","p01","p16","median","p84","p99","max"),
+                [float(x) for x in np.percentile(val,[0,1,16,50,84,99,100])])) if val.size else None)
+        if item["role"]=="ood":
+            # Full selected detector histogram; no mapping to DQ bits.
+            counts={}
+            for start in range(0,data.shape[0],128):
+                values,nums=np.unique(data[start:start+128],return_counts=True)
+                for v,n in zip(values,nums):
+                    key=str(v.item());counts[key]=counts.get(key,0)+int(n)
+            if sum(counts.values())!=data.size:raise ValueError("DQ census differs")
+            evidence["dq_value_histogram"]=counts
+        del samp,val,data
+        try:
+            w=WCS(h.header,relax=True).celestial
+            if w.pixel_n_dim!=2 or w.world_n_dim!=2 or not w.has_celestial:
+                raise ValueError("No selected-HDU celestial WCS")
+            ny,nx=h.shape
+            yy,xx=np.meshgrid(np.linspace(0,ny-1,5),np.linspace(0,nx-1,5),indexing="ij")
+            pts=np.column_stack((xx.ravel(),yy.ravel()))
+            sky=w.pixel_to_world(pts[:,0],pts[:,1]).icrs
+            rx,ry=w.world_to_pixel(sky)
+            coords=np.column_stack((sky.ra.deg,sky.dec.deg))
+            err=np.hypot(rx-pts[:,0],ry-pts[:,1])
+            target=SkyCoord(*TARGET,unit="deg",frame="icrs")
+            tx,ty=w.world_to_pixel(target)
+            if not np.isfinite(coords).all() or not np.isfinite(err).all() or not np.isfinite([tx,ty]).all():
+                raise ValueError("Nonfinite WCS samples")
+            circles={}
+            for radius in (75.,210.):
+                ring=target.directional_offset_by(np.arange(360)*u.deg,radius*u.arcsec)
+                x,y=w.world_to_pixel(ring)
+                if not np.isfinite(x).all() or not np.isfinite(y).all():
+                    raise ValueError("Nonfinite target circle")
+                inside=(x>=-.5)&(x<nx-.5)&(y>=-.5)&(y<ny-.5)
+                circles[str(int(radius))]=dict(samples=360,inside=int(inside.sum()),
+                                              all_sampled_boundary_inside=bool(inside.all()))
+            evidence["wcs"]=dict(status="SAMPLED_CELESTIAL_WCS_NOT_ADOPTED",
+                sample_xy_pix=pts.tolist(),sample_icrs_deg=coords.tolist(),
+                roundtrip_max_pix=float(err.max()),target_xy_pix=[float(tx),float(ty)],
+                target_center_inside=bool(-.5<=tx<nx-.5 and -.5<=ty<ny-.5),
+                circle_boundary_sampling=circles)
+        except Exception as exc:
+            evidence["wcs"]=dict(status="HOLD_WCS_EVIDENCE",error=type(exc).__name__,message=str(exc))
+        return evidence
+
+
+def f9d_main():
+    import numpy as np
+    p=argparse.ArgumentParser(description="CCD-F9d: one-file retry and read-only 90Prime evidence audit")
+    for name in ("directory","ccd-f9b-report","ccd-f9c-report","download-report"):
+        p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--retry-missing-oow",action="store_true")
+    a=p.parse_args();root=a.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    parents={"ccd_f9b":(a.ccd_f9b_report,F9B_SHA),"ccd_f9c":(a.ccd_f9c_report,F9C_SHA),
+             "download":(a.download_report,DOWNLOAD_SHA)}
+    sources={k:frozen(pth,sha) for k,(pth,sha) in parents.items()}
+    old=sources["ccd_f9c"]
+    if (old["git_commit"]!="a0afe1251c1aba03b8eb933a8ff008b7af36c6a5"
+        or old["git_dirty"] or old["science_adopted"] or not old["originals_unchanged"]
+        or old["parent_sha256"]!={"ccd_f9b":F9B_SHA,"download":DOWNLOAD_SHA}
+        or old["all_archive_bytes_verified"] or old["all_pilot_headers_match"]
+        or old["z_products_requested"]!=0):
+        raise ValueError("Unexpected F9c receipt")
+    items=f9c_manifest(sources["ccd_f9b"])
+    previous={(v["expnum"],v["role"]):v for v in old["results"]}
+    if len(previous)!=12 or len(old["results"])!=12 or sum(v["md5_verified"] for v in previous.values())!=11:
+        raise ValueError("Unexpected F9c census")
+    blocked=previous[F9D_RETRY]
+    if blocked["md5_verified"] or blocked["status"]!="BLOCKED" or blocked["error"]!="TimeoutError":
+        raise ValueError("Unexpected retry reason")
+    prior=sources["download"]; originals={v["relative_path"]:v for v in prior["results"]}
+    if len(originals)!=22 or len(prior["results"])!=22 or not prior["complete"]:
+        raise ValueError("Unexpected original receipt")
+    def verify_originals():
+        for rel,v in originals.items():
+            path=root/rel
+            if v["state"]!="DOWNLOADED" or path.stat().st_size!=v["size_bytes"] or digest(path)!=v["sha256"]:
+                raise ValueError("Original differs: "+rel)
+    verify_originals()
+    folder=root/"noirlab"
+    if folder.is_symlink() or not folder.is_dir():raise ValueError("Existing noirlab directory required")
+    # Verify all already received products before making ANY network request.
+    for item in items:
+        key=(item["expnum"],item["role"]);v=previous[key]
+        if any(v[k]!=value for k,value in item.items()):
+            raise ValueError("Frozen item identity differs")
+        path=folder/item["filename"]
+        if path.is_symlink():raise ValueError("Refuse symlink")
+        if key!=F9D_RETRY:
+            if (not v["md5_verified"] or not path.is_file() or digest(path)!=v["sha256"]
+                or digest(path,"md5")!=item["expected_md5"] or path.stat().st_size!=v["size_bytes"]):
+                raise ValueError("Previously verified product differs: "+str(path))
+    used=[0];results=[]
+    for item in items:
+        key=(item["expnum"],item["role"]);path=folder/item["filename"]
+        v=dict(**item,relative_path=path.relative_to(root).as_posix(),status="NOT_DOWNLOADED",
+               md5_verified=False)
+        try:
+            if key==F9D_RETRY and not path.exists() and a.retry_missing_oow:
+                v["transfer"]=acquire(item,path,root,used)
+                if not v["transfer"]["md5_match"]:raise ValueError("MD5 mismatch; quarantine only")
+            if path.exists():
+                if not path.is_file() or path.is_symlink() or digest(path,"md5")!=item["expected_md5"]:
+                    raise ValueError("Local bytes mismatch; left unchanged")
+                v.update(md5_verified=True,sha256=digest(path),size_bytes=path.stat().st_size)
+                v["fits"]=inspect_fits(path,item)
+                v["evidence"]=f9d_header_evidence(path,item)
+                v["status"]="HEADER_AND_ARRAY_EVIDENCE_NOT_ADOPTED"
+        except Exception as exc:
+            v.update(status="BLOCKED",error=type(exc).__name__,message=str(exc))
+        results.append(v)
+        print("CCD-F9d",*key,v["status"],flush=True)
+    triplets={}
+    from astropy.coordinates import SkyCoord
+    for exp in F9C_PILOT:
+        rows=[v for v in results if v["expnum"]==exp]
+        ready=len(rows)==3 and all(v["status"]=="HEADER_AND_ARRAY_EVIDENCE_NOT_ADOPTED" for v in rows)
+        comp={}
+        if ready:
+            base=next(v for v in rows if v["role"]=="ooi")["evidence"]["wcs"]
+            for v in rows:
+                q=v["evidence"]["wcs"]
+                if base["status"]==q["status"]=="SAMPLED_CELESTIAL_WCS_NOT_ADOPTED":
+                    if base["sample_xy_pix"]!=q["sample_xy_pix"]:raise ValueError("WCS sample grid differs")
+                    x=np.asarray(base["sample_icrs_deg"]);y=np.asarray(q["sample_icrs_deg"])
+                    delta=SkyCoord(x[:,0],x[:,1],unit="deg").separation(SkyCoord(y[:,0],y[:,1],unit="deg")).arcsec
+                    comp[v["role"]]=dict(max_sampled_separation_arcsec=float(delta.max()))
+                else:comp[v["role"]]=dict(status="HOLD_WCS_EVIDENCE")
+        triplets[exp]=dict(all_product_evidence_present=ready,relative_wcs_samples=comp,
+                           status="DIAGNOSTIC_NOT_ADOPTED" if ready else "HOLD_INCOMPLETE_EVIDENCE")
+    verify_originals()
+    for v in results:
+        if v["md5_verified"] and digest(root/v["relative_path"])!=v["sha256"]:
+            raise RuntimeError("Verified product changed")
+        q=v.get("transfer",{}).get("quarantine")
+        if q is not None and (digest(root/q["relative_path"])!=q["sha256"]
+                              or digest(root/q["relative_path"],"md5")!=q["actual_md5"]):
+            raise RuntimeError("Quarantine changed")
+    for name,(pth,sha) in parents.items():
+        if digest(pth)!=sha:raise RuntimeError("Parent changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9d",git_commit=commit,git_dirty=False,science_adopted=False,
+        exact_cp_identity_verified=False,calibration_adopted=False,psf_adopted=False,
+        dq_semantics_validated=False,weight_units_validated=False,wcs_validated=False,
+        parent_sha256={k:v[1] for k,v in parents.items()},originals_unchanged=True,
+        retry_authorized=a.retry_missing_oow,retry_candidate=list(F9D_RETRY),transfer_bytes=used[0],
+        z_products_requested=0,results=results,triplets=triplets,
+        all_archive_bytes_verified=all(v["md5_verified"] for v in results),
+        policy="Retry only previous missing OOW, never overwrite. Read-only complete primary/selected headers and exact raw-filename card hits (evidence, not acceptance); sampled physical array statistics without additional scaling, full DQ value census, sampled selected-HDU WCS/relative WCS and circle boundary. No mask/unit/calibration interpretation, no new fit or science acceptance.")
+    dest=root/("ccd-f9d-90prime-evidence-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0 if all(v["all_product_evidence_present"] for v in triplets.values()) else 2
+
+
 def main():
     import sys
+    if "--ccd-f9c-report" in sys.argv[1:]:
+        return f9d_main()
     if "--ccd-f9b-report" in sys.argv[1:]:
         return f9c_main()
     p=argparse.ArgumentParser(description=__doc__)
