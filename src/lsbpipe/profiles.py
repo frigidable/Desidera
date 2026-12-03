@@ -328,3 +328,102 @@ def measure_common_native_apertures(bands, node, edges, *, subpixels=8,
                 common_cumulative_area_gate=gate(ca),common_ring_area_gate=gate(ra),
                 common_area_rtol=common_area_rtol,subpixels=subpixels,
                 status="CONDITIONAL_COMMON_SKY_FOOTPRINT_NOT_PSF_MATCHED")
+
+
+
+def cross_psf_native_apertures(design, images, valid, ivars, kernels, *, subpixels=8, truth=None):
+    """Two bands on ONE verified native grid: finite cross-PSF matching.
+
+    The caller verifies identical WCS and pixel geometry. Each band is
+    convolved with the other band's nonnegative unit-sum finite kernel.
+    Require complete input support for every contributing output pixel;
+    never zero-fill a mask and call the result valid or locally renormalize.
+    Compare unblurred and cross-convolved flux on EXACTLY the same eroded
+    output footprint. Propagate conditional white input variance through
+    the adjoint convolution, not a diagonal covariance of blurred pixels.
+    This equalizes only the supplied finite PSFs, not unknown physical
+    wings, spatial variation, upstream sky transfer or calibration.
+    """
+    from scipy.signal import fftconvolve
+    x=np.asarray(images,float);v=np.asarray(valid,bool);iv=np.asarray(ivars,float)
+    if x.ndim!=3 or x.shape[-1]!=2 or v.shape!=x.shape or iv.shape!=x.shape:
+        raise ValueError("Expected two bands on identical native raster")
+    if not np.isfinite(x[v]).all() or not np.isfinite(iv[v]).all() or np.any(iv[v]<=0):
+        raise ValueError("Invalid retained native data")
+    ks=[np.asarray(k,float) for k in kernels]
+    if len(ks)!=2 or any(k.ndim!=2 or min(k.shape)<3 or any(d%2!=1 for d in k.shape)
+                        or not np.isfinite(k).all() or np.any(k<0)
+                        or not np.isclose(k.sum(),1.,rtol=1e-10,atol=1e-12) for k in ks):
+        raise ValueError("Need two normalized odd finite nonnegative PSFs")
+    common=np.ones(x.shape[:2],bool)
+    for j in range(2):
+        footprint=(ks[1-j]>0).astype(float)
+        count=fftconvolve(v[...,j].astype(float),footprint,mode="same")
+        if np.max(abs(count-np.rint(count)))>1e-5:
+            raise ValueError("Numerically unstable convolution support count")
+        common &= count>footprint.sum()-.5
+    # Compare with original common footprint (before erosion) as well.
+    own=np.all(v,axis=-1)
+    if any(k[k.shape[0]//2,k.shape[1]//2]<=0 for k in ks) or np.any(common&~own):
+        raise ValueError("Core kernels must include central pixel")
+    ids=np.asarray(design["flat_indices"]);W=np.asarray(design["weights"][str(subpixels)],float)
+    pa=np.asarray(design["pixel_area_arcsec2"])
+    if (W.ndim!=2 or W.shape[1]!=len(ids) or pa.shape!=(len(ids),)
+        or np.any(ids<0) or np.any(ids>=common.size) or len(np.unique(ids))!=len(ids)
+        or not np.isfinite(W).all() or np.any((W<0)|(W>1))
+        or np.any(np.diff(W,axis=0)<0) or not np.isfinite(pa).all() or np.any(pa<=0)):
+        raise ValueError("Invalid aperture weights")
+    wr=W*common.ravel()[ids]
+    area=wr@pa;area_before=(W*own.ravel()[ids])@pa
+    m=len(W)
+    T=np.tril(np.ones((m,m)));D=np.eye(m)-np.eye(m,k=-1)
+    F=np.zeros((m,2));F0=np.zeros_like(F);C=np.zeros((2*m,2*m));C0=np.zeros_like(C)
+    ft=np.zeros_like(F);ft0=np.zeros_like(F)
+    if truth is not None:
+        truth=np.asarray(truth,float)
+        if truth.shape!=x.shape or not np.isfinite(truth).all():raise ValueError("Invalid truth raster")
+    closure=0.;max_invalid_weight=0.
+    for j in range(2):
+        k=ks[1-j];mask=v[...,j];z=np.where(mask,x[...,j],0.)
+        variance=np.zeros(mask.shape);variance[mask]=1./iv[...,j][mask]
+        blurred=fftconvolve(z,k,mode="same")
+        F[:,j]=wr@blurred.ravel()[ids];F0[:,j]=wr@z.ravel()[ids]
+        if truth is not None:
+            ft[:,j]=wr@fftconvolve(truth[...,j],k,mode="same").ravel()[ids]
+            ft0[:,j]=wr@truth[...,j].ravel()[ids]
+        C0[j::2,j::2]=(wr*variance.ravel()[ids])@wr.T
+        # Adjoint weights can overlap in the original image even where
+        # output annuli do not. Preserve that overlap in the covariance.
+        A=[]
+        for weights in wr:
+            raster=np.zeros(mask.size);raster[ids]=weights
+            adj=fftconvolve(raster.reshape(mask.shape),k[::-1,::-1],mode="same")
+            leak=float(np.max(abs(adj[~mask]),initial=0.))
+            max_invalid_weight=max(max_invalid_weight,leak)
+            if leak>1e-9:raise ValueError("Invalid input contributes to matched aperture")
+            A.append(adj[mask])
+        A=np.asarray(A)
+        direct=A@z[mask]
+        np.testing.assert_allclose(direct,F[:,j],atol=1e-8,rtol=1e-10)
+        closure=max(closure,float(np.max(abs(direct-F[:,j]))))
+        C[j::2,j::2]=(A*variance[mask])@A.T
+    DD=np.kron(D,np.eye(2));TT=np.kron(T,np.eye(2))
+    def product(flux,cov):
+        ring=D@flux;rc=DD@cov@DD.T
+        np.testing.assert_allclose(TT@rc@TT.T,cov,atol=1e-8,rtol=1e-10)
+        return dict(cumulative_flux_nMgy=flux,ring_flux_nMgy=ring,
+            cumulative_white_covariance_nMgy2=cov,ring_white_covariance_nMgy2=rc,
+            cumulative_color=matched_flux_color(flux,cov,support_ok=area>0),
+            ring_color=matched_flux_color(ring,rc,support_ok=(D@area)>0))
+    result=dict(status="CONDITIONAL_FINITE_CORE_MATCH_NOT_ADOPTED",
+        common_area_arcsec2=area,original_common_area_arcsec2=area_before,
+        geometric_area_arcsec2=design["geometric_area_arcsec2"],
+        pre_match_same_footprint=product(F0,C0),matched=product(F,C),
+        direct_adjoint_closure_nMgy=closure,max_invalid_adjoint_weight=max_invalid_weight)
+    if truth is not None:
+        result.update(truth_before_flux_nMgy=ft0,truth_matched_flux_nMgy=ft,
+            truth_before_color=matched_flux_color(ft0,support_ok=area>0),
+            truth_matched_color=matched_flux_color(ft,support_ok=area>0),
+            truth_before_ring_color=matched_flux_color(D@ft0,support_ok=(D@area)>0),
+            truth_matched_ring_color=matched_flux_color(D@ft,support_ok=(D@area)>0))
+    return result
