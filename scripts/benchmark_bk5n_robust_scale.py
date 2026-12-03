@@ -2424,7 +2424,151 @@ def recovery13_self_test():
     return True
 
 
+APERTURE_F6A_SHA="81dc968842b6024c8e1f32447354c3321596f4ad6120e2e591b6e033db4247b5"
+
+
+def f6b_pair(measurements,kind,gate=None):
+    from lsbpipe.profiles import matched_flux_color
+    keys=("cumulative","ring")
+    out={}
+    for k in keys:
+        flux=np.column_stack([measurements[b][f"{k}_flux_nMgy"] for b in ("g","r")])
+        C=np.zeros((2*len(flux),2*len(flux)))
+        for j,b in enumerate(("g","r")):
+            C[j::2,j::2]=measurements[b][f"{k}_white_covariance_nMgy2"]
+        out[k]=matched_flux_color(flux,C,support_ok=None if gate is None else gate[k])
+    return dict(kind=kind,**out)
+
+
+def f6b_synthetic():
+    """Actual TAN WCS; no measured BK5N pixels resampled onto synthetic grids."""
+    from astropy.wcs import WCS
+    from lsbpipe.profiles import measure_common_native_apertures,matched_flux_color
+    ra0,dec0=150.,68.
+    cosdec=np.cos(np.deg2rad(dec0))
+    node=np.array([.4,-.7,.72,31.])
+    edges=np.array([0.,5.,10.,20.,25.])
+    bands={}
+    for b,scale,theta,shape,crpix,ratio in (
+        ("g",.8,13.,(91,93),[46.3,45.7],.5),
+        ("r",1.1,-27.,(77,79),[40.1,38.6],1.)):
+        w=WCS(naxis=2)
+        w.wcs.ctype=["RA---TAN","DEC--TAN"]
+        w.wcs.crval=[ra0,dec0];w.wcs.crpix=crpix
+        t=np.deg2rad(theta)
+        w.wcs.cd=scale/3600.*np.array([[-np.cos(t),np.sin(t)],[np.sin(t),np.cos(t)]])
+        def forward(x,y,w=w):
+            ra,dec=w.all_pix2world(x,y,0)
+            return ((ra-ra0+180.)%360.-180.)*cosdec*3600.,(dec-dec0)*3600.
+        def inverse(e,n,w=w):
+            return w.all_world2pix((ra0+e/(cosdec*3600.))%360.,dec0+n/3600.,0)
+        yy,xx=np.indices(shape,dtype=float)
+        e,n=forward(xx,yy)
+        # Positive smooth constant-color field sampled independently in
+        # each WCS. Local projected area approximation is negligible on
+        # this small field; area quadrature is separately tested by F6a.
+        image=ratio*scale**2*(1.+.008*e-.004*n)
+        mask=~((e>0)&(e<15)&(abs(n)<15)) if b=="g" else ~((e<-7)&(abs(n)<8))
+        bands[b]=dict(corrected=image,valid=mask,inverse_variance=np.full(shape,100.),
+                      pixel_to_offsets=forward,offsets_to_pixel=inverse)
+    out={};truth=-2.5*np.log10(.5)
+    for name in ("complete","different_masks"):
+        inputs={b:dict(v,valid=np.ones_like(v["valid"]) if name=="complete" else v["valid"])
+                for b,v in bands.items()}
+        out[name]={}
+        for k in (8,16):
+            r=measure_common_native_apertures(inputs,node,edges,subpixels=k,common_area_rtol=.01)
+            gate=dict(cumulative=r["common_cumulative_area_gate"],ring=r["common_ring_area_gate"])
+            colors=f6b_pair({b:r["bands"][b]["common"] for b in ("g","r")},"COMMON_OBSERVED",gate)
+            # Independent flux ratio deliberately not labelled a matched color.
+            independent=f6b_pair({b:r["bands"][b]["independent"] for b in ("g","r")},"UNMATCHED_DIAGNOSTIC")
+            out[name][str(k)]=dict(measurements=r,common_color=colors,unmatched_ratio=independent)
+            if k==16:
+                assert gate["cumulative"][-1]
+                assert abs(colors["cumulative"]["color_ab"][-1]-truth)<.01
+                if name=="different_masks":
+                    assert abs(independent["cumulative"]["color_ab"][-1]-truth)>.05
+                    for b in ("g","r"):
+                        assert r["bands"][b]["common"]["cumulative_area_arcsec2"][-1]<r["bands"][b]["independent"]["cumulative_area_arcsec2"][-1]
+    # Explicit shared input covariance and undefined-color oracle.
+    F=np.array([[2.,4.],[-1.,2.]])
+    C=np.eye(4);C[0,1]=C[1,0]=.5
+    got=matched_flux_color(F,C)
+    np.testing.assert_allclose(got["color_ab"][0],truth,atol=1e-12)
+    np.testing.assert_allclose(got["color_sigma_mag"][0]**2,(2.5/np.log(10.))**2*(.25+.0625-.125),atol=1e-12)
+    assert not got["color_defined"][1] and np.isnan(got["color_ab"][1])
+    return out
+
+
+def native_matched_main():
+    """F6b: compact archive replay plus unequal-grid synthetic WCS tests."""
+    from lsbpipe.profiles import matched_flux_color
+    p=argparse.ArgumentParser(description="APERTURE-F6b matched native sky footprint")
+    p.add_argument("--directory",type=Path,required=True)
+    p.add_argument("--aperture-f6a-report",type=Path,required=True)
+    a=p.parse_args()
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    if sha(a.aperture_f6a_report)!=APERTURE_F6A_SHA:raise ValueError("Frozen APERTURE-F6a receipt differs")
+    prior=read(a.aperture_f6a_report,"robust-scale.json")
+    if (prior["git_commit"]!="cf90d786a034e8a27e479b7c55e0f1a714329a8e" or prior["git_dirty"]
+        or prior["science_adopted"] or prior["covariance_calibrated"] or prior["independent_validation"]
+        or not prior["originals_unchanged"] or not prior["native_fractional_self_test_pass"]
+        or prior["native_fractional_attempts"]!=26 or prior["native_fractional_measurements"]!=104
+        or prior["nonlinear_refits_performed"]):
+        raise ValueError("Unexpected APERTURE-F6a receipt")
+    rows=[]
+    for site in prior["positions"]:
+        for label,v in site.get("recovery13",{}).items():
+            f=v.get("native_fractional_apertures")
+            if f is None:continue
+            cases={}
+            for key,d in f["cases"].items():
+                area=np.asarray(d["valid_cumulative_area_arcsec2"])
+                geom=np.asarray(d["geometric_cumulative_area_arcsec2"])
+                flux=np.asarray(d["observed_cumulative_nMgy"])
+                ring=np.asarray(d["observed_ring_nMgy"])
+                model=np.asarray(d["model_infill_cumulative_nMgy"])
+                restored=np.asarray(d["restored_cumulative_nMgy"])
+                np.testing.assert_allclose(flux+model,restored,atol=1e-9,rtol=1e-10)
+                cases[key]=dict(observed_coverage_fraction=area/geom,
+                    observed_common_cumulative=matched_flux_color(flux,d["observed_white_covariance_nMgy2"],support_ok=area>0),
+                    observed_common_ring=matched_flux_color(ring,d["observed_ring_white_covariance_nMgy2"],
+                                                           support_ok=np.asarray(d["valid_ring_area_arcsec2"])>0),
+                    model_assisted_nominal_cumulative=matched_flux_color(restored),
+                    full_aperture_truth_cumulative=matched_flux_color(d["truth_cumulative_nMgy"]))
+            rows.append(dict(brick=site["brick"],center_xy_pix=site["center_xy_pix"],morphology=label,cases=cases))
+    if len(rows)!=26 or sum(len(r["cases"]) for r in rows)!=104:raise ValueError("F6a census differs")
+    synthetic=f6b_synthetic()
+    if sha(a.aperture_f6a_report)!=APERTURE_F6A_SHA or git("status","--porcelain") or git("rev-parse","HEAD")!=commit:
+        raise RuntimeError("Frozen receipt or checkout changed")
+    out=dict(stage="APERTURE-F6b",git_commit=commit,git_dirty=False,
+        parent_sha256={"aperture_f6a":APERTURE_F6A_SHA},science_adopted=False,
+        covariance_calibrated=False,independent_validation=False,
+        native_fits_read=False,nonlinear_refits_performed=False,
+        native_matched_synthetic_test_pass=True,rows=rows,synthetic=synthetic,
+        policy="Real BK5N F6a common native grid/identical retained mask archive replay, not a new native measurement; separate observed partial-footprint colors and model-assisted nominal-aperture colors, no model-assisted covariance. Unequal-grid TAN synthetic stress uses common sky intersection of native valid pixel footprints by midpoint quadrature, 8/16 subpixels, 1 percent area agreement diagnostic, no intensity reprojection, no PSF matching or scientific color adoption. Conditional white covariance only; signed flux preserved, nonpositive color undefined.")
+    root=a.directory.resolve()
+    if not root.is_dir():raise ValueError("Existing BK5N directory required")
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"aperture-f6b-matched-native-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    try:
+        with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("matched-native.json",json.dumps(clean(out),indent=2,allow_nan=False))
+        tmp.rename(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
+    import sys
+    if "--aperture-f6a-report" in sys.argv[1:]:
+        return native_matched_main()
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("directory","download-report","scene-report","aperture-report","moffat-report","geometry-report","target-report"):
         p.add_argument("--"+name,type=Path,required=True)
