@@ -550,8 +550,204 @@ def f9d_main():
     return 0 if all(v["all_product_evidence_present"] for v in triplets.values()) else 2
 
 
+F9D_SHA="11d1200b21afafebcb864a7967e09c6285a9a7a361a3800d95691f5735bb0720"
+F9A_SHA="5319b864300b6a1f97f6d0fedab8a2819a366557226bcf4a1839fef45d993337"
+
+
+def bok_header_identity(primary,selected,item):
+    """Strict 90Prime ls9 identity, independent of absent EXPNUM."""
+    import re
+    raw=str(primary["DTACQNAM"]).strip()
+    match=re.fullmatch(r"d(\d{4})\.(\d{4})\.fits",PurePosixPath(raw).name)
+    if (match is None or "".join(match.groups())!=item["expnum"]
+        or raw!=item["archive_record"]["original_filename"]
+        or str(primary["DTNSANAM"]).strip()!=item["filename"]
+        or str(primary["INSTRUME"]).strip().lower()!="90prime"
+        or str(primary["PROCTYPE"]).strip().lower()!="instcal"
+        or str(primary["PRODTYPE"]).strip().lower()!={"ooi":"image","oow":"wtmap","ood":"dqmask"}[item["role"]]
+        or {"g":"g","bokr":"r"}.get(str(primary["FILTER"]).strip())!=item["band"]
+        or str(primary["PLVER"]).strip()!=item["plver"]
+        or str(primary["PLPROCID"]).strip()!=item["plprocid"]
+        or str(selected["CCDNAME"]).strip().upper()!=item["ccdname"]
+        or str(selected["EXTNAME"]).strip().upper()!=item["ccdname"]
+        or int(selected["CCDNUM"])!=item["image_hdu"]):
+        raise ValueError("90Prime native header identity differs")
+    if primary.get("EXPNUM") not in (None,"") and int(primary["EXPNUM"])!=int(item["expnum"]):
+        raise ValueError("Conflicting EXPNUM")
+    return "".join(match.groups())
+
+
+def bok_provisional_nanomaggies(image,weight,dq,zpt):
+    """Diagnostic DR11 CCDZPT scale; OOI/OOW already per-second units.
+
+    Strict CP-code-zero mask, not a reconstruction of legacypipe masks.
+    No static-mask, amplifier, shot-noise or astrometric corrections yet.
+    Preserve signed image values, never estimate a sky here.
+    """
+    import numpy as np
+    x=np.asarray(image,float);w=np.asarray(weight,float);q=np.asarray(dq)
+    if x.shape!=w.shape or x.shape!=q.shape or x.ndim!=2 or q.dtype.kind not in "iu":
+        raise ValueError("Invalid native triplet")
+    if not np.isfinite(zpt) or not 15<zpt<35:raise ValueError("Invalid CCDZPT")
+    if not np.isin(q,np.arange(9)).all():raise ValueError("Unknown CP DQ code")
+    scale=10.**(.4*(22.5-zpt))
+    valid=np.isfinite(x)&np.isfinite(w)&(w>0)&(q==0)
+    return x*scale,np.where(valid,w/scale**2,0.),valid,scale
+
+
+def f9e_self_test():
+    import numpy as np
+    x=np.array([[-2.,3.],[4.,5.]]);w=np.array([[4.,9.],[16.,0.]])
+    q=np.array([[0,3],[7,0]],dtype=np.int16)
+    y,iv,v,s=bok_provisional_nanomaggies(x,w,q,25.)
+    np.testing.assert_allclose(s,.1)
+    np.testing.assert_allclose(y,x*.1)
+    np.testing.assert_allclose(iv,[[400.,0.],[0.,0.]])
+    assert np.array_equal(v,[[True,False],[False,False]])
+    # The code is categorical: 3 must not become two independent bit flags.
+    try:bok_provisional_nanomaggies(x,w,np.full_like(q,9),25.)
+    except ValueError:pass
+    else:raise AssertionError("Unknown code accepted")
+    return True
+
+
+def f9e_main():
+    import numpy as np
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from benchmark_bk5n_ccd_lineage import TARGET
+    p=argparse.ArgumentParser(description="CCD-F9e offline 90Prime native support and noise diagnostics")
+    for name in ("directory","ccd-f9d-report","ccd-f9a-report","download-report"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args();root=a.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    parents={"ccd_f9d":(a.ccd_f9d_report,F9D_SHA),"ccd_f9a":(a.ccd_f9a_report,F9A_SHA),
+             "download":(a.download_report,DOWNLOAD_SHA)}
+    data={k:frozen(pth,sha) for k,(pth,sha) in parents.items()}
+    old=data["ccd_f9d"];inv=data["ccd_f9a"]
+    if (old["git_commit"]!="8b302ccbf3fc39db926bcc4db7f6172d25c7ca36"
+        or old["git_dirty"] or old["science_adopted"] or not old["all_archive_bytes_verified"]
+        or not old["originals_unchanged"] or old["z_products_requested"]!=0
+        or inv["git_commit"]!="f143ee855bb1e6b3a9e4fd7c5149243666421fcc"):
+        raise ValueError("Unexpected frozen receipt")
+    records={(r["expnum"],r["role"]):r for r in old["results"]}
+    if len(records)!=12 or len(old["results"])!=12:raise ValueError("Pilot census differs")
+    originals={v["relative_path"]:v for v in data["download"]["results"]}
+    if len(originals)!=22 or len(data["download"]["results"])!=22:raise ValueError("Original census differs")
+    def verify():
+        for rel,v in originals.items():
+            f=root/rel
+            if f.is_symlink() or v["state"]!="DOWNLOADED" or f.stat().st_size!=v["size_bytes"] or digest(f)!=v["sha256"]:
+                raise ValueError("Original differs: "+rel)
+        for v in records.values():
+            path=root/v["relative_path"]
+            if (path.is_symlink() or not v["md5_verified"] or digest(path)!=v["sha256"]
+                or digest(path,"md5")!=v["expected_md5"] or path.stat().st_size!=v["size_bytes"]):
+                raise ValueError("Pilot bytes differ: "+str(path))
+    verify();assert f9e_self_test()
+    target=SkyCoord(*TARGET,unit="deg",frame="icrs")
+    rows=[]
+    for exp,(band,ccd,hdu) in F9C_PILOT.items():
+        rr=[records[exp,k] for k in ("ooi","oow","ood")]
+        candidates=[v for v in inv["candidates"] if v["physical_ccd_identity"]==["90prime",exp,ccd,band]]
+        if len(candidates)!=1:raise ValueError("Missing pilot lineage")
+        mm=[v["metadata"] for v in candidates[0]["appearances"]]
+        fields=("ccdzpt","sig1","exptime","mjd_obs","ccdraoff","ccddecoff","ccdskycounts","plver","plprocid")
+        if not mm or any(any(m[k]!=mm[0][k] for k in fields) for m in mm):raise ValueError("Calibration metadata conflicts")
+        m=mm[0];zpt=float(m["ccdzpt"]);headers=[];arrays=[];wcs=[]
+        for r in rr:
+            if r["image_hdu"]!=hdu or r["ccdname"]!=ccd or r["band"]!=band:raise ValueError("Pilot HDU differs")
+            with fits.open(root/r["relative_path"],mode="readonly",memmap=True) as hdul:
+                hdul.verify("exception")
+                h=hdul[hdu];p0=hdul[0].header
+                bok_header_identity(p0,h.header,r)
+                if (tuple(h.shape)!=(4096,4032) or abs(float(p0["EXPTIME"])-m["exptime"])>1e-3
+                    or abs(float(p0["MJD-OBS"])-m["mjd_obs"])>1e-8
+                    or str(p0["PLVER"])!=m["plver"] or str(p0["PLPROCID"])!=m["plprocid"]):
+                    raise ValueError("Lineage/header mismatch")
+                w=WCS(h.header,relax=True).celestial
+                # Check serialized celestial WCS including TPV/PV coefficients.
+                wcs.append(w);headers.append(dict(w.to_header(relax=True)))
+                if len(headers)>1 and headers[-1]!=headers[0]:raise ValueError("Triplet WCS differs")
+                if not arrays:
+                    ring=target.directional_offset_by(np.arange(720)*u.deg/2,210*u.arcsec)
+                    x,y=w.world_to_pixel(ring);tx,ty=w.world_to_pixel(target)
+                    if not np.isfinite([x,y]).all() or not np.isfinite([tx,ty]).all():raise ValueError("Invalid target WCS")
+                    x0=max(0,int(np.floor(min(x.min(),tx)))-8);x1=min(h.shape[1],int(np.ceil(max(x.max(),tx)))+9)
+                    y0=max(0,int(np.floor(min(y.min(),ty)))-8);y1=min(h.shape[0],int(np.ceil(max(y.max(),ty)))+9)
+                    if not (x0<x1 and y0<y1):raise ValueError("Empty crop")
+                arrays.append(np.array(h.section[y0:y1,x0:x1],copy=True))
+        x,w,q=arrays;image,iv,valid,scale=bok_provisional_nanomaggies(x,w,q,zpt)
+        yy,xx=np.mgrid[y0:y1,x0:x1]
+        radius=wcs[0].pixel_to_world(xx,yy).icrs.separation(target).arcsec
+        if not np.isfinite(radius).all():raise ValueError("Nonfinite sky radii")
+        # No sample within 210 arcsec may touch a crop edge that is not
+        # also a detector edge. This checks sampled pixels, not exact area.
+        for edge,on_detector in ((radius[0],y0==0),(radius[-1],y1==4096),
+                                 (radius[:,0],x0==0),(radius[:,-1],x1==4032)):
+            if not on_detector and np.any(edge<=210):raise ValueError("Crop guard failed")
+        def region_stats(mask):
+            v=valid&mask;n=int(mask.sum());nv=int(v.sum())
+            hist={str(int(k)):int(c) for k,c in zip(*np.unique(q[mask],return_counts=True))}
+            out=dict(in_detector_center_count=n,valid_count=nv,cp_dq_histogram=hist,
+                     valid_fraction_of_in_detector_centers=nv/n if n else None)
+            if nv:
+                vals=image[v];wt=iv[v]
+                out.update(median_image_nMgy=float(np.median(vals)),
+                           median_white_sigma_nMgy=float(1/np.sqrt(np.median(wt))),
+                           robust_image_width_nMgy=float(np.diff(np.percentile(vals,[16,84]))[0]/2))
+            return out
+        regions={str(r):region_stats(radius<=r) for r in (75,100,150,210)}
+        outer=(radius>100)&(radius<=210)
+        # Adjacent differences reduce smooth sky gradients. Use disjoint
+        # pairs, no source selection beyond CP DQ and valid weight.
+        noise={}
+        for axis in (0,1):
+            z=np.swapaxes(image,0,axis);ivv=np.swapaxes(iv,0,axis);v=np.swapaxes(valid&outer,0,axis)
+            length=(z.shape[0]//2)*2
+            good=v[:length:2]&v[1:length:2]
+            left=z[:length:2][good];right=z[1:length:2][good]
+            var=1/ivv[:length:2][good]+1/ivv[1:length:2][good]
+            diff=(left-right)/np.sqrt(var)
+            noise[str(axis)]=dict(pair_count=int(diff.size),median=float(np.median(diff)) if diff.size else None,
+                robust_sigma=float(1.4826*np.median(abs(diff-np.median(diff)))) if diff.size else None)
+        ow=rr[1]["evidence"]["sample_statistics"]["quantiles"]["median"]
+        sigma=scale/np.sqrt(ow)
+        rows.append(dict(expnum=exp,band=band,ccdname=ccd,hdu=hdu,
+             identity_status="MATCH_DTACQNAM_DTNSANAM_PLVER_PLPROCID_CCD",crop_xyxy=[x0,y0,x1,y1],
+             ccdzpt=zpt,provisional_nMgy_per_native_unit=scale,
+             archived_sig1_nMgy=m["sig1"],sample_weight_sigma_nMgy=float(sigma),
+             sample_sigma_over_sig1=float(sigma/m["sig1"]),regions=regions,
+             outer_adjacent_pair_noise=noise,outer_region=region_stats(outer),
+             astrometric_offsets_arcsec=[m["ccdraoff"],m["ccddecoff"]]))
+        print("CCD-F9e",exp,band,regions["75"]["valid_fraction_of_in_detector_centers"],noise,flush=True)
+        del arrays,x,w,q,image,iv,valid,yy,xx,radius
+    verify()
+    for name,(pth,sha) in parents.items():
+        if digest(pth)!=sha:raise RuntimeError("Parent changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9e",git_commit=commit,git_dirty=False,science_adopted=False,
+        originals_unchanged=True,calibration_adopted=False,psf_adopted=False,
+        static_mask_applied=False,shotnoise_correction_applied=False,amp_correction_applied=False,
+        astrometric_correction_applied=False,independence_certified=False,exact_cp_identity_verified=False,
+        parent_sha256={k:v[1] for k,v in parents.items()},self_test_pass=True,rows=rows,
+        policy="Strict 90Prime DTACQNAM/DTNSANAM/processing/header identity; frozen DR11 CCDZPT provisional native flux scale, no repeated EXPTIME division; CP categorical codes all nonzero excluded, NOT full legacypipe remapping. Native sampled center counts within spherical radii on cropped detector, no full aperture coverage claim. Adjacent disjoint difference MAD in outer 100-210 arcsec region, no independent source masking. No static mask, amp or astrometric correction, no shot-noise model, sky fitting or adopted calibration.")
+    dest=root/("ccd-f9e-90prime-native-support-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     import sys
+    if "--ccd-f9d-report" in sys.argv[1:]:
+        return f9e_main()
     if "--ccd-f9c-report" in sys.argv[1:]:
         return f9d_main()
     if "--ccd-f9b-report" in sys.argv[1:]:
