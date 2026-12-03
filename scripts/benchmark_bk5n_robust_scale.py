@@ -2565,8 +2565,197 @@ def native_matched_main():
     return 0
 
 
+APERTURE_F6B_SHA="0f9134da4309069bac5d5841d9194f53ead42db44f03e47bc439b9c06d4db8f3"
+PSF_WINGS_SHA="f01d7a4f1b00caf5661a4fe440f206e0083748e0c0990fb7f91625a6e4243036"
+
+
+def psf_f3a_self_test(kernels):
+    from lsbpipe.profiles import cross_psf_native_apertures
+    from lsbpipe.geometry import sky_fractional_aperture_weights
+    yy,xx=np.indices((121,121),dtype=float)
+    e=xx-60.2;n=yy-59.7
+    des=sky_fractional_aperture_weights(xx,yy,e,n,[0.,0.,.8,31.],
+        [0.,5.,10.,20.,30.],lambda x,y:(x-60.2,y-59.7),subpixels=(8,))
+    intrinsic=np.exp(-np.hypot(e,n)/5.)
+    x=np.stack([.5*fftconvolve(intrinsic,kernels[0],mode="same"),
+                      fftconvolve(intrinsic,kernels[1],mode="same")],axis=-1)
+    v=np.ones_like(x,bool);v[60,81,0]=False;v[39,62,1]=False
+    iv=np.full_like(x,4.)
+    r=cross_psf_native_apertures(des,x,v,iv,kernels,truth=x)
+    good=r["matched"]["cumulative_color"]["color_defined"]
+    assert good.any()
+    np.testing.assert_allclose(r["matched"]["cumulative_color"]["color_ab"][good],
+                               -2.5*np.log10(.5),atol=1e-10,rtol=0)
+    # Arbitrary values in masked pixels must not affect valid flux.
+    x2=x.copy();x2[~v]=1e12
+    r2=cross_psf_native_apertures(des,x2,v,iv,kernels)
+    np.testing.assert_allclose(r["matched"]["cumulative_flux_nMgy"],
+                               r2["matched"]["cumulative_flux_nMgy"],atol=1e-10,rtol=0)
+    # Independent tiny explicit matrix oracle, asymmetric kernels included.
+    k1=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    k2=np.array([[.1,0.,.1],[0.,.4,.2],[.1,0.,.1]])
+    small=np.arange(98,dtype=float).reshape(7,7,2)/10.-3.
+    mask=np.ones_like(small,bool);mask[1,1,0]=False
+    iv=np.full_like(small,4.)
+    w=np.zeros((2,49));w[0,24]=.6;w[1]=w[0];w[1,25]=1.
+    design=dict(flat_indices=np.arange(49),weights={"8":w},
+                pixel_area_arcsec2=np.ones(49),geometric_area_arcsec2=np.array([.6,1.6]))
+    r=cross_psf_native_apertures(design,small,mask,iv,[k1,k2])
+    for j,k in enumerate((k2,k1)):
+        L=np.zeros((2,49))
+        for i in range(2):
+            for out in np.flatnonzero(w[i]):
+                oy,ox=divmod(int(out),7)
+                for dy in range(-1,2):
+                    for dx in range(-1,2):
+                        L[i,(oy-dy)*7+ox-dx]+=w[i,out]*k[dy+1,dx+1]
+        np.testing.assert_allclose(r["matched"]["cumulative_flux_nMgy"][:,j],L@small[...,j].ravel(),atol=1e-10)
+        np.testing.assert_allclose(r["matched"]["cumulative_white_covariance_nMgy2"][j::2,j::2],L@L.T/4.,atol=1e-10)
+    return True
+
+
+def psf_f3a_main():
+    """F3a: native finite-core cross matching, frozen injected scenes."""
+    from lsbpipe.profiles import cross_psf_native_apertures
+    from lsbpipe.geometry import sky_fractional_aperture_weights
+    from benchmark_bk5n_joint_scene import TOTAL_EDGES
+    p=argparse.ArgumentParser(description="PSF-F3a strict finite-core matched native profiles")
+    for name in ("directory","download-report","aperture-report","moffat-report","psf-wing-report",
+                 "psf-f6a-parent","psf-f6b-parent"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args();root=a.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    inputs={"download":(a.download_report,DOWNLOAD_SHA),"aperture":(a.aperture_report,AP_SHA),
+            "moffat":(a.moffat_report,MOFFAT_SHA),"wings":(a.psf_wing_report,PSF_WINGS_SHA),
+            "aperture_f6a":(a.psf_f6a_parent,APERTURE_F6A_SHA),
+            "aperture_f6b":(a.psf_f6b_parent,APERTURE_F6B_SHA)}
+    for name,(path,digest) in inputs.items():
+        if sha(path)!=digest:raise ValueError("Frozen receipt differs: "+name)
+    prior=read(a.psf_f6a_parent,"robust-scale.json");f6b=read(a.psf_f6b_parent,"matched-native.json")
+    wings=read(a.psf_wing_report,"psf-wings.json")
+    ap=read(a.aperture_report,"aperture-report.json");ps=read(a.moffat_report,"psf0-report.json")
+    if (prior["git_commit"]!="cf90d786a034e8a27e479b7c55e0f1a714329a8e"
+        or f6b["git_commit"]!="4d44c9b981423a03f607a61dc9881288dd69e38d"
+        or f6b["parent_sha256"]!={"aperture_f6a":APERTURE_F6A_SHA}
+        or not f6b["native_matched_synthetic_test_pass"] or prior["native_fractional_attempts"]!=26
+        or any(v["science_adopted"] or v["git_dirty"] for v in (prior,f6b,wings,ps))
+        or not prior["originals_unchanged"] or wings["wings_validated"] or not ps["core_only"]):
+        raise ValueError("Unexpected frozen parent state")
+    receipt=json.loads(a.download_report.read_text(encoding="utf-8-sig"))
+    entries={e["relative_path"]:e for e in receipt["results"]}
+    if len(entries)!=22 or len(receipt["results"])!=22:raise ValueError("Unexpected originals census")
+    for rel,d in entries.items():
+        if d["state"]!="DOWNLOADED" or sha(root/rel)!=d["sha256"]:raise ValueError("Input differs: "+rel)
+    def frame_for(brick,b):
+        f=load_native_legacy_quartet(root,release=RELEASE,region=REGION,brick=brick,band=b)
+        for k,digest in f.source_evidence["local_hashes"].items():
+            rel=Path(f.source_evidence["files"][k]).relative_to(root).as_posix()
+            if entries[rel]["sha256"]!=digest:raise ValueError("Quartet hash mismatch")
+        return f
+    catalog=[]
+    for brick in BRICKS:
+        f=frame_for(brick,"g")
+        m=read_native_tractor_gaia(root,release=RELEASE,region=REGION,brick=brick,frame=f,include_nonprimary=True)
+        rel=Path(m.source_path).relative_to(root).as_posix()
+        if m.source_sha256!=entries[rel]["sha256"]:raise ValueError("Tractor mismatch")
+        catalog.extend(dict(s,source_brick=brick) for s in m.rows)
+        del f,m
+    if sum(ident(s)==TARGET_ID for s in catalog)!=1:raise ValueError("Target identity differs")
+    cra=np.array([s["ra_deg"] for s in catalog]);cdec=np.array([s["dec_deg"] for s in catalog])
+    sizes=np.array([max(0.,float(s["shape_r_arcsec"] or 0.)) for s in catalog])
+    sig=np.array([s["type"]=="PSF" and significant_astrometry(s) for s in catalog],bool)
+    ordinary=np.array([s["brick_primary"] and ident(s)!=TARGET_ID for s in catalog],bool)
+    width=float(ap["reference_common_core_fwhm_arcsec"]);node=np.asarray(prior["node"],float)
+    kernels={}
+    with zipfile.ZipFile(a.moffat_report) as z:
+        for b in FIT_BANDS:
+            raw=z.read(b+"-kernel.npy")
+            if ps["bands"][b]["status"]!="EXPERIMENTAL_CORE_ONLY" or hashlib.sha256(raw).hexdigest()!=ps["bands"][b]["kernel_sha256"]:
+                raise ValueError("Frozen core mismatch")
+            kernels[b]=np.load(io.BytesIO(raw),allow_pickle=False)
+    assert psf_f3a_self_test([kernels[b] for b in FIT_BANDS])
+    rows=[]
+    for brick in BRICKS:
+        frames={b:frame_for(brick,b) for b in BANDS}
+        g=frames["g"];w=g.wcs;area=float(g.local_pixel_area_arcsec2);scale=np.sqrt(area)
+        if any(f.native_grid_fingerprint!=g.native_grid_fingerprint for f in frames.values()):
+            raise ValueError("Common grid differs")
+        px,py=w.all_world2pix(cra,cdec,0);pos=np.column_stack((px,py))
+        if not np.isfinite(pos).all():raise ValueError("Nonfinite catalogue position")
+        for site in prior["positions"]:
+            if site["brick"]!=brick or site["status"]!="EVALUATED_NOT_ADOPTED":continue
+            cx,cy=site["center_xy_pix"];x0,y0,x1,y1=site["window_xyxy"]
+            sl=np.s_[y0:y1,x0:x1];yy,xx=np.mgrid[y0:y1,x0:x1]
+            ra0,dec0=map(float,w.all_pix2world(cx,cy,0))
+            def forward(x,y):
+                ra,dec=w.all_pix2world(x,y,0)
+                return (ra-ra0)*np.cos(np.deg2rad(dec0))*3600.,(dec-dec0)*3600.
+            e,n=forward(xx,yy);rad,_=ellipse(e,n,node);geom=rad<75.
+            hard=np.logical_and.reduce([f.valid[sl] for f in frames.values()])
+            own=~g.mask_reasons["NPRIMARY"][sl]
+            if any(not np.array_equal(own,~f.mask_reasons["NPRIMARY"][sl]) for f in frames.values()):
+                raise ValueError("Ownership mismatch")
+            hard &= own;lp=pos-[x0,y0]
+            base=hard&~circle_union(hard.shape,lp[sig],np.full(int(sig.sum()),3*width/scale))
+            partition=circle_union(hard.shape,lp[ordinary],np.minimum(30.,np.maximum(3*width,3*sizes[ordinary]))/scale)
+            if (native_boolean_mask_sha256(base&geom)!=site["support_sha256"]
+                or native_boolean_mask_sha256(partition)!=site["partition_sha256"]
+                or g.native_grid_fingerprint!=site["native_grid"]):
+                raise ValueError("Frozen support differs")
+            des=sky_fractional_aperture_weights(xx,yy,e,n,node,TOTAL_EDGES,forward,subpixels=(8,))
+            ids=des["flat_indices"];W=des["weights"]["8"]
+            point=np.zeros_like(e);point.ravel()[np.argmin((e-2.)**2+(n+2.)**2)]=1.
+            comp=np.stack([fftconvolve(point,kernels[b],mode="same") for b in FIT_BANDS],axis=-1)
+            bg=np.stack([frames[b].image_nMgy[sl] for b in FIT_BANDS],axis=-1)
+            iv=np.stack([frames[b].invvar_nMgy2[sl] for b in FIT_BANDS],axis=-1)
+            for label,rec in site["recovery13"].items():
+                if "native_fractional_apertures" not in rec:continue
+                truth=recovery13_truth(label,e,n,node,area,kernels)
+                occult=(np.hypot(e-20.,n-15.)<12.) if label=="asymmetric_envelope" else np.zeros_like(geom)
+                if native_boolean_mask_sha256(base&geom&~occult)!=rec["training_sha256"]:
+                    raise ValueError("Frozen training support differs")
+                keep=base&~occult&~(partition&~(np.hypot(e,n)<10.))
+                fit=rec["fit"]
+                corrected=bg+truth["signal"]+comp*np.asarray(rec["truth_compact_flux_nMgy"])-np.asarray(fit["sky_coefficients_nMgy_pix"])[:,0]-comp*np.asarray(fit["compact_flux_nMgy"])
+                vk=keep.ravel()[ids];old=rec["native_fractional_apertures"]["cases"]["8"]
+                np.testing.assert_allclose(W[:,vk]@corrected.reshape(-1,2)[ids][vk],old["observed_cumulative_nMgy"],rtol=1e-10,atol=1e-9)
+                np.testing.assert_allclose(W[:,vk]@des["pixel_area_arcsec2"][vk],old["valid_cumulative_area_arcsec2"],rtol=1e-10,atol=1e-9)
+                result=cross_psf_native_apertures(des,corrected,np.repeat(keep[...,None],2,axis=-1),iv,
+                            [kernels[b] for b in FIT_BANDS],truth=truth["signal"])
+                rows.append(dict(brick=brick,center_xy_pix=[cx,cy],morphology=label,result=result))
+                print("PSF-F3a",brick,cx,cy,label,"area75",result["common_area_arcsec2"][-1],flush=True)
+        del frames,g
+    if len(rows)!=26:raise ValueError("Frozen scene census differs")
+    for rel,d in entries.items():
+        if sha(root/rel)!=d["sha256"]:raise ValueError("Original changed: "+rel)
+    for name,(path,digest) in inputs.items():
+        if sha(path)!=digest:raise ValueError("Receipt changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise ValueError("Checkout changed")
+    out=dict(stage="PSF-F3a",git_commit=commit,git_dirty=False,originals_unchanged=True,
+        parent_sha256={k:v[1] for k,v in inputs.items()},science_adopted=False,covariance_calibrated=False,
+        independent_validation=False,wings_validated=False,spatial_transfer_validated=False,
+        nonlinear_refits_performed=False,self_test_pass=True,rows=rows,
+        wing_status={b:{k:wings["bands"][b][k]["status"] for k in ("p18","p20")} for b in BANDS},
+        policy="Same verified native grid and frozen 26 injection scenes with real backgrounds; finite core cross convolution of signed corrected data, strict all-input footprint erosion, same output footprint before/after, 8x8 fractional aperture, exact adjoint white covariance of original pixels. No model infill, no deconvolution or mask renormalization, no PSF-wing calibration, no new fits, no z photometry, no physical adoption. Finite core used for both injection and matching; not independent PSF validation.")
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"psf-f3a-cross-core-{stamp}.zip";tmp=dest.with_suffix(".partial")
+    try:
+        with zipfile.ZipFile(tmp,"x",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("psf-cross-core.json",json.dumps(clean(out),indent=2,allow_nan=False))
+        tmp.rename(dest)
+    finally:tmp.unlink(missing_ok=True)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     import sys
+    if "--psf-f6b-parent" in sys.argv[1:]:
+        return psf_f3a_main()
     if "--aperture-f6a-report" in sys.argv[1:]:
         return native_matched_main()
     p=argparse.ArgumentParser(description=__doc__)
