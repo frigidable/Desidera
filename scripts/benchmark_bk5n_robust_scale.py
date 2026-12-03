@@ -2752,8 +2752,149 @@ def psf_f3a_main():
     return 0
 
 
+PSF_F3A_SHA="84cc4abf13d3f5b90e70bf3e5bb84d8d9133f7aed0fdbe598422129f7f0b6ef9"
+CCD_F9A_LINEAGE_SHA="2359b6e2fe6bb7f06dd7c88ff09c1c60d9e88c9d86b118389041ca18c2e02e36"
+CCD_F9A_PREFLIGHT_SHA="ea9310b593727330e4549b426d2d0fcca61ec542ca64e526bbce32ad8db715df"
+
+
+def ccd_f9a_rectangle(bounds,center,scale):
+    """Catalogue rectangle only; no inference of valid detector coverage."""
+    a,c,b,d=map(float,bounds);x,y=map(float,center)
+    if not np.isfinite([a,c,b,d,x,y,scale]).all() or b<=a or d<=c or scale<=0:
+        raise ValueError("Invalid CCD rectangle metadata")
+    distance=float(np.hypot(max(a-x,x-b,0.),max(c-y,y-d,0.))*scale)
+    margin=float(min(x-a,b-x,y-c,d-y)*scale)
+    return dict(distance_arcsec=distance,signed_inside_margin_arcsec=margin,
+                intersects_target75=distance<=75.,intersects_outer210=distance<=210.,
+                rectangle_contains_target75=margin>=75.,rectangle_contains_outer210=margin>=210.)
+
+
+def ccd_f9a_inventory(lineage):
+    """Retain all nearby candidates and distinguish physical CCD/exposure IDs."""
+    from benchmark_bk5n_ccd_lineage import key
+    by_id={};census={}
+    for brick in BRICKS:
+        sample="dr11/"+brick
+        meta=lineage["samples"][sample];tri=lineage["dr11_rectangle_triage"][sample]
+        rows={key(row):row for row in meta["rows"]}
+        boxes={tuple(row["identity"]):row for row in tri["rows"]}
+        if len(rows)!=len(meta["rows"]) or len(boxes)!=len(tri["rows"]) or rows.keys()!=boxes.keys():
+            raise ValueError("CCD lineage identity census differs")
+        center=tri["target_xy_pix"];scale=tri["local_projected_pixel_scale_arcsec"]
+        census[brick]={}
+        for band in BANDS:
+            census[brick][band]=dict(all_rows=0,target75=0,outer210=0,contains75=0,contains210=0)
+        for ident,row in sorted(rows.items()):
+            band=ident[3]
+            if band not in census[brick]:raise ValueError("Unexpected CCD filter")
+            b=boxes[ident];bounds=b["bounds_xyxy"]
+            try:
+                q=ccd_f9a_rectangle(bounds,center,scale)
+            except ValueError:
+                # Preserve malformed metadata; do not let a bad rectangle
+                # quietly disappear from the candidate census.
+                q=dict(status="BLOCKED_INVALID_RECTANGLE")
+            if q.get("status") is None:
+                np.testing.assert_allclose(q["distance_arcsec"],b["rectangle_distance_arcsec"],rtol=1e-10,atol=1e-8)
+                if q["intersects_target75"]!=b["candidate_intersects_75arcsec_circle"]:
+                    raise ValueError("Archived target rectangle flag differs")
+            c=census[brick][band];c["all_rows"]+=1
+            if q.get("status") is None:
+                for name,flag in (("target75","intersects_target75"),("outer210","intersects_outer210"),
+                                  ("contains75","rectangle_contains_target75"),("contains210","rectangle_contains_outer210")):
+                    c[name]+=int(q[flag])
+                if not q["intersects_outer210"]:continue
+            else:
+                c["blocked_rectangles"]=c.get("blocked_rectangles",0)+1
+            rec=by_id.setdefault(ident,dict(physical_ccd_identity=ident,
+                 exposure_identity=ident[:2],band=band,appearances=[]))
+            rec["appearances"].append(dict(brick=brick,bounds_xyxy=bounds,rectangle=q,
+                     metadata=row))
+    result=[]
+    for ident,rec in sorted(by_id.items()):
+        a=rec["appearances"]
+        # Only identity/processing fields must match across appearances;
+        # coadd sky and brick clipping are allowed to differ.
+        fields=("image_filename","image_hdu","width","height","plver","plprocid")
+        conflicts=[name for name in fields if len({str(v["metadata"].get(name)) for v in a})>1]
+        missing=[name for name in ("image_filename","image_hdu","width","height")
+                 if any(v["metadata"].get(name) is None for v in a)]
+        rec.update(metadata_conflicts=conflicts,missing_identity_fields=missing,
+                   target75_candidate=any(v["rectangle"].get("intersects_target75",False) for v in a),
+                   outer210_candidate=any(v["rectangle"].get("intersects_outer210",False) for v in a),
+                   status="HOLD_METADATA_IDENTITY" if conflicts or missing else
+                          "HOLD_RECTANGLE" if any(v["rectangle"].get("status") for v in a) else
+                          "METADATA_CANDIDATE_NOT_VERIFIED")
+        result.append(rec)
+    summary={}
+    for band in BANDS:
+        rows=[v for v in result if v["band"]==band]
+        target=[v for v in rows if v["target75_candidate"]]
+        summary[band]=dict(nearby_unique_ccds=len(rows),target75_unique_ccds=len(target),
+            target75_unique_exposures=len({tuple(v["exposure_identity"]) for v in target}),
+            outer210_unique_ccds=sum(v["outer210_candidate"] for v in rows),
+            metadata_blocked=sum(v["status"]!="METADATA_CANDIDATE_NOT_VERIFIED" for v in rows))
+    return dict(brick_census=census,band_summary=summary,candidates=result)
+
+
+def ccd_f9a_main():
+    p=argparse.ArgumentParser(description="CCD-F9a offline metadata inventory; no FITS or archive requests")
+    for name in ("directory","ccd-f9a-lineage-report","ccd11a-parent","psf-f3a-report"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args();root=a.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    sources={"lineage":(a.ccd_f9a_lineage_report,CCD_F9A_LINEAGE_SHA),
+             "ccd11a":(a.ccd11a_parent,CCD_F9A_PREFLIGHT_SHA),
+             "psf_f3a":(a.psf_f3a_report,PSF_F3A_SHA)}
+    for name,(path,digest) in sources.items():
+        if sha(path)!=digest:raise ValueError("Frozen receipt differs: "+name)
+    lineage=json.loads(a.ccd_f9a_lineage_report.read_text(encoding="utf-8-sig"))
+    pre=json.loads(a.ccd11a_parent.read_text(encoding="utf-8-sig"))
+    psf=read(a.psf_f3a_report,"psf-cross-core.json")
+    if (not lineage["metadata_audit_complete"] or not lineage["originals_unchanged"]
+        or lineage["parent_sha256"]!={"download":DOWNLOAD_SHA} or not lineage["metadata_only"]
+        or pre["parent_sha256"]["lineage"]!=CCD_F9A_LINEAGE_SHA
+        or pre["strict_exposures"]!=["77275"] or pre["quarantine_used"]
+        or psf["git_commit"]!="246b878052083c40a917069f13498e671698ede5"
+        or len(psf["rows"])!=26 or not psf["self_test_pass"] or psf["wings_validated"]
+        or any(v["science_adopted"] or v["git_dirty"] for v in (lineage,pre,psf))):
+        raise ValueError("Unexpected frozen receipt state")
+    # Rectangle geometry oracle, including an anchor outside the box.
+    q=ccd_f9a_rectangle([0,0,400,400],[200,200],1.)
+    assert q["rectangle_contains_target75"] and not q["rectangle_contains_outer210"]
+    q=ccd_f9a_rectangle([0,0,400,400],[430,440],1.)
+    assert q["distance_arcsec"]==50. and q["intersects_target75"] and not q["rectangle_contains_target75"]
+    assert not ccd_f9a_rectangle([0,0,400,400],[701,200],1.)["intersects_outer210"]
+    inv=ccd_f9a_inventory(lineage)
+    zmain={tuple(v["physical_ccd_identity"])[1:3] for v in inv["candidates"] if v["band"]=="z"
+           and any(w["brick"]=="1508p682" and w["rectangle"].get("intersects_target75") for w in v["appearances"])}
+    from benchmark_bk5n_ccd_archive import EXPECTED
+    if zmain!=EXPECTED:raise ValueError("Historical z candidate census differs")
+    for name,(path,digest) in sources.items():
+        if sha(path)!=digest:raise RuntimeError("Receipt changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9a",status="METADATA_INVENTORY_NOT_ADOPTED",git_commit=commit,git_dirty=False,
+             parent_sha256={k:v[1] for k,v in sources.items()},science_adopted=False,independence_certified=False,
+             calibration_adopted=False,psf_adopted=False,metadata_only=True,native_fits_read=False,
+             archive_requests=False,downloads=False,synthetic_self_test_pass=True,
+             historical_z_preflight=pre["exposures"],**inv,
+             policy="Offline inventory of existing DR11 two-brick CCD lineage. Candidate distance to archived coadd bounding rectangle; 75 arcsec target and 210 arcsec outer radius triage only, not exact native CCD coverage. Deduplicate physical CCD and exposure identities, preserve all appearances and processing metadata, flag inconsistent or missing identity. No archive product discovery, no guessed URLs, no science adoption or quarantine use.")
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"ccd-f9a-lineage-inventory-{stamp}.json"
+    with dest.open("x",encoding="utf-8") as f:json.dump(clean(out),f,indent=2,allow_nan=False)
+    print(json.dumps(inv["band_summary"],indent=2),flush=True)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     import sys
+    if "--ccd-f9a-lineage-report" in sys.argv[1:]:
+        return ccd_f9a_main()
     if "--psf-f6b-parent" in sys.argv[1:]:
         return psf_f3a_main()
     if "--aperture-f6a-report" in sys.argv[1:]:
