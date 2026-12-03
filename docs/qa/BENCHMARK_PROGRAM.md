@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a AND CCD-F9a COMPLETE_WITH_LIMITATIONS / CCD-F9b READY / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a AND CCD-F9a/b COMPLETE_WITH_LIMITATIONS / CCD-F9c READY / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -151,3 +151,6 @@ PSF-F3a executed: 26 scenes, median common area 31.08% at 75 arcsec after strict
 
 
 CCD-F9a executed: 18 CCDs / 15 unique exposures within 210 arcsec rectangle triage, 14 CCDs / 12 exposures within 75 arcsec. CCD-F9b metadata-only archive lookup ready, checkpoint section 64. No FITS acquisition or quarantine promotion authorized; no next-object/holdout transfer.
+
+
+CCD-F9b executed: 31 HTTP200 receipts, 15 exact metadata triplets, 45 unique ls9 products. Historical z OOD mismatches unresolved. CCD-F9c four-exposure g/r pilot (12 files) ready for explicit opt-in bounded retrieval, checkpoint section 65. No z acquisition, alternate reduction substitution, next object or holdout transfer.
