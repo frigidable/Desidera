@@ -190,7 +190,171 @@ def inspect_fits(path,item):
                     selected_header=selected,expnum_header_match=exp_ok,ccd_header_match=ccd_ok,
                     header_identity_status="MATCH" if exp_ok and ccd_ok else "HOLD_HEADER_IDENTITY")
 
+F9B_SHA="f64248434cea792fa775d172bfdf7dfa1c6e8ec3d10d984691cd3a2fa027bcdf"
+F9C_PILOT={"82230079":("g","CCD3",3),"82470062":("g","CCD2",2),
+           "82560060":("r","CCD3",3),"82560079":("r","CCD2",2)}
+
+
+def f9c_manifest(receipt):
+    """Replay all F9b responses; select four predeclared g/r pilot exposures."""
+    if (receipt["stage"]!="CCD-F9b" or receipt["git_commit"]!="c7daab4ac964be6ee577218b16e9d49fd43df1c6"
+        or receipt["git_dirty"] or receipt["science_adopted"] or not receipt["metadata_only"]
+        or receipt["downloads"] or receipt["native_fits_read"]
+        or not receipt["service_control_pass"] or receipt["exact_cp_identity_verified"]
+        or receipt["exposure_count"]!=15 or receipt["triplet_metadata_candidates"]!=15):
+        raise ValueError("Unexpected F9b receipt")
+    if len(replay(receipt["control_query"],["md5sum"],[],1))!=1:
+        raise ValueError("Control replay failed")
+    items=[];all_ids=set();all_names=set();exps=set();nccds=0
+    for row in receipt["rows"]:
+        exp=row["expnum"];cam=row["camera"];band=row["band"]
+        if (cam,exp) in exps:raise ValueError("Duplicate exposure")
+        exps.add((cam,exp));nccds+=len(row["ccds"])
+        records={}
+        for field in ("archive_filename","original_filename"):
+            q=row["queries"][field]
+            rs=replay(q,FIELDS,[[field,row["prefix"],"contains"]],100)
+            if rs!=q["rows"] or q["parse_status"]!="PARSED" or q["limit_reached"]:
+                raise ValueError("Query replay differs")
+            for rec in rs:
+                key=rec["md5sum"].lower()
+                if key in records and records[key]!=rec:raise ValueError("Conflicting record")
+                records[key]=rec
+        if row["result"]["status"]!="METADATA_TRIPLET_CANDIDATE_NOT_VERIFIED":
+            raise ValueError("Blocked archive metadata")
+        if cam=="90prime" and band in ("g","r") and len(exp)==8 and exp.isdigit():
+            rawname="d"+exp[:4]+"."+exp[4:]+".fits";instrument="90prime";token=band;prefix="ksb"
+        elif cam=="mosaic" and band=="z" and exp.isdigit():
+            rawname="mos3."+exp+".fits";instrument="mosaic3";token="zd";prefix="k4m"
+        else:raise ValueError("Unexpected camera/filter")
+        import re
+        if not re.fullmatch(prefix+r"_\d{6}_\d{6}",row["prefix"]):
+            raise ValueError("Unexpected prefix")
+        for role in ("ooi","oow","ood"):
+            name=row["prefix"]+"_"+role+"_"+token+"_ls9.fits.fz"
+            if role=="ooi" and name!=row["ooi_basename"]:raise ValueError("OOI mismatch")
+            matches=[v for v in records.values() if PurePosixPath(v["archive_filename"]).name==name]
+            stored=row["result"]["products"][role]
+            if (len(matches)!=1 or stored["matching_records"]!=matches or stored["expected_basename"]!=name
+                or stored["status"]!="METADATA_EXACT_BASENAME_CANDIDATE"):
+                raise ValueError("Exact basename replay differs")
+            rec=matches[0];md5=rec["md5sum"].lower()
+            if (rec["instrument"]!=instrument or rec["proc_type"]!="instcal"
+                or PurePosixPath(rec["original_filename"]).name!=rawname
+                or name in all_names or md5 in all_ids):
+                raise ValueError("Archive record identity differs")
+            all_names.add(name);all_ids.add(md5)
+            if exp not in F9C_PILOT:continue
+            b,ccd,hdu=F9C_PILOT[exp]
+            if cam!="90prime" or band!=b or len(row["ccds"])!=1:
+                raise ValueError("Pilot identity differs")
+            c=row["ccds"][0]
+            if (c["ccdname"]!=ccd or c["image_hdu"]!=hdu or not c["rectangle_contains75"]
+                or not c["target75_candidate"] or (c["height"],c["width"])!=(4096,4032)):
+                raise ValueError("Pilot CCD metadata differs")
+            items.append(dict(expnum=exp,camera=cam,band=band,ccdname=ccd,image_hdu=hdu,
+                width=c["width"],height=c["height"],plver=c["plver"],plprocid=c["plprocid"],
+                role=role,filename=name,archive_record=rec,expected_md5=md5,url=BASE+md5+"/"))
+    if len(exps)!=15 or nccds!=18 or len(all_ids)!=45 or len(items)!=12 or {i["expnum"] for i in items}!=set(F9C_PILOT):
+        raise ValueError("Frozen manifest census differs")
+    return items
+
+
+def f9c_main():
+    p=argparse.ArgumentParser(description="CCD-F9c: bounded four-exposure 90Prime pilot")
+    p.add_argument("--directory",type=Path,required=True)
+    p.add_argument("--ccd-f9b-report",type=Path,required=True)
+    p.add_argument("--download-report",type=Path,required=True)
+    p.add_argument("--download-ls9",action="store_true")
+    args=p.parse_args()
+    root=args.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*a):
+        return subprocess.check_output(["git","-C",str(repo),*a],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    self_test()
+    receipt=frozen(args.ccd_f9b_report,F9B_SHA)
+    prior=frozen(args.download_report,DOWNLOAD_SHA)
+    originals={v["relative_path"]:v for v in prior["results"]}
+    if len(originals)!=22 or len(prior["results"])!=22 or not prior["complete"]:
+        raise ValueError("Unexpected original receipt")
+    def verify_originals():
+        for rel,v in originals.items():
+            f=root/rel
+            if v["state"]!="DOWNLOADED" or f.stat().st_size!=v["size_bytes"] or digest(f)!=v["sha256"]:
+                raise ValueError("Original differs: "+rel)
+    verify_originals()
+    items=f9c_manifest(receipt)
+    print("OFFLINE_REPLAY_PASS: 31 responses; 45 exact products; 12 pilot products",flush=True)
+    folder=root/"noirlab"
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("Existing nonsymlink noirlab directory required")
+    # Existing products including quarantined z are never overwritten or opened.
+    used=[0];results=[]
+    for item in items:
+        path=folder/item["filename"]
+        v=dict(**item,relative_path=path.relative_to(root).as_posix(),status="NOT_DOWNLOADED",
+               md5_verified=False,selected_shape_matches=False)
+        try:
+            if path.is_symlink():raise ValueError("Refuse symlink")
+            if not path.exists() and args.download_ls9:
+                v["transfer"]=acquire(item,path,root,used)
+                if not v["transfer"]["md5_match"]:
+                    raise ValueError("Archive MD5 mismatch; quarantine only")
+            if path.exists():
+                if not path.is_file() or digest(path,"md5")!=item["expected_md5"]:
+                    raise ValueError("Local bytes mismatch; left unchanged")
+                v.update(size_bytes=path.stat().st_size,sha256=digest(path),md5_verified=True)
+                v["fits"]=inspect_fits(path,item)
+                v["selected_shape_matches"]=tuple(v["fits"]["shape"])==(item["height"],item["width"])
+                v["status"]="ARCHIVE_BYTES_VERIFIED" if v["selected_shape_matches"] else "HOLD_NATIVE_SHAPE"
+        except Exception as exc:
+            v.update(status="BLOCKED",error=type(exc).__name__,message=str(exc))
+        results.append(v)
+        print(item["expnum"],item["role"],v["status"],v.get("fits",{}).get("header_identity_status",""),flush=True)
+    triplets={}
+    for exp in F9C_PILOT:
+        rows=[v for v in results if v["expnum"]==exp]
+        bytes_ok=len(rows)==3 and all(v["md5_verified"] for v in rows)
+        shape_ok=bytes_ok and all(v["selected_shape_matches"] for v in rows)
+        header_ok=shape_ok and all(v["fits"]["header_identity_status"]=="MATCH" for v in rows)
+        triplets[exp]=dict(bytes_verified=bytes_ok,selected_shapes_match=shape_ok,
+                           all_header_identities_match=header_ok,
+                           status="PILOT_BYTES_AND_HEADER_PREFLIGHT" if header_ok else "HOLD_NATIVE_PREFLIGHT")
+    verify_originals()
+    for v in results:
+        if v["md5_verified"] and digest(root/v["relative_path"])!=v["sha256"]:
+            raise RuntimeError("Downloaded product changed")
+        q=v.get("transfer",{}).get("quarantine")
+        if q is not None:
+            qp=root/q["relative_path"]
+            if digest(qp)!=q["sha256"] or digest(qp,"md5")!=q["actual_md5"]:
+                raise RuntimeError("Quarantine changed")
+    if digest(args.ccd_f9b_report)!=F9B_SHA or digest(args.download_report)!=DOWNLOAD_SHA:
+        raise RuntimeError("Parent receipt changed")
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:
+        raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9c",status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,
+        exact_cp_identity_verified=False,calibration_adopted=False,psf_adopted=False,
+        independence_certified=False,parent_sha256={"ccd_f9b":F9B_SHA,"download":DOWNLOAD_SHA},
+        git_commit=commit,git_dirty=False,offline_replay_pass=True,queries_replayed=31,
+        download_authorized=args.download_ls9,transfer_bytes=used[0],max_file_bytes=MAX_FILE,
+        max_transfer_bytes=MAX_TRANSFER,originals_unchanged=True,results=results,triplets=triplets,
+        z_products_requested=0,all_archive_bytes_verified=all(v["bytes_verified"] for v in triplets.values()),
+        all_pilot_headers_match=all(v["all_header_identities_match"] for v in triplets.values()),
+        policy="Four fixed 90Prime exposures, two per g/r, 12 whole exposure ls9 files. Reuse exact MD5 local files or opt-in bounded retrieval, no overwrite, mismatch quarantine. FITS structural and header preflight only; no WCS, DQ, weight units, processing-version or calibration acceptance. No z product access, no alternate reduction substitution, no science release.")
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=root/f"ccd-f9c-90prime-pilot-{stamp}.json"
+    with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0 if not args.download_ls9 or out["all_pilot_headers_match"] else 2
+
+
 def main():
+    import sys
+    if "--ccd-f9b-report" in sys.argv[1:]:
+        return f9c_main()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory",type=Path,required=True)
     p.add_argument("--lineage-report",type=Path,required=True)
