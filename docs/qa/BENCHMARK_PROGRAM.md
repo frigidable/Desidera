@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a AND CCD-F9a/b COMPLETE_WITH_LIMITATIONS / CCD-F9c PARTIAL / CCD-F9d READY / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a AND CCD-F9a–d COMPLETE_WITH_LIMITATIONS / CCD-F9e READY / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -157,3 +157,6 @@ CCD-F9b executed: 31 HTTP200 receipts, 15 exact metadata triplets, 45 unique ls9
 
 
 CCD-F9c partial: 11/12 products verified by archive MD5 in local report, missing 82230079 OOW timed out, all 90Prime header identities HOLD (EXPNUM not present). CCD-F9d targeted one-file retry and native evidence audit ready, checkpoint section 66. No science or calibration adoption; no z access or other acquisition.
+
+
+CCD-F9d executed: 12/12 archive products, four complete 90Prime triplets, DTACQNAM identity independently replayed from headers, exact sampled intra-triplet WCS agreement. CCD-F9e offline diagnostic native support/weight/scale reader ready, checkpoint section 67. No calibrated native science, no static-mask or amp/shotnoise correction yet, no z access or further acquisition.
