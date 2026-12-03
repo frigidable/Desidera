@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j AND APERTURE-F6a COMPLETE_WITH_LIMITATIONS / APERTURE-F6b READY / ACCURACY NOT PASSED / UNCERTAINTY, PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j AND APERTURE-F6a/b COMPLETE_WITH_LIMITATIONS / PSF-F3a READY / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -142,3 +142,6 @@ RECOVERY-13j executed (52/52 local perturbation refits; selected profiled groups
 
 
 APERTURE-F6a executed (104/104 measurements); good numerical convergence, accuracy gates unchanged. APERTURE-F6b native matched footprint and color products ready for local validation in receipt-only mode, checkpoint section 61. No calibrated uncertainty or adopted color/PSF; BK5N remains active; no other object or holdout acquisition authorized.
+
+
+APERTURE-F6b executed (104 archive color products and four TAN-WCS cases); all numeric diagnostics reproduced. PSF-F3a strict finite-core matching on frozen BK5N native scenes ready, checkpoint section 62. Physical wings remain blocked by P18/P20 cohort support; no gate relaxation or PSF adoption. No next-object or holdout acquisition authorized.
