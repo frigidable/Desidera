@@ -196,3 +196,135 @@ def half_flux_radius(result: ProfileResult, *, target_flux_nMgy: float, nonmonot
     if 0.5 * target_flux_nMgy > y[-1]:
         raise ValueError("Target half-flux not contained in sampled aperture")
     return float(np.interp(0.5 * target_flux_nMgy, y, x))
+
+
+
+def matched_flux_color(flux, covariance=None, *, support_ok=None):
+    """Positive-only color from signed paired fluxes; conditional covariance.
+
+    Flux shape (n,2), covariance interleaves the two bands at each radius.
+    The caller must establish a common sky support and PSF interpretation.
+    No clipping, upper limit or science acceptance is implied.
+    """
+    F=np.asarray(flux,float)
+    if F.ndim!=2 or F.shape[1]!=2 or not np.isfinite(F).all():
+        raise ValueError("Expected finite signed paired fluxes")
+    n=len(F)
+    ok=np.ones(n,bool) if support_ok is None else np.asarray(support_ok,bool)
+    if ok.shape!=(n,):raise ValueError("Invalid support gate")
+    positive=np.all(F>0,axis=1)
+    good=ok&positive
+    color=np.full(n,np.nan)
+    color[good]=-2.5*np.log10(F[good,0]/F[good,1])
+    out=dict(color_ab=color,positive_flux=positive,support_ok=ok,color_defined=good)
+    if covariance is not None:
+        C=np.asarray(covariance,float)
+        if (C.shape!=(2*n,2*n) or not np.isfinite(C).all()
+            or not np.allclose(C,C.T,atol=1e-10,rtol=1e-10)
+            or np.linalg.eigvalsh((C+C.T)/2)[0]<-1e-9*max(1.,np.max(abs(C)))):
+            raise ValueError("Invalid paired flux covariance")
+        J=np.zeros((n,2*n));ii=np.flatnonzero(good);a=2.5/np.log(10.)
+        J[ii,2*ii]=-a/F[ii,0];J[ii,2*ii+1]=a/F[ii,1]
+        V=J@C@J.T
+        sd=np.sqrt(np.maximum(np.diag(V),0.));sd[~good]=np.nan
+        V[~good,:]=np.nan;V[:,~good]=np.nan
+        out.update(color_covariance_mag2=V,color_sigma_mag=sd)
+    return out
+
+
+def measure_common_native_apertures(bands, node, edges, *, subpixels=8,
+                                    common_area_rtol=.01):
+    """Independent native grids, common angular aperture AND mask footprint.
+
+    bands maps band name to corrected (signed integrated flux/pixel), valid,
+    inverse_variance, pixel_to_offsets(x,y), offsets_to_pixel(e,n).
+    Callbacks use a single declared local angular chart in arcsec. A pixel is
+    valid on its whole native square; intersect these squares in sky space
+    by midpoint quadrature, not by resampling intensities. Inputs must be
+    cropped with complete aperture plus boundary guard in EVERY band.
+    Pixel flux is assumed constant per unit native pixel area inside a pixel.
+    Angular areas are corner-quadrilateral approximations. White covariance
+    is conditional on masks, calibration, sky, PSF and independent pixels;
+    no PSF matching, model infill, exact overlap or calibrated error claim.
+    """
+    from .geometry import sky_fractional_aperture_weights
+    if len(bands)<2 or not np.isfinite(common_area_rtol) or not 0<common_area_rtol<1:
+        raise ValueError("Need multiple bands and an explicit area tolerance")
+    node=np.asarray(node,float);edges=np.asarray(edges,float)
+    prepared={}
+    for name,item in bands.items():
+        image=np.asarray(item["corrected"],float);valid=np.asarray(item["valid"],bool)
+        ivar=np.asarray(item["inverse_variance"],float)
+        if image.ndim!=2 or image.shape!=valid.shape or image.shape!=ivar.shape:
+            raise ValueError("Native array shape mismatch")
+        if not np.isfinite(image[valid]).all() or not np.isfinite(ivar[valid]).all() or np.any(ivar[valid]<=0):
+            raise ValueError("Invalid values on retained native support")
+        forward=item["pixel_to_offsets"];inverse=item["offsets_to_pixel"]
+        yy,xx=np.indices(image.shape,dtype=float)
+        e,n=forward(xx,yy)
+        design=sky_fractional_aperture_weights(xx,yy,e,n,node,edges,forward,subpixels=(subpixels,))
+        ids=design["flat_indices"]
+        # Inverse consistency checked on aperture and guard, not just center.
+        rx,ry=inverse(e.ravel()[ids],n.ravel()[ids])
+        if (not np.isfinite(rx).all() or not np.isfinite(ry).all()
+            or np.max(np.hypot(rx-xx.ravel()[ids],ry-yy.ravel()[ids]))>1e-3):
+            raise ValueError("Native angular callback roundtrip failed")
+        prepared[name]=(image,valid,ivar,forward,inverse,design)
+    pa=np.deg2rad(node[3]);q=node[2];radii=edges[1:]
+    def radial(e,n):
+        a=e-node[0];b=n-node[1]
+        return np.hypot(a*np.sin(pa)+b*np.cos(pa),(a*np.cos(pa)-b*np.sin(pa))/q)
+    def membership(inverse,valid,e,n):
+        x,y=inverse(e,n)
+        finite=np.isfinite(x)&np.isfinite(y)
+        inside=finite&(x>=-.5)&(x<valid.shape[1]-.5)&(y>=-.5)&(y<valid.shape[0]-.5)
+        ok=np.zeros_like(inside)
+        ok[inside]=valid[np.floor(y[inside]+.5).astype(int),np.floor(x[inside]+.5).astype(int)]
+        return ok
+    result={}
+    offsets=(np.arange(subpixels)+.5)/subpixels-.5
+    for name,(image,valid,ivar,forward,inverse,design) in prepared.items():
+        ids=design["flat_indices"];v=valid.ravel()[ids]
+        own=design["weights"][str(subpixels)][:,v]
+        idx=ids[v];pa_pix=design["pixel_area_arcsec2"][v]
+        iy,ix=np.unravel_index(idx,image.shape)
+        counts=np.zeros_like(own,dtype=np.int32)
+        # Limit temporary coordinate allocations for large apertures.
+        for start in range(0,len(idx),32768):
+            sl=slice(start,min(start+32768,len(idx)))
+            for dy in offsets:
+                for dx in offsets:
+                    e,n=forward(ix[sl]+dx,iy[sl]+dy)
+                    rr=radial(e,n)
+                    if not np.isfinite(rr).all():raise ValueError("Invalid sample coordinates")
+                    ok=rr<radii[-1]
+                    if ok.any():
+                        for other,(_,mask,_,_,inv,_) in prepared.items():
+                            if other!=name:
+                                jj=np.flatnonzero(ok)
+                                ok[jj]=membership(inv,mask,e[jj],n[jj])
+                    counts[:,sl]+=(rr[None,:]<radii[:,None])&ok[None,:]
+        common=counts/(subpixels*subpixels)
+        if np.any(common>own+1e-12) or np.any(np.diff(common,axis=0)<0):
+            raise ValueError("Common footprint not nested/subset of own support")
+        values=image.ravel()[idx];variance=1./ivar.ravel()[idx]
+        def measure(W):
+            A=np.diff(W,axis=0,prepend=np.zeros((1,W.shape[1])))
+            flux=W@values;ring=A@values;area=W@pa_pix;ring_area=A@pa_pix
+            C=(W*variance)@W.T;Cr=(A*variance)@A.T
+            T=np.tril(np.ones((len(W),len(W))))
+            np.testing.assert_allclose(T@ring,flux,atol=1e-9,rtol=1e-10)
+            np.testing.assert_allclose(T@ring_area,area,atol=1e-9,rtol=1e-10)
+            np.testing.assert_allclose(T@Cr@T.T,C,atol=1e-9,rtol=1e-10)
+            return dict(cumulative_flux_nMgy=flux,ring_flux_nMgy=ring,
+                        cumulative_area_arcsec2=area,ring_area_arcsec2=ring_area,
+                        cumulative_white_covariance_nMgy2=C,ring_white_covariance_nMgy2=Cr)
+        result[name]=dict(independent=measure(own),common=measure(common))
+    ca=np.array([x["common"]["cumulative_area_arcsec2"] for x in result.values()])
+    ra=np.array([x["common"]["ring_area_arcsec2"] for x in result.values()])
+    def gate(a):
+        return (a.min(axis=0)>0)&(np.ptp(a,axis=0)<=common_area_rtol*a.mean(axis=0))
+    return dict(bands=result,geometric_cumulative_area_arcsec2=np.pi*q*radii**2,
+                common_cumulative_area_gate=gate(ca),common_ring_area_gate=gate(ra),
+                common_area_rtol=common_area_rtol,subpixels=subpixels,
+                status="CONDITIONAL_COMMON_SKY_FOOTPRINT_NOT_PSF_MATCHED")
