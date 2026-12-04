@@ -86,3 +86,65 @@ def test_aperture_correction_covariance_zero_variance_and_many_groups():
     w[0, 0] = .1
     with pytest.raises(ValueError, match="zero-variance"):
         conditional_aperture_correction_covariance(np.eye(2), w, v, a, b, w)
+
+
+def test_leave_site_out_moments_frozen_and_equal_site_oracle():
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.uncertainty_budget import leave_site_out_error_moments
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_robust_scale.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name=="recovery13e_moments"]
+    assert len(funcs)==1
+    ns=dict(np=np)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    a,b,c=("a",1,2),("a",3,4),("b",5,6)
+    u=np.arange(1.,17.).reshape(8,2)
+    errors={a:[100*u],b:[u,2*u],c:[3*u]}
+    kw=dict(band_order=("g","r"),n_rings=8,shrinkages=(.5,1.))
+    got=leave_site_out_error_moments(errors,a,**kw)
+    ref=ns["recovery13e_moments"](errors,a)
+    assert got["held_site"]==ref["held_site"]
+    for x,y in zip(got["training"],ref["training"]):
+        assert x["site"]==y["site"] and x["n_cases"]==y["n_cases"]
+        np.testing.assert_array_equal(x["ring_second_moment"],y["ring_second_moment"])
+    np.testing.assert_array_equal(got["raw_ring_second_moment"],ref["raw_ring_second_moment"])
+    for s in ref["candidates"]:
+        for key in ref["candidates"][s]:
+            np.testing.assert_array_equal(got["candidates"][s][key],ref["candidates"][s][key])
+    z=np.diff(u,axis=0,prepend=np.zeros((1,2))).ravel()
+    np.testing.assert_allclose(got["raw_ring_second_moment"],5.75*np.outer(z,z),atol=1e-12)
+    assert not got["covariance_calibrated"] and not got["additional_ivar_permitted"]
+
+
+def test_leave_site_out_moments_held_site_unread_and_replication_invariant():
+    from lsbpipe.photometry.uncertainty_budget import leave_site_out_error_moments
+    class Withheld:
+        def __array__(self,*args,**kwargs):
+            raise AssertionError("Held truth must not be accessed")
+    a,b,c=("a",1,2),("a",3,4),("b",5,6)
+    u=np.arange(1.,7.).reshape(3,2)
+    errors={a:Withheld(),b:[u,2*u],c:[3*u]}
+    kw=dict(band_order=("r","g"),n_rings=3,shrinkages=(.5,1.))
+    got=leave_site_out_error_moments(errors,a,**kw)
+    errors[b]=[u,2*u]*5
+    alt=leave_site_out_error_moments(errors,a,**kw)
+    np.testing.assert_array_equal(got["raw_ring_second_moment"],alt["raw_ring_second_moment"])
+    assert [v["n_cases"] for v in alt["training"]]==[10,1]
+    assert all(v["site"]!=list(a) for v in alt["training"])
+
+
+def test_leave_site_out_moments_invalid_training_and_shrinkage():
+    from lsbpipe.photometry.uncertainty_budget import leave_site_out_error_moments
+    a,b,c=("a",1,2),("a",3,4),("b",5,6)
+    u=np.arange(1.,7.).reshape(3,2)
+    errors={a:[u],b:[u],c:[u]}
+    kw=dict(band_order=("g","r"),n_rings=3,shrinkages=(.5,1.))
+    with pytest.raises(ValueError,match="cohort"):
+        leave_site_out_error_moments({a:[u],b:[u]},a,**kw)
+    with pytest.raises(ValueError,match="training"):
+        leave_site_out_error_moments(dict(errors,**{})|{b:[u*float("nan")]},a,**kw)
+    with pytest.raises(ValueError,match="Degenerate"):
+        leave_site_out_error_moments({a:[u],b:[u*0],c:[u*0]},a,**kw)
+    with pytest.raises(ValueError,match="shrinkages"):
+        leave_site_out_error_moments(errors,a,**dict(kw,shrinkages=(0.,1.)))

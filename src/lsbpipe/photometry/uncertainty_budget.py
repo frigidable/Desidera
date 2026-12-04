@@ -134,3 +134,69 @@ def conditional_aperture_correction_covariance(
             "raw_white": V, "fitted_correction_white": correction,
             "raw_correction_cross_white": cross, "corrected_white": white,
             "coherent_hypotheses": stresses}
+
+
+def leave_site_out_error_moments(site_errors, held_site, *, band_order, n_rings,
+                                shrinkages):
+    """Equal-site uncentered ring-error second moments (RECOVERY-13e).
+
+    Each mapping key is a unique (brick, x, y) spatial site identifier.
+    Values are arrays of cumulative signed flux errors in nMgy, with shape
+    (n_cases, n_rings, n_bands). All morphologies of one site must be grouped
+    under the same key. The held site's values are never read. Caller must
+    fix eligibility, site grouping, common aperture and band order before
+    scoring; different sites can still share sky/exposures.
+
+    Average E[e e^T] within each training site, then average sites equally.
+    Diagonal shrinkage acts on nonoverlapping ring errors before returning
+    cumulative risk matrices. This includes bias, background and noise;
+    do not center, rescale by sample variance or add another IVAR term.
+    Not a calibrated covariance or independent-field validation.
+    """
+    bands = tuple(band_order)
+    if (isinstance(band_order,str) or not bands
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=len(bands) or type(n_rings) is not int or n_rings<1
+            or not isinstance(site_errors,Mapping) or len(site_errors)<3
+            or held_site not in site_errors):
+        raise ValueError("Invalid site cohort, band order or ring count")
+    for site in site_errors:
+        if (not isinstance(site,tuple) or len(site)!=3
+                or not isinstance(site[0],str) or not site[0].strip()
+                or any(not isinstance(v,(int,np.integer)) or isinstance(v,(bool,np.bool_))
+                       for v in site[1:])):
+            raise ValueError("Expected unique (brick, x, y) site identifiers")
+    shrink = np.asarray(shrinkages,float)
+    if (shrink.ndim!=1 or not shrink.size or not np.isfinite(shrink).all()
+            or np.any(shrink<=0) or np.any(shrink>1)
+            or len(np.unique(shrink))!=len(shrink)):
+        raise ValueError("Explicit unique shrinkages in (0,1] required")
+    nb=len(bands)
+    T=np.kron(np.tril(np.ones((n_rings,n_rings))),np.eye(nb))
+    D=np.kron(np.eye(n_rings)-np.eye(n_rings,k=-1),np.eye(nb))
+    training=[]
+    for site in sorted(site_errors):
+        if site==held_site:
+            continue
+        E=np.asarray(site_errors[site],float)
+        if E.ndim!=3 or E.shape[1:]!=(n_rings,nb) or not len(E) or not np.isfinite(E).all():
+            raise ValueError("Invalid training errors")
+        R=E.reshape(-1,n_rings*nb)@D.T
+        training.append(dict(site=list(site),n_cases=len(R),ring_second_moment=R.T@R/len(R)))
+    M=np.mean([v["ring_second_moment"] for v in training],axis=0)
+    if not np.isfinite(M).all() or np.any(np.diag(M)<=0):
+        raise ValueError("Degenerate empirical second moment")
+    candidates={}
+    for s in shrink:
+        S=(1-s)*M+s*np.diag(np.diag(M))
+        C=T@S@T.T
+        if not np.isfinite(C).all():
+            raise ValueError("Nonfinite cumulative empirical second moment")
+        np.linalg.cholesky(C)
+        np.testing.assert_allclose(D@C@D.T,S,rtol=1e-10,atol=1e-8)
+        candidates[str(float(s))]=dict(ring_second_moment=S,cumulative_second_moment=C)
+    return dict(status=STATUS,kind="UNCENTERED_ERROR_SECOND_MOMENT",
+                science_adopted=False,covariance_calibrated=False,
+                independent_validation=False,additional_ivar_permitted=False,
+                band_order=bands,n_rings=n_rings,held_site=list(held_site),
+                training=training,raw_ring_second_moment=M,candidates=candidates)
