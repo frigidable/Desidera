@@ -1195,7 +1195,14 @@ def run(args,report):
         if not fit["success"] or fit["boundary"] or fit["conditional_parameter_covariance"] is None:
             raise ValueError("New fit not interior/full rank")
     stages["G_new_gls"]["status"]="CONDITIONAL"
-    if args.z_feasibility:
+    if args.sbf_pilot:
+        from lsbpipe.photometry.sbf_diagnostic import run_pilot
+        report["baseline_complete"]=True
+        stage=stages["M_r_sbf_pilot"]={"status":"RUNNING"}
+        stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
+        run_pilot(stage,frames,rec2,prepared,geometry,anchor,stages["G_new_gls"],m)
+        report["complete"]=stage["status"]=="CONDITIONAL"
+    elif args.z_feasibility:
         report["baseline_complete"]=True
         stage=stages["L_z_feasibility"]={"status":"RUNNING"}
         stage["baseline_report_sha256"]=verify_distributed_baseline(args.baseline_report,report)
@@ -1261,6 +1268,8 @@ def main():
         help="Reviewed z JSON; test M1 and inventory full-brick stars without fitting flux")
     p.add_argument("--z-feasibility-report",type=Path)
     p.add_argument("--z-review-image",type=Path)
+    p.add_argument("--sbf-pilot",action="store_true",
+        help="Conditional r-band masked PSD and differential second-moment injections")
     p.add_argument("--z-feasibility",action="store_true",
         help="Check local z native support and IVAR against verified g/r; no new photometry")
     p.add_argument("--structural-comparison",action="store_true",
@@ -1290,9 +1299,9 @@ def main():
             p.error("Review PNG and JSON must use different paths")
     if args.inventory_report is not None and not args.full_brick_inventory:
         p.error("Inventory report requires --full-brick-inventory")
-    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory,args.structural_comparison,args.z_feasibility))>1:
+    if sum((args.differential_injection,args.aperture_transfer,args.full_brick_inventory,args.structural_comparison,args.z_feasibility,args.sbf_pilot))>1:
         p.error("Choose one experiment per report")
-    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory or args.structural_comparison or args.z_feasibility:
+    if args.differential_injection or args.aperture_transfer or args.full_brick_inventory or args.structural_comparison or args.z_feasibility or args.sbf_pilot:
         if (args.baseline_report is None or args.background_right_edge_arcsec!=25.
                 or args.calibration_macroblock_tiles!=8 or args.calibration_parity!=0):
             p.error("Experiment requires the verified baseline, edge25, macroblock8, parity0")
@@ -1303,6 +1312,7 @@ def main():
     report={"status":STATUS,"scope":("REAL_NATIVE_DIFFERENTIAL_INJECTION"
             if args.differential_injection else "REAL_NATIVE_APERTURE_TRANSFER" if args.aperture_transfer
             else "REAL_NATIVE_FULL_BRICK_INVENTORY" if args.full_brick_inventory
+            else "REAL_NATIVE_R_SBF_PILOT" if args.sbf_pilot
             else "REAL_NATIVE_Z_FEASIBILITY" if args.z_feasibility
             else "REAL_NATIVE_STRUCTURAL_COMPARISON" if args.structural_comparison
             else "REAL_NATIVE_FITS_STAGED_COMPARISON"),

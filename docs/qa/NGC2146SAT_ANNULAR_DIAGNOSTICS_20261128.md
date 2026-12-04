@@ -2118,3 +2118,610 @@ original full brick, no global fit. M1 is post-review exploratory
 model comparison, old holdouts no longer untouched selection evidence.
 Full-brick candidates need exposure-identity verification; no new
 downloads, no flux measurements. Real run not yet validated.
+
+
+### z rescue: M1 conditional core; NEXP1 transfer blocked
+
+pixel-z-psf-rescue.json (805108 bytes), SHA256
+636ea5bedff36b9267432aebf03c1fc038ad01033b7df2d7bf6e7c877a65a95e.
+A--G, original preflight and prior L payload excluding experiment
+exactly match previous reports. M1 same 10 training/3 holdout
+Gaia IDs/roles; converged, no active bounds. Finite 31x31 kernel
+sum 1, min 1.3509067e-6, negative mass zero by construction.
+Native geometric FWHM 4.3330017 px = 1.1354464 arcsec;
+continuous major/minor FWHM 4.2228704/4.1779008 px,
+beta 3.1319096, q .98935094. Model finite stamp integral
+fraction .9976817 is not observed wide-angle encircled energy.
+Median absolute residual/peak ePSF vs M1 core
+.01296387/.01840703, intermediate .01007094/.00882037,
+outer .00921708/.00915503. Core-normalized absolute growth
+discrepancy at 2 guessed FWHM .00673547/.00293002,
+at 3 .00672846/.01529091. No independent new holdout.
+Full brick strict uniform candidates NEXP1 2/25, both new;
+NEXP2 47/137, 38 outside old window. NEXP1 objids 155 and 65
+at native xy 3314.009,1984.563 and 3407.694,1960.869;
+target separations 171.450/176.390 arcsec.
+Archived external-evidence-v2.zip dr11_north_ccds.fits SHA256
+461f78b3f1251689e0131ed508379dc14243d1816b6986955634eee35dd10345,
+18 rows, 12 z. Target centre within metadata bounding rectangles
+of 111937/CCD1 and 69968/CCD1 only (z), CCD fwhm metadata
+5.39/3.41 px, exptime 250.103/80.103 s, sig1 .01971195/.02874137.
+Both NEXP1 candidate centres outside both target CCD rectangles;
+objid 65 in 160622/CCD3 rectangle, 155 in 111936/CCD3 and
+160622/CCD3 rectangles. Rectangle membership is not coadd
+exposure identity or weights. No basis for transferring their
+PSF to target NEXP1. Need actual CCD footprint and calibrated
+single-epoch evidence. No threshold relaxation or further
+optimization on three known holdouts. Prioritize r SBF feasibility
+and gr population constraints while z remains unadopted.
+From E flux and F conditional ring covariance, 25 arcsec gr
+observed support 16027 pixels: Fg=95.34095833,
+Fr=156.18883715 nMgy, g0=17.24646033, r0=16.81019268,
+(g-r)0=.43626764 +/- .05613236 conditional only (frozen
+Ag=.30534089, Ar=.20568234). At 15/20/30 arcsec gr colors
+.43735511/.44378737/.43976816, conditional sigmas
+.05028319/.05231902/.06260286. Nested apertures not independent;
+30 arcsec gr support differs from grz. No extinction systematic
+or full covariance calibration; no resolved CMD.
+CI 01670fb Survey Explorer 46261333800 and offline Qt
+46261333746 both successful.
+
+
+### r-band SBF pilot protocol (pre-execution)
+
+Preserve A--G and verified distributed baseline. New opt-in M stage,
+no raw FITS changes, no new survey download or GUI change. Construct
+finite PSF-convolved smooth model from the existing 50-arcsec GLS
+r profile and current native geometry, linearly interpolate the
+operator nodes. Verify ring prediction against exact adjoint and
+corrected flux against stage E. Fixed subtraction and normalization
+by sqrt(convolved model), binary mask, mean projection, power
+|FFT|^2/Nvalid in nMgy. Frequencies in cycles/native pixel.
+5--25 arcsec primary with frozen compact-model veto >0.1 formal
+pixel sigma and 2-pixel dilation; same aperture without extra veto,
+and 5--30 with veto as sensitivity. Not a fully reviewed SBF mask.
+Fixed radial bins 0.02 cycles/pixel to Nyquist; projection .04--.20,
+not optimized on observed power. Analytic white-noise expectation
+for heteroscedastic masked mean-projected field, not actual coadd PSD.
+32 Gaussian second-moment unit-transfer realizations, then 64
+different draws with paired +/- perturbations on original residual.
+Intrinsic variance P0 * intrinsic model, convolved with finite
+frozen PSF then normalized by convolved smooth light. Same draw for
+both amplitudes and apertures; pair cancels cross term exactly,
+single-sign retains cross term. No refitting, no added photon noise,
+no population LF sampling or independent real noise. No inference
+from paired recovery alone. Color .43626764, Ar .2056823368,
+Mbar=4.21*color-3 empirical scenario without passband conversion,
+D=4.5/16.1 Mpc. Held sky uses intersection of both baseline far
+validation block footprints and original pixel-safe mask; no roles
+overlap. Fixed 32/64 px tiles, >=50% target support, exact translated
+mask; at most two disjoint buffered control boxes per target tile,
+IVAR ratio per pixel .5--2 and median .8--1.25, match diagonal
+noise by sqrt(IVARsky/IVARtarget). No flux-based selection, no
+full-aperture PSD subtraction from these tiles; record coverage
+and unmatched tiles. Different sizes reuse area. No absolute
+amplitude, calibrated significance, distance or science adoption.
+Synthetic tests cover Parseval, mask and mean, exact white expectation,
+paired response scaling, and control support/disjointness.
+Real execution and tests not yet observed at implementation time.
+Method references: https://doi.org/10.1051/0004-6361/202347559
+and https://academic.oup.com/mnras/article/527/2/1656/7326767.
+
+
+### r-band SBF pilot: measured spectrum and incomplete noise controls
+
+pixel-r-sbf-pilot.json, 278019 bytes, SHA256
+cf1841b180bb3930134d2b03315b01eff63d5543d280b4e53637cf2717245b1f.
+Compared with the actual distributed baseline file (digest as above):
+all A--G stages, original preflight and reference manifest exactly equal.
+All original bytes MATCH in preflight. Independent report-level
+recalculation of measured ring closure max abs 1.63425e-13 nMgy.
+No independent FITS rerun by reviewer. CI 7e2e660 both successful:
+Survey Explorer 46262806829, offline Qt 46262806845.
+
+Forecast P0=.0119296398291/.000931967156126 nMgy for 4.5/16.1 Mpc
+respectively; apparent mbar=27.30843167/30.07649848. Conditional
+population/color assumption, not a measurement. Aperture pixels
+14293 (5--25 compact veto), 15384 (5--25 original), 21704 (5--30
+compact veto). Primary extra veto removes 1091 pixels (7.09%).
+Primary observed power/white IVAR expectation across fixed .04--.20
+cycles/pixel bins = 2.1311--2.8885. At k=.49 observed/white=.01033.
+At k=.05 observed power .0126208576, white .0043693988,
+forecast near .001710902 and far .0001336591 nMgy, 13.556% and
+1.059% of observed power. White noise model not defensible on
+coadd without further validation. Excess not attributed to stars.
+
+All 384 aperture/amplitude/draw combinations have 64 draws per
+cell, same realization between scenarios, apertures and signs.
+Independent checks: max pair minus arithmetic mean of signs
+1.74e-17 nMgy; near/far pair ratio agrees with (16.1/4.5)^2
+within 2.8e-12. Paired recovery biases -2.2253/-2.7878/-2.3419%
+for primary/original/30 arcsec, same at both amplitudes by
+construction. Primary paired mean+/-sample SD near
+.0116641746+/-.0013347100 and far .0009112285+/-.0001042702.
+Primary single-plus near .0109371505+/-.0047881808 and
+far .0007080230+/-.0012944871. Empirical 2.5/50/97.5 percentiles
+near .00085814/.01126056/.02020370, far
+-.00197094/.00069277/.00306317; negative 1/64 vs 20/64.
+Both signs pooled negative 1/128 vs 33/128, paired dependent.
+For 5--30 veto single-plus SD near .0039287322, far .0011162414;
+negative 0/64 vs 13/64. These quantify conditional incremental
+response on ONE fixed residual, not detection probabilities or
+confidence intervals for true P0. No new independent noise draws.
+
+Held sky 48228 usable pixels. 32px: 13 target tiles, 6 matched,
+11 buffered control boxes, 4581/14293 (32.05%) target pixels.
+64px: 3 target tiles, 1 matched, 2 buffered boxes, 2801/14293
+(19.60%). Minimum pairwise L-infinity origin separation 64/128
+px respectively, meets buffer policy. Different sizes reuse sky.
+At 32px, arithmetic mean over eight fixed frequency bins then
+pixel-weighted across matched target tiles gives target/control
+.00890224/.00941769 nMgy (ratio .94527). Control spectra averaged
+per target before weighting. Per-tile ratios .7804,1.0028,.8925,
+.8697,1.1131,.9855. 64px single matched target .00866548 vs
+.01034526 nMgy (ratio .83763). Descriptive only: tile windows,
+normalization and coverage differ from full aperture; no calibrated
+P0 subtraction or exclusion of either distance. Some matched sky
+power exceeds target, demonstrating need to characterize noise.
+No absolute amplitude, calibrated uncertainty, distance, upper
+limit or scientific adoption. Next recommended experiment: obtain
+exposure-bound clean noise controls, ideally original r CCD
+85140066/CCD3 (with mask, calibration, PSF and resampling operator)
+or verified same-exposure full-brick patches; validate held-out
+2D PSD including directional structure, apply same target mask/
+normalizer/operator to independent or spatially disjoint noise
+realizations, run null and both injected amplitudes with actual
+estimator. Account for unresolved contaminants and refit sensitivity.
+Avoid tuning frequency range based on this outcome. Do not claim
+a calibrated limit from this conditional pilot. Documentation only.
+
+
+### Original r CCD acquisition gate and population-grid preparation
+
+Reopened actual external-evidence-v2.zip CCD table (SHA256
+461f78b3f1251689e0131ed508379dc14243d1816b6986955634eee35dd10345).
+Unique target r row: 90prime 77870035 CCD3, image_hdu=3,
+90prime/CP/V2.3/CP20170202/ksb_170203_024901_ooi_r_ls9.fits.fz,
+4032x4096 detector, exptime 250.399994 s, MJD 57787.1173839048,
+airmass 1.51, fwhm 4.45 CCD px, ccdzpt 25.484066, ccdphrms
+.014280739 mag, sig1 .018713018, plprocid 9572048, procdate
+2019-08-29T06:06:22, skyver DR10.9.1, psfver dr9c2-35-gd97c723b.
+CCD determinant scale .45318 arcsec/px. Three r rows in brick;
+other two 85000158 CCD3/4 have brick_x1 1272/1189, outside
+original window x>=2408. Metadata rectangles only, not exact
+mask or exposure identity. DR11 coadd Lanczos-3 per official files
+documentation. CP calibrated images are not raw detector data,
+nor the complete legacypipe sky/PSF calibrated state.
+New opt-in script queries NOIRLab by archive and original filename,
+retains all metadata, refuses ambiguous exact-name MD5 selection,
+optional download into existing data root, verifies MD5, FITS shape,
+HDU EXTNAME and nominal WCS containment. No silent substitution.
+Exact oow/ood filenames are candidates derived from ooi convention,
+not confirmed archive holdings. No actual archive responses or
+downloads yet. DR11 sky/PSF calibration products still unresolved;
+official root lists calib/psfex and calib/sky, exact paths not verified.
+No CCD flux conversion, DQ remapping, native noise estimate or
+coadd reconstruction before review. Source:
+https://www.legacysurvey.org/dr11/files/
+https://d.legacysurvey.org/rawdata/
+https://docs.astropy.org/projects/astroquery/en/latest/noirlab/noirlab.html
+
+Parallel CMD pilot: acquire PARSEC 1.2S + COLIBRI luminosity
+functions, Kroupa IMF, Av=0, logage 7.0--10.1 step .1,
+[M/H] -2.2--0 step .2 (initial exploratory grid), LF bins
+.05 mag from -15 to +20; repeat finer bins and check faint-end
+and bright-end convergence. Preserve exact output and settings.
+BASS is natural 90Prime AB (DR11 description); no verified
+native BASS option in CMD. SDSS AB is only an explicitly
+labelled proxy, not a direct calibration; require synthetic
+passband correction before inference. CMD LF counts per bin
+per solar mass initially formed, not per magnitude unless
+actual output documentation indicates otherwise. Mbar=-2.5 log10
+(sum N L^2 / sum N L), integrated color from first moments.
+Mixtures combine moments with initial-mass weights before ratios.
+Compare to observed 25-arcsec gr conditional color .43626764
++/- .05613236, preserve extinction and model uncertainties.
+No age estimate, mass estimate, theoretical SBF prediction or
+distance inferred until actual LF grid is obtained and reviewed.
+No new branch, GUI, or changes to frozen replay.
+
+
+### NOIRLab client compatibility fix
+
+User ran exact-name unit test successfully (1 passed), then acquisition
+aborted before archive requests: ModuleNotFoundError astroquery.noirlab.
+Do not upgrade the existing environment solely for the wrapper. Use
+requests directly, current POST /api/adv_search/find/ with rectype=file
+and limit=100; fallback to documented legacy /api/adv_search/fasearch/
+only for 404/405/410. Preserve HTTP status and raw JSON. Parse HEADER
+and file-qualified (or legacy unqualified) field names; reject malformed
+responses. Both searches must return without hitting the limit before
+automatic acquisition. Existing exact-name and MD5 gates unchanged.
+Current client source:
+https://docs.astropy.org/projects/astroquery/en/latest/_modules/astroquery/noirlab/core.html
+Legacy example:
+https://datalab.noirlab.edu/help/index.php?qa=762
+No actual archive query or downloaded CCD yet. Offline response parser
+tests added; new tests and live execution not yet observed.
+
+
+### NOIRLab real response: exact ls9 products confirmed in metadata
+
+ccd-r-acquisition.json, 11267 bytes, SHA256
+90e401dd510b20be665b0e6a0c7bca824b76504587a15bc036c17faf919e9764.
+Both current REST calls HTTP 200. archive_filename contains STEM:
+7 rows (raw, three ls9 and three v1 instcal products); original_filename
+contains STEM: 0 rows (original basename d7787.0035.fits).
+All 35 pairs of requested plain/file-qualified values in the 7 rows
+equal. Both headers declare both aliases with equal types. Prior parser
+incorrectly rejects this documented response shape. New parser accepts
+dual aliases only if header declarations and row values agree, fails
+closed on missing or conflicting values. Exact ls9 archive names and
+MD5s: ooi 645532de30170099d17fad8c7afffd3b;
+oow bedc9639e8661dcb843daa24d8278db2;
+ood 97541fcc676104ac14d3aac7c1b4cd15.
+No download yet. No evidence of FITS content or CP/DR11 calibration
+closure. Retain prior JSON and use a distinct new output path.
+Two offline regression tests added using real response structure.
+No change to numerical photometry or acquisition integrity gates.
+
+
+### Native r CCD acquisition completed; detector-level preflight
+
+ccd-r-acquisition-v2.json 37587 bytes SHA256
+21793b4678a3418aff5cd166c340b8650b6d98e234342d8d0bd767cd4ede1948.
+Both searches HTTP200 returned 7/0 rows, no limit. All three exact
+ls9 files FITS_RECEIVED_NOT_SCIENCE_VALIDATED after archive MD5
+check on user's machine. ooi 42140160 bytes SHA256
+dde13b20163e5f359f7ecba2217ca7311d437f3977c4f781e45773009ee801ea;
+oow 111386880 bytes SHA256
+7c5fccd33f2b1e3fe7bc01065c429dac05a74675579e7a171ded2f51a0e7c011;
+ood 1105920 bytes SHA256
+7ad440d4b9d919b03c2918a9cbd6dfaf5c5144eabc49c31ae0b9c92e383e0bda.
+Total 154632960 bytes. Reviewer read JSON, not local FITS bytes.
+All 4096x4032 CCD3, exact serialized WCS equality, target raw CP
+zero-based xy 2325.030787184003,3211.838587812935; primary PLVER
+V2.3 and PLPROCID 9572048 match archived CCD row, EXPTIME 250.4,
+FILTER bokr, date 2017-02-03T02:49:01.973000. All finite; positive
+oow fraction 1, ood fraction .0345349993, ooi .9998456561.
+Primary BUNIT counts/s vs CCD ADU for all three; official DR11
+documentation explicitly says 90prime ooi ADU/s and ccdzpt
+for one count per second, oow units 1/skyrms^2. Candidate scaling
+10**(.4*(ccdzpt-22.5)), do not divide by exposure time again.
+Compare candidate IVAR sigma to sig1; CP weights not equivalent
+to final legacypipe remapped IVAR. Source
+https://www.legacysurvey.org/dr11/files/ and
+https://d.legacysurvey.org/rawdata/.
+CI e68cf0e both succeeded (46266091245,46266091185).
+New review script verifies local bytes against frozen report,
+records complete FITS headers, DQ code census, candidate IVAR
+sigma quantiles, circular raw CP WCS coverage (not science
+elliptical support), fixed disjoint 128 px tile inventory on
+DQ=0, finite positive IVAR away from target and bright star,
+plane subtraction, IVAR-standardized MAD/std/lag and PSD bands.
+No source catalogue mask, tiles NOT clean-sky controls.
+Nominal TPV WCS, no legacypipe astrometric offset applied yet.
+Calibration root and psfex/90prime category confirmed from NERSC
+directory listing; deeper listing not accessible to web reviewer.
+Explicit candidate file paths derived from published merged file
+convention, not verified existence. Opt-in fetch bounded to two
+candidates per kind, checks unique matching expnum/ccdname table
+row, retains metadata/response status and hash, no overwrite.
+Version match and evaluation not yet established; no science
+adoption. If paths fail, need actual directory listing from user.
+No modification to input CCD or frozen gr baseline.
+Real execution and new tests not yet observed.
+
+
+### Native r CCD preflight result
+
+ccd-r-review.json 317919 bytes SHA256
+a70ee6bf9e4fe067625f3d9a1a75101f83713f7792c0ad6293406410f69e8e7c.
+Actual report read and numerical summaries recomputed; original CCD
+bytes remain on user's machine. Report generated after input SHA256
+and MD5 checks. Candidate scale 15.618035433741218; median CP weight
+sigma .01871354691684246 nMgy versus table sig1 .01871301792562008,
+relative +2.826862e-5. Near-exact agreement supports weight units;
+not an independent flux calibration or noise covariance test.
+Median image 18.4343948364 ADU/s (1.1803273795 nMgy); sky remains
+despite inherited SKYMODE header. No sky model subtracted here.
+DQ codes 0/1/2/3/4/5/8 counts 15944724/272126/23491/129953/
+109913/2230/32635, sum 16515072, all nonzero DQ have positive
+weights. All circular apertures through 50 arcsec have zero DQ
+and valid weights, 38451 pixels at 50, 9623 at 25; local median
+sigma .0191968120635 at 25, +2.5853% from table sig1.
+Not a science source mask. Nominal CP WCS only.
+525 disjoint 128x128 tiles, 8601600 pixels (52.0833% CCD);
+16/50/84 percentile standardized MAD .94942752/.98881431/1.29513651,
+std 1.04101346/1.97664593/8.51300260, low band
+1.87396372/16.2687124/398.750633, high band
+.85261846/.89291079/1.03262072. No catalogue source mask.
+10 tiles have no positive >5 deviations under existing statistic:
+median std .95184049, low/high .94500056/.88986851, lag1 x/y
+.00575250/.01161456. Only one of those lies within 450 arcsec
+of target. This is a post-hoc residual-selected illustrative subset,
+not independent noise validation; no use as subtraction template.
+20 tiles low power <=1.1, 3 within 450 arcsec; 93 <=2, 11 within
+450 arcsec. Nearest low-power <=1.1 tile origin [2240,3520],
+center separation 168.71 arcsec using nominal linear scale.
+Need independent source masks and spatial holdout before noise
+transfer. Native CCD and coadd frequencies are not directly
+comparable: .04--.20 cycles/coadd pixel corresponds approximately
+.0692--.3460 cycles/CCD pixel for the same angular scales.
+Four attempted calibration URLs HTTP404. No calibration download.
+Published generic legacypipe path conventions not equal to verified
+public DR11 archive layout. Public calib root lists psfex/sky/
+sky_pattern; deeper 90prime index unavailable to reviewer.
+Next obtain actual index listing from user rather than guess
+additional FITS URLs. Native CCD SBF route can bypass exact coadd
+resampling if independently calibrated PSF, sky, source mask,
+noise and signal-transfer model are validated. Same photons as
+coadd; no independent observation. No distance or limit adopted.
+Documentation only.
+
+
+### Confirmed calibration directory entries
+
+User's NERSC directory listing confirmed both exact filenames under
+calib/{psfex,sky}/90prime/CP/V2.3/CP20170202/:
+ksb_170203_024901_ooi_r_ls9-psfex.fits and
+ksb_170203_024901_ooi_r_ls9-splinesky.fits, respectively.
+Previous exposure-number candidates replaced with these observed paths.
+New --calibrations-only option requires --fetch-calibrations; checks
+original CCD SHA256 and MD5 against frozen acquisition report without
+rerunning tile inventory. Existing unique CCD-row and no-overwrite
+gates retained. Report scalar columns and array shape, dtype and finite
+range of selected row to guide later model evaluation. No assumption
+that filename or row identity establishes calibration version closure.
+No local calibration bytes received or evaluated yet.
+New tests not yet run. No changes to frozen numerical photometry.
+
+
+### CCD calibration acquisition confirmed; evaluation preflight
+
+ccd-r-calibrations.json 10337 bytes SHA256
+0f9189bb2e42485d91aa5020b14cfa698569615553a00a997817ee0def168138.
+Original CCD hashes verified by user's script. Both HTTP200,
+unique CCD3 row in four-row tables. PSFEx 103680 bytes SHA256
+88e9a64cdef548e22bac315f81e2d9356ecc638e4b5f0f34b4863dbf373ddefc;
+SplineSky 20160 bytes SHA256
+de5fce1d7e34ad4f706db9ce1b62f61e27975a1fb5f295fe81f0a7400e1ce683.
+Both PLVER V2.3, PLPROCID 9572048, procdate 2019-08-29T06:06:22,
+imgdsum 3732815993 agree with CCD table and saved image HDU DATASUM.
+legpipev PSF dr9c2-35-gd97c723b and sky DR10.9.1 agree with frozen
+CCD metadata. PSFEx 538/556 accepted, 31x31 six finite polynomial
+bases, sampling 1, degree 2, header FWHM 6.11455345 px vs CCD
+4.45 px; not local evaluated widths. SplineSky grid 18x17, cubic,
+offsets 0, all 306 nodes finite 18.3522186--18.4626503 ADU/s.
+sky sig1 .292153149843 ADU/s / 15.6180354337 = .01870613952 nMgy,
+about -.03676% relative to CCD table sig1. blob_masked true,
+sky_fmasked .3173119, templ_ver/run -1, templ_scale 0.
+No pixel arrays reviewed independently. New evaluation mode verifies
+all five files and provenance, evaluates PSFEx with Tractor polynomial
+ordering [1,x,x^2,y,xy,y^2] in scaled coordinates, preserves signed
+kernel and records finite stamp normalization, axial FWHM and
+growth, local spatial variation and +1 pixel coordinate sensitivity.
+Uses Tractor SplineSky convention RectBivariateSpline(x,y,grid.T)
+and stored offsets, checks grid reconstruction, forbids extrapolation.
+Evaluates sky on detector; records sky-only residual circular sums
+(not photometry) and fixed tile statistics. No source masks, no
+halo/compact subtraction, no SBF amplitude, no coadd reproduction,
+no empirical PSF or sky preservation validation. Nominal CP WCS.
+Reference implementations:
+https://github.com/dstndstn/tractor/blob/main/tractor/psfex.py
+https://github.com/dstndstn/tractor/blob/main/tractor/splinesky.py
+Reviewed current upstream source, not executed historical Tractor.
+New synthetic tests and real run not yet observed.
+
+
+### Evaluated native CCD calibrations and idealized SBF feasibility forecast
+
+ccd-r-calibration-evaluation.json 585937 bytes SHA256
+ddc826e8c16179172a4dce8ab90fbfaa194febc91ab3de5e7e083529ad9acd1d.
+Actual report read; acquisition digest matches received calibration JSON.
+Original CCD hashes and calibration metadata match reported by local
+script; reviewer has not rerun FITS processing. All 12 reported
+31x31 normalized kernels independently summed (unity to floating
+precision), nonnegative. Target raw sum 1.0919286034, axial
+FWHM 4.9460151/4.8710804 px, geometric 2.2243990 arcsec using nominal
+.4531816599 arcsec/px. Compared with CCD metadata 2.01666 arcsec,
+not identical. Target NEA=1/sum(K^2)=87.9398356 px^2; centroid
+offset from peak +.1691211/+ .2988930 px. Finite kernel cumulative
+growth at r=2/4/6/8/12/15 px .2865082/.6474703/.8447498/
+.9292764/.9914878/.9999221, not total astrophysical EEF.
+Nine local +/-100px grid positions: FWHM 2.2221382--2.2271316
+arcsec, max normalized kernel L1 difference .0017839424 from target.
+These are spatial model comparisons, not empirical PSF validation.
+Raw sum not an aperture correction. Target +1px coordinate
+sensitivity L1 1.75851e-5.
+SplineSky full valid pixel min/median/max 18.3520701/18.3915633/
+18.4632555 ADU/s. Median sky-only residual .04231136 ADU/s
+(.00270913 nMgy/pix) across entire valid detector, not a clean-sky
+offset estimate. Within circular 25 arcsec sky range .0003041673
+nMgy/pix. Raw residual sums at 25/50 arcsec 263.7303/673.0039
+nMgy, not comparable galaxy photometry; source/halo not subtracted.
+Same 525 tile origins before/after, all matched. Median low PSD
+16.26871243 ->16.26866986, high .89291079 ->.89290471,
+MAD .98881431 ->.98854217. Each already has local plane
+removed, so similarity expected and does not validate preservation
+of diffuse galaxy light. No clean-sky selection.
+
+Additional report-level conditional Fisher forecast (not a measurement
+or rigorous bound): use baseline 5--25 arcsec gr common ring flux/count
+to estimate mean r model per CCD pixel by nominal area ratio
+(.45318166/.262)^2: .02858220638 nMgy. Use primary coadd compact
+veto support 14293 scaled by inverse area ratio => effective
+4777.2869 CCD pixels (NOT a measured CCD mask). Sigma=.01919681206
+nMgy from CCD 25arcsec median weight, constant white noise;
+P1=sigma^2/M=.01289325213 nMgy. Periodic homogeneous Gaussian
+approximation, known fixed PSF/mean, no source residuals, no mask
+mode mixing or fitted-model attenuation. E=abs(FFT(K,512x512))^2;
+average over full FFT grid with radial angular frequency cut,
+F=N/2 * mean(1_band E^2/(P1+P0 E)^2), factor 1/2 for real field.
+P0 near/far .011929639829/.000931967156 nMgy conditional prior.
+Pixel SBF rms .0019691/.00055037 nMgy, variance ratio
+.01052154/.000821963 to formal noise. For frozen coadd-equivalent
+.04--.20 cycles/pix (CCD .06919--.34594), approximate P0 sqrt(F)
+.80414/.07049 if white amplitude known, .76527/.06681 if jointly
+estimated constant noise via Schur complement. For exploratory
+lower cuts .02 and 0 (DC excluded), known-noise ratios
+1.61319/.16559 and 2.05850/.23469; unknown-noise
+1.55755/.15893 and 1.99851/.22639. Low k exploration NOT a
+proposal to tune fit on data. No calibrated detection probability
+or exclusion, conditional forecast not strict upper bound. Bare
+PSF radial power annulus width .01 centered at k=.0692/.10/.15/.20
+approximately .23288/.07978/.01140/.001342.
+Recommend pause expensive CCD modeling until population LF grid
+and ideal sensitivity refined; if proceeding, use fixed source-mask
+catalog and empirical PSF validation then end-to-end null/injection
+tests, not just differential response. No science adoption, distance,
+limit or photometric changes. Documentation only.
+
+
+### PARSEC/COLIBRI population feasibility pipeline (before real grid)
+
+CMD 3.9 access from reviewer failed (HTTP502 and container DNS failure);
+no actual models retrieved yet. Request unmodified isochrone tables and
+separate official LFs, PARSEC1.2S + combined COLIBRI S37/S35/PR16,
+Kroupa, Av=0, SDSS AB proxy only, logAge 7--10.1 by .1,
+MH -2.2--0 by .2, 384 expected grid points. Official CMD help 3.8
+documents int_IMF differences as counts per initial solar mass and
+LF counts per bin per initial solar mass.
+https://stev.oapd.inaf.it/cmd_3.8/help.html
+https://stev.oapd.inaf.it/cmd_3.8/photsys.html
+No confirmed BASS filter option, no passband correction yet.
+New headless script reads original CMD isochrones, preserves input hash,
+rejects changed headers, noncontiguous SSPs, nonmonotonic IMF, invalid
+magnitudes and off-grid groups. Header token check not full parameter
+provenance; user should preserve submission settings. Counts from
+adjacent int_IMF differences, no invented endpoint mass contributions.
+Integrate L and L^2 analytically with magnitude linear in int_IMF;
+compare trapezoid and derived binned LF (.05/.025 mag, -15..20).
+Record omitted counts, errors, phase contribution and cross-phase
+intervals separately. Write derived .05 mag g/r LF NPZ plus JSON.
+No independent official LF comparison until original LF received.
+Compare to verified 25 arcsec gr color using full annular covariance,
+2sigma screen only (not calibrated inference). Quantitative SCORPIO-2
+age/MH/SFH constraints not available; no spectral prior or hard age cut.
+Explore young (<1 Gyr) + old (>=1 Gyr) mixtures with fixed initial mass
+fractions .001/.003/.01/.03/.1/.3/.5, combine moments before ratios.
+Recompute homogeneous Gaussian Fisher forecast with fitted constant
+white noise, frozen reports and actual CCD PSF, fixed and two labeled
+exploratory low-frequency ranges. Not a detection limit.
+Previous report-derived forecast: in fixed band P0 sqrt(F)=3
+requires Mbar_r <= -3.08453/-5.85259 for 4.5/16.1 Mpc;
+exploratory .02 coadd-equivalent lower cut -2.21426/-4.98232;
+all low frequencies except DC -1.86304/-4.63110, optimistic.
+No model results or distance adopted. Synthetic tests added, not yet
+run in user's environment. No changes to frozen photometry.
+
+
+### First real CMD 3.9 population grid: completeness and sensitivity audit
+
+padova-isochrones.dat 32825932 bytes SHA256
+c71d58e9ee82f8e3860079bc267d0417f33289fa5817965edd6fe75b9379ae4a;
+padova-population-sbf.json 1195624 bytes SHA256
+431c61fb647f6b440858319d1d9049bcc117a9b920b69c0b69376128b4ba304f.
+117499 rows; 341 groups (31 ages 7.0--10.00001, 11 metallicities
+-2.19174-- -0.2), upper age 10.1 and MH=0 not returned; 43 missing
+from server. Actual header PARSEC1.2S + COLIBRI S37/S35/PR16, thermal
+pulses included, Reimers .2, SDSS ugriz, YBC, O-rich dpmod60alox40,
+C-rich AMCSIC15, Kroupa canonical binary-corrected. AB confirmed
+from CMD photometric-system documentation, not substring "ab" in
+header (could match "tables"). Av and thermal pulse resolution not
+independently recorded. All four frozen report digests verified.
+297 successful groups; 35 rejected for small reversals, 9 for extreme
+magnitudes. All 35 have one TP-AGB internal reversal; max negative
+Mini -4.769e-7 Msun, int_IMF -4.4e-9. 180 faint (>50mag) rows
+in 14 groups all label8, range max g136.544 r105; no automatic
+physical interpretation. Independent re-integration with cumulative
+maximum int_IMF (max correction 4.4e-9), original order, no row
+deletion, accepts all 341 conditionally. Prior 297 colors and r Mbar
+agree to <9e-16 mag; moments relative differences <5e-16.
+51 compatible SSP unchanged; logAge9.1--10.00001, Mbar_r
+min/p16/median/p84/max -1.790258/-1.227909/-1.098217/-.933202/
+-.076634. Brightest logAge9.2 MH-1.4 gr.347411, TP-AGB L2
+fraction .533742; fixed SNR 1.255862/.118082 near/far; exploratory
+all low 2.885801/.390654. No 3-sigma forecast SSP in any range.
+Not a measured lower age limit. Corrected 220 young/121 older SSP,
+186340 pairs across seven fractions, 45693 color compatible,
+4916 near/61 far fixed forecast SNR>=3. Counts are grid occupancy
+not probability. At f=.001/.003/.01/.03/.1/.3/.5 compatible
+11487/11565/10374/7351/3388/1103/425; near counts
+262/1084/1932/965/633/35/5, far 0/14/13/34/0/0/0.
+Brightest mixture Mbar -6.728582 (10 Myr MH-.2 and logAge9.80001
+MH-1, f=.03, gr .340321, young r light .530349), near/far
+fixed SNR 10.668999/4.689206. All far SNR>=3 require young
+component <100 Myr. With young >=100 Myr near 34 and far 0;
+add equal metallicity no near or far. Equal metallicity alone near
+499/far6. These are exploratory conditional restrictions, not
+spectroscopic constraints. For 297 prior SSPs max .025mag LF
+vs linear-magnitude direct Mbar difference .006364 mag, but
+endpoint trapezoid vs direct max 1.51658 mag (r compatible max
+.99819). 232 label9 logL=-9.999 markers in original file;
+CMD FAQ confirms intentional dark points at TP-AGB ends and gaps.
+Independent omission of all label9-adjacent intervals (sensitivity
+only) yields 57 compatible SSP, Mbar range -1.790069 to -.076634,
+51393 compatible mixtures, near/far 5068/31, maximum individual
+Mbar change 1.4179 mag. Endpoint trapezoid variant gives 50 SSP,
+43292 mixtures, near/far 4814/59. No adoption until official LF
+cross-check, age/MH/SFH constraints, filter transform and stochastic
+sampling. No full CMD LF supplied. New script restricts small
+reversals to observed TP-AGB tolerance, retains faint points only
+in observed phase/range, records audit and marker-omission sensitivity,
+adds conditional mixture subset counts. No changes to prior data.
+New tests not yet observed. Source:
+https://stev.oapd.inaf.it/cmd_3.9/help.html
+https://stev.oapd.inaf.it/cmd_3.9/faq.html
+https://stev.oapd.inaf.it/cmd/photsys.html
+
+
+### Expanded population grid v2: report-level independent verification
+
+padova-population-sbf-v2.json 1795653 bytes SHA256
+cd4674eb2f654a2b71ae0db877cdf8db10b2d20c6ff0ce303b6a09e4771515fb.
+New source recorded as 37070449 bytes SHA256
+d1d9c55afd6ab40bc2fcc6661cd47e54e5e9f04be7755cec624d5d51cdf04817.
+Reviewer has only older original isochrone file (32825932 bytes,
+digest c71d58e9...); new source not supplied. Thus no independent
+integration of new raw grid or verification of its IMF reversal.
+All four prior report bytes independently hash-match. 383 successful
+SSP, missing logAge7.9 MH0, rejected for monotonicity tolerance;
+do not relax before inspecting actual row. 41 reported backwards
+intervals and 185 extreme faint rows among accepted SSPs. 297 common
+SSPs with v1 report differ max .000263075 mag gr and .00233739 mag
+r Mbar, consistent with regenerated rather than identical grid.
+Recompute all colors/Mbar from saved moments max abs residual
+1.39e-17/5.56e-17 mag. Independently recompute 9 Fisher thresholds
+using frozen CCD PSF and report inputs: SNR error <1.2e-11.
+57 color-compatible SSP, ages log9--10.10001, Mbar r min/median/max
+-1.7906743/-1.0806503/+0.4536860. Max SNR fixed near/far
+1.2562583/.11812696, exploratory all low 2.88644835/.39079295.
+No compatible SSP reaches 3 in any frequency band. 
+239 young x 144 older x7 =240912 mixes, independent recomputation
+58436 compatible, 7035/121 fixed SNR>=3 near/far, 2651/0 >=5.
+Counts by fraction .001/.003/.01/.03/.1/.3/.5:
+compatible 13882/14246/13223/9795/4854/1758/678;
+near 414/1581/2626/1386/976/47/5; far 0/34/21/66/0/0/0.
+All 121 far models require logAge=7 exactly (lower grid boundary),
+MHyoung -.6--0, logAgeold 9.2--10.10001, f=.003--.03,
+young r light fraction .2402823--.5693515, median .3928559.
+Brightest Mbar -6.80293286, young 10Myr MH-.2, old log10.10001
+MH-.4, f=.03, gr=.3350531, r light fraction .5693515,
+fixed SNR 10.82338/4.84484. Not inferred physical parameters.
+Conditional subsets: young>=100Myr 34588 compatible, 45/0
+fixed >=3; same metallicity 4892 compatible 628/12; both 2870
+compatible 0/0; young light <=10% 36626 compatible 963/0.
+45 near models with young>=100Myr: logAge8--8.3, young MH
+-2.19174-- -1.8, old MH -1.4--0, young light .20555--.53239.
+Independent label9-adjacent omission sensitivity: 63 compatible
+SSP, Mbar range -1.790485--+.453686; 65667 compatible mixes,
+7339/78 fixed >=3. All 78 far still logAge7 and young light
+.240339--.446391. Max individual r Mbar shift 1.838631 mag,
+endpoint trapezoid 1.516583 mag. Counts are not probabilities.
+Next require new raw expanded isochrone file, official CMD LF,
+verify actual young end of grid and passband, constrain 10Myr light
+fraction from matched aperture spectroscopy and GALEX image-level
+photometry. Do not use NED catalog UV as matched aperture limit.
+No inference of age, distance, SBF detection, calibrated exclusion,
+or numerical photometry change. Documentation only.
