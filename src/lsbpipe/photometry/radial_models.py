@@ -203,3 +203,87 @@ def conditional_plateau(ring_flux,covariance,eligible,*,inner_count,outer_count,
     return {"status":STATUS,"delta_flux":float(delta),"tolerance_flux":float(tol*f[i]),
             "eligible":bool(g["eligible"][j]),"conditional_equivalent":bool(g["eligible"][j] and upper<=0 and lower<=0),
             "adoptable":False}
+
+
+def observed_native_apertures(radius, support, images, ivars, edges, *,
+                              pixel_area_arcsec2, band_order, grid_id):
+    """TOTAL-10a signed pixel-center measurements on a reviewed common grid.
+
+    This is not fractional-aperture quadrature or cross-grid photometry.
+    Radius and edges are in arcsec; images in nMgy/pixel; IVAR in inverse
+    squared nMgy/pixel. The same Boolean support applies to all bands.
+    The caller must verify WCS, common grid, masks, calibration and complete
+    aperture geometry; grid_id is a provenance label, not a WCS check.
+    A boundary-pixel intersection veto is an additional crop check.
+    Area uses the explicit constant native pixel area approximation.
+
+    Only retained pixels contribute. Empty observed rings retain zero sums
+    and zero formal variance with zero coverage, not inferred zero light.
+    Independent-pixel white variance only; no cross-band, sky, PSF, model
+    correction, or missing-light uncertainty is estimated here.
+    """
+    from collections.abc import Mapping
+    from hashlib import sha256
+
+    rad, e = np.asarray(radius, float), np.asarray(edges, float)
+    keep = np.asarray(support)
+    area = float(pixel_area_arcsec2)
+    bands = tuple(band_order)
+    if (not bands or any(not isinstance(b, str) or not b for b in bands)
+            or len(set(bands)) != len(bands)
+            or not isinstance(grid_id, str) or not grid_id.strip()
+            or not isinstance(images, Mapping) or not isinstance(ivars, Mapping)
+            or set(images) != set(bands) or set(ivars) != set(bands)):
+        raise ValueError("Explicit band mappings and grid identity required")
+    if (rad.ndim != 2 or min(rad.shape) < 3 or keep.shape != rad.shape
+            or keep.dtype.kind != "b" or not np.isfinite(rad).all()
+            or np.any(rad < 0) or not np.isfinite(area) or area <= 0
+            or e.ndim != 1 or len(e) < 2 or not np.isfinite(e).all()
+            or e[0] != 0 or np.any(np.diff(e) <= 0)):
+        raise ValueError("Invalid observed aperture geometry or Boolean support")
+    geom = rad < e[-1]
+    if np.any(keep & ~geom):
+        raise ValueError("Observed aperture support extends past reference")
+    if np.any(geom[0]) or np.any(geom[-1]) or np.any(geom[:,0]) or np.any(geom[:,-1]):
+        raise ValueError("Geometric aperture touches crop boundary")
+    ring = np.searchsorted(e,rad,side="right")-1
+    k = len(e)-1
+    n = np.bincount(ring[keep],minlength=k)
+    ng = np.bincount(ring[geom],minlength=k)
+    if np.any(ng <= 0) or len(n) != k or np.any(n > ng):
+        raise ValueError("Invalid aperture ring census")
+    sums, var = [], []
+    for b in bands:
+        v, iv = np.asarray(images[b]), np.asarray(ivars[b])
+        if (v.shape != rad.shape or iv.shape != rad.shape
+                or v.dtype.kind not in "fiu" or iv.dtype.kind not in "fiu"
+                or not np.isfinite(v[keep]).all() or not np.isfinite(iv[keep]).all()
+                or np.any(iv[keep] <= 0)):
+            raise ValueError("Invalid retained aperture pixels")
+        # Preserve native input dtype for 1/IVAR, as in frozen TOTAL-10a.
+        sums.append(np.bincount(ring[keep],weights=v[keep],minlength=k))
+        var.append(np.bincount(ring[keep],weights=1./iv[keep],minlength=k))
+    flux, variance = np.array(sums).T, np.array(var).T
+    cv = np.cumsum(variance,axis=0)
+    cumulative = np.cumsum(flux,axis=0)
+    if (not np.isfinite(cumulative).all() or not np.isfinite(cv).all()
+            or np.any(variance[n>0] <= 0)):
+        raise ValueError("Invalid accumulated aperture statistics")
+
+    def digest(a, dtype):
+        a = np.ascontiguousarray(a,dtype=dtype)
+        h = sha256(str(a.shape).encode("ascii")+b":")
+        h.update(memoryview(a).cast("B"))
+        return h.hexdigest()
+
+    return dict(status=STATUS, science_adopted=False, covariance_calibrated=False,
+                kind="OBSERVED_PIXEL_CENTER_ONLY", band_order=bands, grid_id=grid_id,
+                edges_arcsec=e.copy(), pixel_area_arcsec2=area,
+                support_sha256=digest(keep,np.uint8), radius_sha256=digest(rad,"<f8"),
+                ring_counts=n,geometric_ring_counts=ng,ring_observed_area_arcsec2=n*area,
+                ring_coverage=n/ng,cumulative_counts=np.cumsum(n),
+                cumulative_coverage=np.cumsum(n)/np.cumsum(ng),
+                raw_ring_flux_nMgy=flux,raw_cumulative_flux_nMgy=cumulative,
+                formal_ring_variance_nMgy2=variance,formal_cumulative_variance_nMgy2=cv,
+                formal_cumulative_covariance_nMgy2={
+                    b:np.minimum.outer(cv[:,j],cv[:,j]) for j,b in enumerate(bands)})
