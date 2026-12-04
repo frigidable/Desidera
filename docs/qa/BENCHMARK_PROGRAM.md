@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–d AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / CCD-F9e READY / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–e AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / CCD-F9f READY / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -166,3 +166,6 @@ BENCHMARK-F11a executed on frozen TOTAL-10f evidence, checkpoint section 68. App
 
 
 F11b partial: real coadd annular fluxes compared with the published Caldwell analytic model, additional Carlsten 2019 reference and central-component provenance conflict recorded in checkpoint section 69. Numerical observed literature profile, exact ELVES catalog rows and native galaxy measurements remain outstanding. F9e receipt required before native calibration/PSF/sky comparison. No scientific adoption or next-object transfer.
+
+
+CCD-F9e executed: four native pilot exposures, all in-detector pixel centers within 75 arcsec pass strict diagnostic CP/weight validity, adjacent-pair standardized robust scales .944–.984. CCD-F9f native stellar-pair finite growth and relative scale diagnostic ready, checkpoint section 70. F11b remains partial (VizieR unavailable). No scientific adoption or next-object transfer.
