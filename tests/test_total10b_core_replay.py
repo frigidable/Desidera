@@ -83,3 +83,18 @@ def test_native_total10ab_comparator_rejects_shape_and_changed_values():
         module.compare_arrays([[1.,2.]],[1.,2.],"V",errors)
     with pytest.raises(AssertionError):
         module.compare_arrays([1.,2.01],[1.,2.],"V",errors)
+
+
+def test_native_total10ab_score_audit_preserves_strict_threshold():
+    module = load_native_replay()
+    old = np.array([-.10343319319285436,.0011502904575532798,1.])
+    new = np.array([-.10343333685603469,.0011502788550613115,1.])
+    audit = module.difference_audit(new,old,rtol=1e-6,atol=1e-8)
+    assert audit["n"]==3 and audit["violations"]==2
+    assert audit["max_tolerance_ratio"]>1
+    assert audit["max_abs"]==pytest.approx(abs(new[0]-old[0]))
+    assert module.difference_audit(old,old,rtol=1e-6,atol=1e-8)["violations"]==0
+    with pytest.raises(ValueError):
+        module.difference_audit([np.nan],[0.],rtol=1e-6,atol=1e-8)
+    with pytest.raises(ValueError):
+        module.difference_audit([[1.]],[1.],rtol=1e-6,atol=1e-8)

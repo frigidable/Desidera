@@ -73,6 +73,22 @@ def compare_arrays(got, expected, label, errors):
     errors[label] = max(errors.get(label,0.),float(np.max(np.abs(a-b))) if a.size else 0.)
 
 
+def difference_audit(got, expected, *, rtol, atol):
+    """Report finite numeric differences without changing the comparison gate."""
+    a,b = np.asarray(got,float),np.asarray(expected,float)
+    if a.shape!=b.shape or not a.size or not np.isfinite(a).all() or not np.isfinite(b).all():
+        raise ValueError("Invalid numerical audit inputs")
+    delta = np.abs(a-b)
+    normalized = delta/(atol+rtol*np.abs(b))
+    if not np.isfinite(normalized).all():
+        raise ValueError("Nonfinite normalized discrepancy")
+    worst = np.unravel_index(np.argmax(normalized),a.shape)
+    return dict(n=int(a.size),violations=int(np.count_nonzero(normalized>1)),
+                max_abs=float(delta.max()),max_tolerance_ratio=float(normalized.max()),
+                worst_index=[int(i) for i in worst],
+                current=float(a[worst]),historical=float(b[worst]))
+
+
 def compare_measurement(got, ref):
     for key,value in ref.items():
         if isinstance(value,dict):
@@ -88,6 +104,8 @@ def main():
     p.add_argument("--directory",type=Path,required=True)
     p.add_argument("--receipt",type=Path,required=True)
     p.add_argument("--preflight-only",action="store_true")
+    p.add_argument("--fixed-score-audit",action="store_true",
+                   help="Diagnose covariance parity conditional on archived influence; preserve strict score HOLD")
     a = p.parse_args()
     root = a.directory.resolve(strict=True)
     if file_sha(a.receipt)!=ARCHIVE_SHA:
@@ -123,6 +141,7 @@ def main():
         raise ValueError("Unexpected frozen band or radius order")
     counter = dict(apertures=0,score_responses=0,overlap_cases=0,covariance_matrices=0)
     errors = {}
+    score_audits, fresh_influence, sensitivity = {}, {}, {}
 
     def run(out,receipt,isophotes,scene,root,sc,entries,groups,counts,core,node,area,east,north,rad,
             use,union,fine,images,ivars,kernels,source,xy,jac,data,formal,scales,noise):
@@ -155,8 +174,12 @@ def main():
                     or ref["active_switch_count"]!=0 or old["active_switch_count"]!=0):
                 raise RuntimeError("Score response gate blocked: "+key)
             np.testing.assert_array_equal(ref["active_target_rows"],old["active_target_rows"])
-            np.testing.assert_allclose(ref["influence"],old["influence"],rtol=1e-6,atol=1e-8,
-                                       err_msg="Historical score influence "+key)
+            audit = difference_audit(ref["influence"],old["influence"],rtol=1e-6,atol=1e-8)
+            score_audits[key] = audit
+            fresh_influence[key] = np.asarray(ref["influence"],float)
+            print("TOTAL10AB_SCORE_AUDIT",json.dumps(dict(fit=key,**audit),allow_nan=False),flush=True)
+            if audit["violations"] and not a.fixed_score_audit:
+                raise RuntimeError("Strict historical score HOLD: "+key)
             np.testing.assert_allclose(ref["sky_units_nMgy_pix"],old["sky_units_nMgy_pix"],
                                        rtol=RTOL,atol=ATOL)
             counter["score_responses"] += 1
@@ -187,6 +210,20 @@ def main():
                 compare_arrays(value,ref[term],"current:"+term,errors)
                 compare_arrays(value,old["covariance_nMgy2"][term],"archive:"+term,errors)
                 counter["covariance_matrices"] += 1
+            if a.fixed_score_audit:
+                # Separate sensitivity calculation, never replace the
+                # archived A in the conditional parity receipt.
+                fresh = old_cov(V,W,v,fresh_influence[key],B,M,coherent)
+                case = {}
+                for term in ("corrected_white",*coherent):
+                    if np.any(np.diag(fresh[term])<0) or np.any(np.diag(result[term])<0):
+                        raise RuntimeError("Negative covariance diagonal: "+term)
+                    sd_new = np.sqrt(np.diag(fresh[term]))
+                    sd_old = np.sqrt(np.diag(result[term]))
+                    case[term] = dict(
+                        covariance=difference_audit(fresh[term],result[term],rtol=RTOL,atol=ATOL),
+                        flux_sd=difference_audit(sd_new,sd_old,rtol=RTOL,atol=ATOL))
+                sensitivity[key+"/"+s] = case
             counter["overlap_cases"] += 1
             return result
 
@@ -204,7 +241,12 @@ def main():
                     use,union,fine,images,ivars,kernels,source,xy,jac,data,formal,scales,noise)
         if counter!=dict(apertures=3,score_responses=2,overlap_cases=6,covariance_matrices=42):
             raise RuntimeError("Unexpected replay census: "+str(counter))
-        out["native_core_replay"] = dict(status="CONDITIONAL_PARITY_NOT_ADOPTED",
+        score_hold = any(q["violations"] for q in score_audits.values())
+        out["native_core_replay"] = dict(
+              status="FIXED_SCORE_PARITY_SCORE_HOLD" if score_hold else "CONDITIONAL_PARITY_NOT_ADOPTED",
+              strict_score_status="HOLD" if score_hold else "PASS",
+              fixed_score_audit=a.fixed_score_audit,
+              score_audits=score_audits,fresh_score_sensitivity=sensitivity,
               counts=dict(counter),max_abs_discrepancies=dict(errors),
               historical_sha256=ARCHIVE_SHA,rtol=RTOL,atol=ATOL,
               archived_score_influence_used=True,score_compatibility_rtol=1e-6,
@@ -217,10 +259,15 @@ def main():
         code = driver.main()
     if code!=0 or counter["overlap_cases"]!=6:
         raise RuntimeError("Incomplete native core replay")
-    print("TOTAL10AB_NATIVE_CORE_PARITY_PASS",json.dumps(dict(counts=counter,
-          max_abs_discrepancies=errors,science_adopted=False,
-          covariance_calibrated=False,archived_score_influence_used=True)),flush=True)
-    return 0
+    score_hold = any(q["violations"] for q in score_audits.values())
+    summary = dict(counts=counter,max_abs_discrepancies=errors,
+          strict_score_status="HOLD" if score_hold else "PASS",
+          score_audits=score_audits,fresh_score_sensitivity=sensitivity,
+          science_adopted=False,covariance_calibrated=False,
+          archived_score_influence_used=True)
+    print("TOTAL10AB_FIXED_SCORE_PARITY_PASS" if score_hold else "TOTAL10AB_NATIVE_CORE_PARITY_PASS",
+          json.dumps(summary,allow_nan=False),flush=True)
+    return 2 if score_hold else 0
 
 
 if __name__=="__main__":
