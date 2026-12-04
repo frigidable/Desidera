@@ -482,3 +482,122 @@ def native_restoration_geometry(radius, east, north, node, edges_arcsec, *,
                 bin_width_arcsec=width,reflection_max_pixel_fraction=fraction,
                 geom=geom,ring=np.searchsorted(edges,rad,side="right")-1,
                 bins=bins,octant=octant,reflection=reflection.reshape(rad.shape))
+
+
+def native_restoration_weights(geometry, keep, method, *, edges_arcsec, grid_id,
+                               minimum_donors, minimum_coverage, minimum_octants):
+    """Fixed-assignment cumulative observed weights and model fallback (TOTAL-10e).
+
+    Columns of L are retained native pixels in flattened C order. A donor
+    outside a smaller aperture may contribute inside it; repeated use adds
+    to the same column, not independent samples. F contains cumulative
+    Boolean masks of pixels requiring a model contribution. Geometry and
+    donor gates must be identical to conditional_mask_restoration. No
+    covariance, fitted model derivative or independent accuracy is implied.
+    """
+    from collections.abc import Mapping
+
+    if not isinstance(geometry,Mapping):
+        raise ValueError("Explicit restoration geometry required")
+    geom,ring,bins,octant,ref = (np.asarray(geometry[key]) for key in
+                                ("geom","ring","bins","octant","reflection"))
+    keep = np.asarray(keep)
+    edges = np.asarray(edges_arcsec,float)
+    if (method not in ("model","isophote_then_model","symmetry_then_model")
+            or not isinstance(grid_id,str) or not grid_id.strip()
+            or edges.ndim!=1 or len(edges)<2 or not np.isfinite(edges).all()
+            or edges[0]!=0 or np.any(np.diff(edges)<=0)
+            or type(minimum_donors) is not int or minimum_donors<1
+            or not np.isfinite(minimum_coverage) or not 0<minimum_coverage<=1
+            or type(minimum_octants) is not int or not 1<=minimum_octants<=8):
+        raise ValueError("Invalid restoration weight settings")
+    if ("grid_id" in geometry and geometry["grid_id"]!=grid_id
+            or "edges_arcsec" in geometry and not np.array_equal(geometry["edges_arcsec"],edges)):
+        raise ValueError("Restoration geometry metadata mismatch")
+    if (geom.ndim!=2 or min(geom.shape)<3 or geom.dtype.kind!="b" or not geom.any()
+            or any(a.shape!=geom.shape for a in (ring,bins,octant,ref,keep))
+            or keep.dtype.kind!="b" or np.any(keep&~geom)
+            or any(a.dtype.kind!="i" for a in (ring,bins,octant,ref))):
+        raise ValueError("Invalid Boolean retained support or geometry")
+    if np.any(geom[0]) or np.any(geom[-1]) or np.any(geom[:,0]) or np.any(geom[:,-1]):
+        raise ValueError("Restoration aperture touches crop boundary")
+    k = len(edges)-1
+    if (np.any(ring[geom]<0) or np.any(ring[geom]>=k)
+            or np.any(bins[geom]<0) or np.any(bins[geom]>=geom.size)
+            or np.any(octant[geom]<0) or np.any(octant[geom]>=8)
+            or np.any(ref[geom]<-1) or np.any(ref[geom]>=geom.size)):
+        raise ValueError("Invalid restoration map indices")
+    mapped = geom&(ref>=0)
+    if not geom.ravel()[ref[mapped]].all():
+        raise ValueError("Reflection outside geometric aperture")
+    missing = geom&~keep
+    nb = int(bins[geom].max())+1
+    ng = np.bincount(bins[geom],minlength=nb)
+    nd = np.bincount(bins[keep],minlength=nb)
+    oc = np.bincount(8*bins[keep]+octant[keep],minlength=8*nb).reshape(nb,8)
+    coverage = np.divide(nd,ng,out=np.zeros(nb),where=ng>0)
+    good = ((nd>=minimum_donors)&(coverage>=minimum_coverage)
+            &((oc>0).sum(axis=1)>=minimum_octants))
+    donor = np.zeros_like(keep)
+    if method=="isophote_then_model":
+        donor[missing] = good[bins[missing]]
+    elif method=="symmetry_then_model":
+        eligible = missing&(ref>=0)
+        donor[eligible] = keep.ravel()[ref[eligible]]
+    fallback = missing&~donor
+    ids = np.flatnonzero(keep)
+    lookup = np.full(keep.size,-1,int)
+    lookup[ids] = np.arange(len(ids))
+    L,F = [],[]
+    for i in range(k):
+        m = donor&(ring<=i)
+        w = (ring[keep]<=i).astype(float)
+        if method=="isophote_then_model":
+            n = np.bincount(bins[m],minlength=nb)
+            w += np.divide(n,nd,out=np.zeros(nb),where=nd>0)[bins[keep]]
+        elif method=="symmetry_then_model":
+            take = lookup[ref[m]]
+            if np.any(take<0):
+                raise ValueError("Reflection donor outside support")
+            w += np.bincount(take,minlength=len(ids))
+        ff = fallback&(ring<=i)
+        np.testing.assert_allclose(w.sum()+ff.sum(),(geom&(ring<=i)).sum(),rtol=0,atol=1e-8)
+        L.append(w)
+        F.append(ff)
+    L = np.asarray(L)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                masked_flux_reconstructed=False,grid_id=grid_id,edges_arcsec=edges.copy(),
+                method=method,minimum_donors=minimum_donors,minimum_coverage=minimum_coverage,
+                minimum_octants=minimum_octants,retained_flat_indices=ids,
+                observed_weights=L,fallback_masks=F,
+                donor_weight_sum=L.sum(axis=1),donor_weight_squared_sum=np.sum(L**2,axis=1),
+                donor_mask=donor,model_fallback_mask=fallback)
+
+
+def recovery_truth_metrics(estimate, truth, reference, *, band_order):
+    """Signed errors for a fixed held-out region (TOTAL-10d).
+
+    Arrays are aligned ring fluxes in nMgy, not magnitudes. Normalize
+    by an explicit positive reference aperture flux per band, never by
+    the possibly zero/negative hidden signal. This metric does not certify
+    that truth was independent of training or that a method is accurate.
+    """
+    est,true,ref = (np.asarray(v,float) for v in (estimate,truth,reference))
+    bands = tuple(band_order)
+    if (not bands or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands))!=len(bands) or est.ndim!=2
+            or not est.shape[0] or est.shape[1]!=len(bands)
+            or true.shape!=est.shape or ref.shape!=(len(bands),)
+            or not all(np.isfinite(v).all() for v in (est,true,ref))
+            or np.any(ref<=0)):
+        raise ValueError("Finite aligned fluxes and positive reference required")
+    delta = est-true
+    total = delta.sum(axis=0)
+    absolute = np.abs(delta).sum(axis=0)
+    relative = total/ref
+    if not all(np.isfinite(v).all() for v in (delta,total,absolute,relative)):
+        raise ValueError("Nonfinite recovery metric")
+    return dict(status=STATUS,science_adopted=False,band_order=bands,
+                independent_validation=False,signed_ring_error_nMgy=delta,
+                signed_total_error_nMgy=total,absolute_ring_error_sum_nMgy=absolute,
+                relative_error_to_reference_aperture=relative)

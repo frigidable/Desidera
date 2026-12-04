@@ -245,3 +245,87 @@ def test_native_restoration_geometry_vetoes_and_missing_reflections():
         native_restoration_geometry(r,np.zeros_like(e),np.zeros_like(n),node,[0,4,8],**kw)
     with pytest.raises(ValueError,match="EllipseNode"):
         native_restoration_geometry(r,e,n,[0,0,1,0],[0,4,8],**kw)
+
+
+@pytest.mark.parametrize("method",["model","isophote_then_model","symmetry_then_model"])
+def test_native_restoration_weights_frozen_and_integral_closure(method):
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.radial_models import native_restoration_weights, conditional_mask_restoration
+    geo,keep,orig,corrected,model,kw = _restoration_fixture()
+    # Make the observed donor values nonconstant, with signed residuals.
+    y,x = np.indices(keep.shape)
+    corrected[keep,0] += .001*np.sin(x[keep])
+    corrected[keep,1] -= .002*np.cos(y[keep])
+    path = Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    funcs = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="restoration_weights"]
+    assert len(funcs)==1
+    ns = dict(np=np,TOTAL_EDGES=kw["edges_arcsec"],
+              RESTORATION_METHODS=("model","isophote_then_model","symmetry_then_model"))
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    oldL,oldF = ns["restoration_weights"](geo,keep,method)
+    wk = {k:v for k,v in kw.items() if k not in ("band_order","bin_width_arcsec")}
+    got = native_restoration_weights(geo,keep,method,**wk)
+    L,F = got["observed_weights"],got["fallback_masks"]
+    np.testing.assert_array_equal(L,oldL)
+    np.testing.assert_array_equal(F,oldF)
+    np.testing.assert_array_equal(got["retained_flat_indices"],np.flatnonzero(keep))
+    restored = conditional_mask_restoration(geo,keep,orig,corrected,model,**kw)["methods"][method]
+    np.testing.assert_allclose(L@corrected[keep]+np.array([model[m].sum(axis=0) for m in F]),
+                               restored["restored_cumulative_flux_nMgy"],rtol=1e-10,atol=1e-9)
+    np.testing.assert_array_equal([m.sum() for m in F],np.cumsum(restored["model_ring_counts"]))
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+
+
+def test_native_restoration_weights_reused_external_to_inner_aperture_donor():
+    from lsbpipe.photometry.radial_models import native_restoration_weights
+    # Deliberately nonbijective geometric matches: two missing inner
+    # pixels use the same retained outer pixel. The donor itself is also
+    # observed in the larger aperture. Its variance is not triplicated.
+    geom = np.zeros((5,5),bool)
+    geom[2,1:4] = True
+    keep = np.zeros_like(geom)
+    keep[2,3] = True
+    ring = np.zeros_like(geom,dtype=int)
+    ring[2,3] = 1
+    ref = np.full(geom.shape,-1,int)
+    ref[2,1:3] = 13
+    geo = dict(geom=geom,ring=ring,bins=np.zeros_like(ring),
+               octant=np.zeros_like(ring),reflection=ref)
+    kw = dict(edges_arcsec=[0,1,2],grid_id="synthetic",minimum_donors=1,
+              minimum_coverage=.30,minimum_octants=1)
+    out = native_restoration_weights(geo,keep,"symmetry_then_model",**kw)
+    L = out["observed_weights"]
+    np.testing.assert_array_equal(L,[[2.],[3.]])
+    np.testing.assert_array_equal(out["donor_weight_squared_sum"],[4.,9.])
+    np.testing.assert_array_equal((L*2.)@L.T,[[8.,12.],[12.,18.]])
+    assert not np.any(out["fallback_masks"])
+    with pytest.raises(ValueError,match="Boolean"):
+        native_restoration_weights(geo,keep.astype(int),"model",**kw)
+    empty = native_restoration_weights(geo,np.zeros_like(keep),"symmetry_then_model",**kw)
+    assert empty["observed_weights"].shape==(2,0)
+    np.testing.assert_array_equal([m.sum() for m in empty["fallback_masks"]],[2,3])
+
+
+def test_recovery_truth_metrics_signed_and_positive_reference():
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.radial_models import recovery_truth_metrics
+    path = Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    funcs = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="recovery_truth_metrics"]
+    assert len(funcs)==1
+    ns = dict(np=np)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    est = np.array([[1.,-2.],[-1.,3.]])
+    truth = np.array([[0.,-1.],[2.,1.]])
+    ref = np.array([10.,20.])
+    got = recovery_truth_metrics(est,truth,ref,band_order=("g","r"))
+    for key,value in ns["recovery_truth_metrics"](est,truth,ref).items():
+        np.testing.assert_array_equal(got[key],value)
+    np.testing.assert_array_equal(got["signed_total_error_nMgy"],[-2.,1.])
+    np.testing.assert_array_equal(got["absolute_ring_error_sum_nMgy"],[4.,3.])
+    np.testing.assert_allclose(got["relative_error_to_reference_aperture"],[-.2,.05])
+    with pytest.raises(ValueError,match="positive reference"):
+        recovery_truth_metrics(est,truth,[0.,20.],band_order=("g","r"))
