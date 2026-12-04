@@ -122,3 +122,27 @@ def test_native_total10c_tree_comparator_discrete_and_numeric():
         module.compare_tree([np.nan],[1.],"test",stats)
     with pytest.raises(ValueError):
         module.compare_tree(dict(a=1),dict(b=1),"test",stats)
+
+
+def test_native_total10c_upstream_audit_keeps_discrete_and_numeric_gates():
+    import sys
+    path = Path(__file__).resolve().parents[1]/"scripts"/"replay_total10c_native_core.py"
+    spec = importlib.util.spec_from_file_location("total10c_upstream_test",path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    old = {k:[1.,2] for k in module.UPSTREAM_10B+module.UPSTREAM_10A}
+    new = {**old,"compact_response": [8.434376628191191e-10,2]}
+    old["compact_response"] = [8.434376627487978e-10,2]
+    audit = module.audit_upstream(new,old,old)
+    assert audit["compact_response"]["nonzero_float_values"]==1
+    assert audit["compact_response"]["max_abs"]==pytest.approx(
+        abs(new["compact_response"][0]-old["compact_response"][0]),rel=1e-12,abs=0.)
+    assert audit["compact_response"]["max_abs_path"]=="compact_response/0"
+    with pytest.raises(AssertionError):
+        module.audit_upstream({**new,"counts":[1.,3]},old,old)
+    with pytest.raises(AssertionError):
+        module.audit_upstream({**new,"compact_response":[1.,2]},old,old)
