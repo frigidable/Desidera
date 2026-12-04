@@ -744,8 +744,240 @@ def f9e_main():
     return 0
 
 
+F9E_SHA="ae7ea951b07b76932fad69121b6d7a21277814c222159f4f33c72acc41ad3e41"
+F9F_RADII=(1.,2.,3.,4.,6.,8.)
+
+
+def f9f_flux(W,image,ivar,valid,sky):
+    """Fixed-sky signed finite-aperture flux and conditional white covariance."""
+    import numpy as np
+    W=np.asarray(W,float);x=np.asarray(image,float).ravel()
+    iv=np.asarray(ivar,float).ravel();v=np.asarray(valid,bool).ravel()
+    if W.ndim!=2 or W.shape[1]!=len(x) or x.shape!=iv.shape or x.shape!=v.shape:
+        raise ValueError("Aperture shape differs")
+    if np.any(W[:,~v]>0):raise ValueError("Masked star aperture")
+    if not np.isfinite(x[v]).all() or not np.isfinite(iv[v]).all() or np.any(iv[v]<=0):
+        raise ValueError("Invalid stellar pixel")
+    A=W[:,v]
+    return A@(x[v]-sky),(A/iv[v])@A.T
+
+
+def f9f_self_test():
+    import numpy as np
+    W=np.array([[.5,0.,0.],[1.,1.,0.]])
+    F,C=f9f_flux(W,[1.,5.,1e12],[4.,1.,0.],[True,True,False],2.)
+    np.testing.assert_allclose(F,[-.5,2.])
+    np.testing.assert_allclose(C,[[.0625,.125],[.125,1.25]])
+    try:f9f_flux(np.ones((1,3)),[1.,5.,1e12],[4.,1.,0.],[True,True,False],2.)
+    except ValueError:pass
+    else:raise AssertionError("Masked aperture accepted")
+
+
+def f9f_star_stamp(hdus,w,star,zpt,shape):
+    import numpy as np
+    from lsbpipe.geometry import sky_fractional_aperture_weights
+    ra,dec=star["ra_deg"],star["dec_deg"]
+    px,py=map(float,w.all_world2pix(ra,dec,0))
+    if not np.isfinite([px,py]).all():return dict(status="HOLD_NONFINITE_POSITION")
+    # Fixed native stamp radius, with separate angular guard below.
+    ix,iy=int(np.floor(px+.5)),int(np.floor(py+.5))
+    x0,x1,y0,y1=ix-52,ix+53,iy-52,iy+53
+    if x0<0 or y0<0 or x1>shape[1] or y1>shape[0]:
+        return dict(status="HOLD_DETECTOR_EDGE",catalog_xy_pix=[px,py])
+    yy,xx=np.mgrid[y0:y1,x0:x1]
+    def offsets(x,y):
+        a,b=w.all_pix2world(x,y,0)
+        return ((a-ra+180.)%360.-180.)*np.cos(np.deg2rad(dec))*3600.,(b-dec)*3600.
+    e,n=offsets(xx,yy);rho=np.hypot(e,n)
+    if not np.isfinite(rho).all() or any(np.min(v)<=19. for v in (rho[0],rho[-1],rho[:,0],rho[:,-1])):
+        return dict(status="HOLD_STAMP_ANGULAR_GUARD")
+    image,ivar,valid,scale=bok_provisional_nanomaggies(
+        *[np.asarray(h.section[y0:y1,x0:x1]) for h in hdus],zpt)
+    sky_support=(rho>=12.)&(rho<18.)
+    sv=sky_support&valid
+    if sv.sum()<.8*sky_support.sum() or sv.sum()<100:
+        return dict(status="HOLD_LOCAL_SKY_SUPPORT")
+    sky=float(np.median(image[sv]))
+    sig=float(1.4826*np.median(abs(image[sv]-sky)))
+    s1=sv&(rho<15.);s2=sv&(rho>=15.)
+    if min(s1.sum(),s2.sum())<50:return dict(status="HOLD_SKY_SPLIT_SUPPORT")
+    sky_split=[float(np.median(image[s])) for s in (s1,s2)]
+    core=rho<2.5
+    if not np.all(valid[core]):return dict(status="HOLD_CORE_MASK")
+    P=np.maximum(image[core]-sky,0.)
+    if P.sum()<=0:return dict(status="HOLD_CENTROID")
+    de=float(P@e[core]/P.sum());dn=float(P@n[core]/P.sum())
+    if np.hypot(de,dn)>1.2:return dict(status="HOLD_CENTROID_OFFSET",centroid_offset_arcsec=[de,dn])
+    des=sky_fractional_aperture_weights(xx,yy,e,n,[de,dn,1.,0.],[0.,*F9F_RADII],offsets,subpixels=(8,))
+    ids=des["flat_indices"];W=des["weights"]["8"]
+    if np.any(W[:,~valid.ravel()[ids]]>0):return dict(status="HOLD_APERTURE_MASK")
+    F,C=f9f_flux(W,image.ravel()[ids],ivar.ravel()[ids],valid.ravel()[ids],sky)
+    sd=np.sqrt(np.diag(C))
+    evidence=dict(catalog_xy_pix=[px,py],centroid_offset_arcsec=[de,dn],
+        sky_nMgy_pix=sky,sky_mad_sigma_nMgy_pix=sig,sky_pixels=int(sv.sum()),
+        split_sky_nMgy_pix=sky_split,flux_nMgy=F.tolist(),white_covariance_nMgy2=C.tolist(),
+        sky_split_flux_difference_nMgy=((sky_split[0]-sky_split[1])*W.sum(axis=1)).tolist(),
+        aperture_area_arcsec2=(W@des["pixel_area_arcsec2"]).tolist())
+    if not np.isfinite(F).all() or np.any(sd<=0) or F[-1]<=0 or F[-1]/sd[-1]<30:
+        return dict(status="HOLD_LOW_FINITE_APERTURE_SNR",**evidence)
+    return dict(status="CONDITIONAL_STAR_MEASUREMENT",finite_growth_fraction=(F/F[-1]).tolist(),
+        snr8_white_only=float(F[-1]/sd[-1]),**evidence)
+
+
+def f9f_main():
+    import numpy as np
+    from contextlib import ExitStack
+    from scipy.spatial import cKDTree
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from benchmark_bk5n_ccd_lineage import TARGET,BRICKS,REGION
+    from lsbpipe.photometry.native_fits import load_native_legacy_quartet
+    from lsbpipe.photometry.psf_tractor_gaia import (
+        read_native_tractor_gaia,MASK_REJECT_BITS,FIT_REJECT_BITS,SATURATION_BITS)
+    p=argparse.ArgumentParser(description="CCD-F9f: native paired stellar finite-aperture diagnostics")
+    for name in ("directory","ccd-f9e-report","ccd-f9d-report","download-report"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args();root=a.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parent.parent
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    parents={"ccd_f9e":(a.ccd_f9e_report,F9E_SHA),"ccd_f9d":(a.ccd_f9d_report,F9D_SHA),
+             "download":(a.download_report,DOWNLOAD_SHA)}
+    data={k:frozen(pth,sha) for k,(pth,sha) in parents.items()}
+    old=data["ccd_f9e"];d=data["ccd_f9d"]
+    if (old["git_commit"]!="9b08f5d924441d1ec110e42a0d552e6578e383f2"
+        or old["git_dirty"] or old["science_adopted"] or not old["self_test_pass"]
+        or not old["originals_unchanged"] or old["calibration_adopted"] or old["psf_adopted"]
+        or old["parent_sha256"]!={"ccd_f9d":F9D_SHA,"ccd_f9a":F9A_SHA,"download":DOWNLOAD_SHA}
+        or not d["all_archive_bytes_verified"]):
+        raise ValueError("Unexpected F9e parent")
+    rr={(r["expnum"],r["role"]):r for r in d["results"]}
+    pre={r["expnum"]:r for r in old["rows"]}
+    originals={v["relative_path"]:v for v in data["download"]["results"]}
+    if len(rr)!=12 or len(pre)!=4 or set(pre)!=set(F9C_PILOT) or len(originals)!=22:
+        raise ValueError("Frozen input census differs")
+    def verify():
+        for rel,v in originals.items():
+            f=root/rel
+            if f.is_symlink() or v["state"]!="DOWNLOADED" or f.stat().st_size!=v["size_bytes"] or digest(f)!=v["sha256"]:
+                raise ValueError("Original differs: "+rel)
+        for v in rr.values():
+            path=root/v["relative_path"]
+            if path.is_symlink() or not v["md5_verified"] or digest(path)!=v["sha256"] or digest(path,"md5")!=v["expected_md5"]:
+                raise ValueError("Pilot bytes differ")
+    verify();f9f_self_test()
+    catalog=[];cat_hashes={}
+    for brick in BRICKS:
+        f=load_native_legacy_quartet(root,release="dr11",region=REGION,brick=brick,band="g")
+        m=read_native_tractor_gaia(root,release="dr11",region=REGION,brick=brick,frame=f,include_nonprimary=False)
+        rel=Path(m.source_path).relative_to(root).as_posix()
+        if m.source_sha256!=originals[rel]["sha256"]:raise ValueError("Catalogue bytes differ")
+        cat_hashes[rel]=m.source_sha256
+        ny,nx=f.image_nMgy.shape
+        # The candidate is well inside its parent catalogue brick. Nearby
+        # catalogued sources from both bricks are considered for isolation.
+        for r,(x,y) in zip(m.rows,m.pixel_positions):
+            catalog.append(dict(r,brick=brick,catalog_edge_guard=bool(100<x<nx-101 and 100<y<ny-101)))
+        del f,m
+    ra0,dec0=TARGET
+    loc=np.array([[((s["ra_deg"]-ra0+180)%360-180)*np.cos(np.deg2rad(dec0))*3600.,
+                   (s["dec_deg"]-dec0)*3600.] for s in catalog])
+    tree=cKDTree(loc)
+    counts={}
+    for s in catalog:
+        if s["ref_cat"]=="G3" and s["ref_id"]>0:counts[s["ref_id"]]=counts.get(s["ref_id"],0)+1
+    selected={};selection_census={}
+    for band in ("g","r"):
+        rows=[];census={}
+        def count(reason):census[reason]=census.get(reason,0)+1
+        for i,s in enumerate(catalog):
+            rad=float(np.linalg.norm(loc[i]))
+            if not 120<=rad<=600:count("OUTSIDE_STELLAR_FIELD");continue
+            if s["type"]!="PSF" or s["ref_cat"]!="G3" or s["ref_id"]<=0 or counts[s["ref_id"]]!=1 or s["gaia_duplicated_source"]:
+                count("IDENTITY");continue
+            if not s["catalog_edge_guard"] or s["fitbits"]&FIT_REJECT_BITS or s["maskbits"]&(MASK_REJECT_BITS|sum(1<<b for b in SATURATION_BITS[band])):
+                count("CATALOG_GUARD_OR_MASK");continue
+            flux=s["model_fluxes_nMgy"][band];iv=s["model_flux_ivars"][band]
+            if flux is None or iv is None or flux<=0 or iv<=0 or flux*np.sqrt(iv)<50:
+                count("CATALOG_SNR");continue
+            mag=22.5-2.5*np.log10(flux)
+            if not 15<=mag<=20:count("CATALOG_MAG");continue
+            contam=False
+            for j in tree.query_ball_point(loc[i],20.):
+                if j==i:continue
+                t=catalog[j];tf=t["model_fluxes_nMgy"][band];ti=t["model_flux_ivars"][band]
+                if tf is None or ti is None or ti<=0 or (tf>.02*flux and tf*np.sqrt(ti)>=5):
+                    contam=True;break
+            if contam:count("CATALOG_NEIGHBOR");continue
+            rows.append(dict(gaia_id=str(s["ref_id"]),ra_deg=s["ra_deg"],dec_deg=s["dec_deg"],
+                brick=s["brick"],objid=s["objid"],tractor_flux_nMgy=flux,tractor_mag=float(mag),
+                target_distance_arcsec=rad))
+            count("SELECTED")
+        selected[band]=rows;selection_census[band]=census
+    results=[]
+    for exp,(band,ccd,hdu) in F9C_PILOT.items():
+        p0=pre[exp]
+        if (p0["band"],p0["ccdname"],p0["hdu"])!=(band,ccd,hdu):raise ValueError("F9e identity differs")
+        with ExitStack() as stack:
+            hdus=[];ws=[];headers=[]
+            for role in ("ooi","oow","ood"):
+                item=rr[exp,role];hdul=stack.enter_context(fits.open(root/item["relative_path"],mode="readonly",memmap=True))
+                hdul.verify("exception");h=hdul[hdu];bok_header_identity(hdul[0].header,h.header,item)
+                if tuple(h.shape)!=(4096,4032):raise ValueError("Pilot shape differs")
+                w=WCS(h.header,relax=True).celestial
+                hdus.append(h);ws.append(w);headers.append(dict(w.to_header(relax=True)))
+            if any(h!=headers[0] for h in headers[1:]):raise ValueError("Triplet WCS differs")
+            stars=[]
+            for s in selected[band]:
+                try:measurement=f9f_star_stamp(hdus,ws[0],s,p0["ccdzpt"],hdus[0].shape)
+                except (ValueError,RuntimeError,AssertionError) as exc:
+                    measurement=dict(status="HOLD_NUMERICAL",error=str(exc))
+                stars.append(dict(**s,**measurement))
+            results.append(dict(expnum=exp,band=band,stars=stars,
+                accepted=sum(s["status"]=="CONDITIONAL_STAR_MEASUREMENT" for s in stars)))
+            print("CCD-F9f",exp,band,results[-1]["accepted"],"/",len(stars),flush=True)
+    pairs={}
+    for band in ("g","r"):
+        a0,a1=[q for q in results if q["band"]==band]
+        aa={s["gaia_id"]:s for s in a0["stars"] if s["status"]=="CONDITIONAL_STAR_MEASUREMENT"}
+        bb={s["gaia_id"]:s for s in a1["stars"] if s["status"]=="CONDITIONAL_STAR_MEASUREMENT"}
+        same=[]
+        for k in sorted(aa.keys()&bb.keys()):
+            x,y=aa[k],bb[k];F=np.array(x["flux_nMgy"]);G=np.array(y["flux_nMgy"])
+            ok=(F>0)&(G>0);delta=[float(-2.5*np.log10(g/f)) if good else None for f,g,good in zip(F,G,ok)]
+            same.append(dict(gaia_id=k,delta_mag_second_minus_first=delta,
+                centroid_offset_difference_arcsec=(np.array(y["centroid_offset_arcsec"])-x["centroid_offset_arcsec"]).tolist()))
+        stats=[]
+        for i,r in enumerate(F9F_RADII):
+            v=np.array([s["delta_mag_second_minus_first"][i] for s in same if s["delta_mag_second_minus_first"][i] is not None])
+            stats.append(dict(radius_arcsec=r,count=len(v),median=float(np.median(v)) if len(v) else None,
+                mad_sigma=float(1.4826*np.median(abs(v-np.median(v)))) if len(v) else None))
+        pairs[band]=dict(first=a0["expnum"],second=a1["expnum"],stars=same,statistics=stats,
+            status="CONDITIONAL_PAIR_DIAGNOSTIC" if len(same)>=5 else "HOLD_TOO_FEW_COMMON_STARS")
+    verify()
+    for name,(pth,sha) in parents.items():
+        if digest(pth)!=sha:raise RuntimeError("Parent changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9f",git_commit=commit,git_dirty=False,science_adopted=False,
+        originals_unchanged=True,calibration_adopted=False,psf_adopted=False,
+        independent_validation=False,physical_wings_validated=False,self_test_pass=True,
+        static_mask_applied=False,shotnoise_correction_applied=False,amp_correction_applied=False,
+        astrometric_correction_applied=False,parent_sha256={k:v[1] for k,v in parents.items()},
+        catalog_hashes=cat_hashes,selection_census=selection_census,radii_arcsec=F9F_RADII,
+        exposures=results,pairs=pairs,
+        policy="Fixed Gaia DR3/Tractor primary PSF selection in local 120-600 arcsec field, finite catalogue isolation, no external query or ratio-based clipping. Native strict CP-zero support, 8x8 aperture midpoint weights, finite growth to 8 arcsec after local 12-18 arcsec median sky. Conditional input white covariance excludes sky/shotnoise/calibration uncertainty; split-sky stress only. Same-band paired finite flux ratios not absolute zeropoint or PSF wing calibration. No source-specific masking beyond isolation and CP, no static/amp/astrometric corrections. No galaxy fit or science adoption.")
+    dest=root/("ccd-f9f-90prime-stellar-pairs-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     import sys
+    if "--ccd-f9e-report" in sys.argv[1:]:
+        return f9f_main()
     if "--ccd-f9d-report" in sys.argv[1:]:
         return f9e_main()
     if "--ccd-f9c-report" in sys.argv[1:]:
