@@ -148,3 +148,72 @@ def test_leave_site_out_moments_invalid_training_and_shrinkage():
         leave_site_out_error_moments({a:[u],b:[u*0],c:[u*0]},a,**kw)
     with pytest.raises(ValueError,match="shrinkages"):
         leave_site_out_error_moments(errors,a,**dict(kw,shrinkages=(0.,1.)))
+
+
+def test_joint_aperture_geometry_and_gls_pixel_oracle():
+    from lsbpipe.photometry.uncertainty_budget import (
+        conditional_joint_aperture_parameter_covariance,conditional_joint_gls_covariance)
+    rng=np.random.default_rng(42)
+    # Two aperture sums, three independent group means, unequal pixel variance.
+    L=np.array([[1.,0.,1.,0.,0.],[1.,1.,1.,1.,0.]])
+    Q=np.array([[.5,.5,0.,0.,0.],[0.,0.,.5,.5,0.],[0.,0.,0.,0.,1.]])
+    M=L@np.array([[1.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,1.,0.],[0.,0.,1.]])
+    Gpix=np.array([[1.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,1.,0.],[0.,0.,1.]])
+    v=np.array([.5,.8,1.2,.3,.9])
+    A=rng.normal(size=(4,3))*.1
+    B=rng.normal(size=(2,4))
+    K=np.full((3,3),.03)+np.eye(3)*.1
+    ix=[3,1]
+    result=conditional_joint_aperture_parameter_covariance(
+        (L*v)@L.T,(L*v)@Q.T,np.diag((Q*v)@Q.T),A,B,M,
+        parameter_indices=ix,coherent_hypotheses={"stress":K})
+    exact=np.vstack((L-B@A@Q,A[ix]@Q))
+    for name,k in (("corrected_white",np.zeros_like(K)),("stress",K)):
+        C=exact@(np.diag(v)+Gpix@k@Gpix.T)@exact.T
+        row=result["cases"][name]
+        np.testing.assert_allclose(row["joint_covariance"],C,rtol=1e-12,atol=1e-12)
+        D,E=rng.normal(size=(2,2)),rng.normal(size=(2,2))
+        got=conditional_joint_gls_covariance(D,E,row["aperture_covariance"],
+                    row["flux_parameter_cross"],row["selected_parameter_covariance"],
+                    log_total_indices=[0,1])
+        J=np.hstack((D,E))
+        np.testing.assert_allclose(got["parameter_covariance"],J@C@J.T,atol=1e-12)
+        np.testing.assert_allclose(got["total_mag_sd"],
+            np.sqrt(np.diag(J@C@J.T))*2.5/np.log(10.),atol=1e-12)
+        assert not got["covariance_calibrated"]
+
+
+def test_joint_gls_cross_term_and_invalid_joint_covariance():
+    from lsbpipe.photometry.uncertainty_budget import conditional_joint_gls_covariance
+    I=np.eye(2)
+    got=conditional_joint_gls_covariance(I,I,I,-.75*I,I,log_total_indices=[0,1])
+    np.testing.assert_allclose(got["parameter_covariance"],.5*I)
+    with pytest.raises(ValueError,match="scaled joint"):
+        conditional_joint_gls_covariance(I,I,I,1.1*I,I,log_total_indices=[0,1])
+    with pytest.raises(ValueError,match="joint GLS"):
+        conditional_joint_gls_covariance(I,I,I,I,I,log_total_indices=[0,0])
+
+
+def test_group_offset_hypotheses_frozen_and_explicit_parameters():
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.uncertainty_budget import conditional_group_offset_hypotheses
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_robust_scale.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name=="recovery13g_group_hypotheses"]
+    assert len(funcs)==1
+    ns=dict(np=np)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    pos=np.array([[0.,0.],[0.,0.],[30.,0.],[30.,0.]])
+    band=np.array([0,1,0,1])
+    noise=np.array([.1,.2])
+    ref=ns["recovery13g_group_hypotheses"](pos,band,noise)
+    kw=dict(correlation_length_arcsec=33.536,cross_band_rho=.7)
+    got=conditional_group_offset_hypotheses(pos,band,noise,**kw)
+    for a,b in zip(got.values(),ref.values()):
+        np.testing.assert_array_equal(a,b)
+        assert np.linalg.eigvalsh(a).min()>=-1e-12
+    with pytest.raises(ValueError,match="coherent group"):
+        conditional_group_offset_hypotheses(pos,band+.1,noise,**kw)
+    with pytest.raises(ValueError,match="coherent group"):
+        conditional_group_offset_hypotheses(pos,band,noise,**dict(kw,cross_band_rho=1.1))

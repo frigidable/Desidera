@@ -200,3 +200,130 @@ def leave_site_out_error_moments(site_errors, held_site, *, band_order, n_rings,
                 independent_validation=False,additional_ivar_permitted=False,
                 band_order=bands,n_rings=n_rings,held_site=list(held_site),
                 training=training,raw_ring_second_moment=M,candidates=candidates)
+
+
+def conditional_group_offset_hypotheses(positions, band_indices, noise_floor, *,
+                                        correlation_length_arcsec, cross_band_rho):
+    """Fixed group-center coherent stresses, not a calibrated noise model."""
+    from scipy.spatial.distance import cdist
+    pos=np.asarray(positions,float)
+    band=np.asarray(band_indices)
+    noise=np.asarray(noise_floor,float)
+    length=float(correlation_length_arcsec)
+    rho=float(cross_band_rho)
+    if (band.ndim!=1 or not band.size or band.dtype.kind not in "iu"
+            or pos.shape!=(len(band),2) or not np.isfinite(pos).all()
+            or noise.shape!=(2,) or not np.isfinite(noise).all() or np.any(noise<0)
+            or np.any((band<0)|(band>1)) or not np.isfinite(length) or length<=0
+            or not np.isfinite(rho) or not -1<=rho<=1):
+        raise ValueError("Invalid coherent group design")
+    same=band[:,None]==band[None,:]
+    amplitude=noise[band,None]*noise[band][None,:]
+    spatial=np.exp(-cdist(pos,pos)/length)
+    return dict(group_independent=np.diag(noise[band]**2),
+                exponential_uncorrelated=amplitude*spatial*same,
+                exponential_correlated=amplitude*spatial*np.where(same,1.,rho))
+
+
+def _scaled_joint_covariance(value):
+    """PSD check in dimensionless coordinates, including zero variances."""
+    c=np.asarray(value,float)
+    if c.ndim!=2 or c.shape[0]!=c.shape[1] or not c.size or not np.isfinite(c).all():
+        raise ValueError("Invalid joint covariance")
+    diag=np.diag(c)
+    if np.any(diag<0):
+        raise ValueError("Negative joint variance")
+    positive=diag>0
+    if np.any(c[~positive]!=0) or np.any(c[:,~positive]!=0):
+        raise ValueError("Nonzero covariance with zero variance")
+    if positive.any():
+        scale=np.sqrt(diag[positive])
+        corr=c[np.ix_(positive,positive)]/scale[:,None]/scale[None,:]
+        if (not np.isfinite(corr).all() or not np.allclose(corr,corr.T,rtol=0,atol=1e-10)
+                or np.linalg.eigvalsh((corr+corr.T)/2).min()<-1e-8):
+            raise ValueError("Invalid scaled joint covariance")
+    return c
+
+
+def conditional_joint_aperture_parameter_covariance(
+        raw_white, raw_group_cross_white, group_variance, parameter_response,
+        aperture_response, raw_group_response, *, parameter_indices,
+        coherent_hypotheses=None):
+    """Joint covariance of corrected apertures and selected fitted parameters.
+
+    For P=B A, U=selected rows of A, and N=M-P, the white cross
+    block is (W-P diag(v)) U^T; coherent addition is N K U^T.
+    Parameter indices preserve caller-supplied order and units. B includes
+    all signed subtraction/fallback derivatives, including geometry when
+    appropriate. No derivative through discrete support, donor or active-set
+    changes; input influence and coherent stresses are conditional.
+    """
+    base=conditional_aperture_correction_covariance(
+        raw_white,raw_group_cross_white,group_variance,parameter_response,
+        aperture_response,raw_group_response,coherent_hypotheses=coherent_hypotheses)
+    A,B,W,M,v=map(lambda x:np.asarray(x,float),(parameter_response,aperture_response,
+                 raw_group_cross_white,raw_group_response,group_variance))
+    ix=np.asarray(parameter_indices)
+    if (ix.ndim!=1 or not ix.size or ix.dtype.kind not in "iu"
+            or np.any(ix<0) or np.any(ix>=len(A)) or len(np.unique(ix))!=len(ix)):
+        raise ValueError("Invalid selected parameter indices")
+    if coherent_hypotheses is not None and "corrected_white" in coherent_hypotheses:
+        raise ValueError("Reserved white hypothesis name")
+    U=A[ix]
+    P=B@A
+    N=M-P
+    cross0=(W-P*v)@U.T
+    geom0=(U*v)@U.T
+    cases={}
+    for name,C in {"corrected_white":base["corrected_white"],**base["coherent_hypotheses"]}.items():
+        cross,G=cross0,geom0
+        if name!="corrected_white":
+            K=_covariance(coherent_hypotheses[name],len(v))
+            cross=cross0+N@K@U.T
+            G=geom0+U@K@U.T
+        joint=np.block([[C,cross],[cross.T,G]])
+        _scaled_joint_covariance(joint)
+        cases[name]=dict(aperture_covariance=C,flux_parameter_cross=cross,
+                         selected_parameter_covariance=G,joint_covariance=joint)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                parameter_indices=ix.copy(),net_group_operator=N,cases=cases)
+
+
+def conditional_joint_gls_covariance(flux_influence, geometry_influence,
+                                     aperture_covariance, flux_geometry_cross,
+                                     geometry_covariance, *, log_total_indices):
+    """Propagate fixed local GLS influences with shared flux/geometry data.
+
+    D and E must be derivatives of the same conditional GLS estimate with
+    respect to aperture data and geometry, in explicitly matched units.
+    The input covariance must include the cross block. Output magnitude
+    errors use selected log-total-flux parameters (two ordered bands).
+    No inference of derivatives, geometry re-fit or calibrated intervals.
+    """
+    D,E,C,X,G=map(lambda a:np.asarray(a,float),(flux_influence,geometry_influence,
+                        aperture_covariance,flux_geometry_cross,geometry_covariance))
+    ix=np.asarray(log_total_indices)
+    if (D.ndim!=2 or E.ndim!=2 or not D.size or not E.size or len(D)!=len(E)
+            or C.shape!=(D.shape[1],)*2 or G.shape!=(E.shape[1],)*2
+            or X.shape!=(D.shape[1],E.shape[1])
+            or not all(np.isfinite(a).all() for a in (D,E,C,X,G))
+            or ix.shape!=(2,) or ix.dtype.kind not in "iu"
+            or np.any(ix<0) or np.any(ix>=len(D)) or ix[0]==ix[1]):
+        raise ValueError("Invalid joint GLS operands")
+    CJ=_scaled_joint_covariance(np.block([[C,X],[X.T,G]]))
+    J=np.hstack((D,E))
+    fixed=D@C@D.T
+    geom=E@G@E.T
+    co=D@X@E.T
+    cov=J@CJ@J.T
+    np.testing.assert_allclose(cov,fixed+geom+co+co.T,rtol=1e-9,atol=1e-10)
+    cov=(cov+cov.T)/2
+    _scaled_joint_covariance(cov)
+    mag=cov[np.ix_(ix,ix)]*(2.5/np.log(10.))**2
+    col=np.array([1.,-1.])
+    sd=np.sqrt(np.maximum(np.diag(mag),0.))
+    cs=float(np.sqrt(max(col@mag@col,0.)))
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                fixed_geometry_covariance=fixed,geometry_term=geom,
+                flux_geometry_cross_term=co,parameter_covariance=cov,
+                total_mag_covariance=mag,total_mag_sd=sd,total_color_sd=cs)
