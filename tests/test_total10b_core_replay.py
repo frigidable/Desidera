@@ -98,3 +98,27 @@ def test_native_total10ab_score_audit_preserves_strict_threshold():
         module.difference_audit([np.nan],[0.],rtol=1e-6,atol=1e-8)
     with pytest.raises(ValueError):
         module.difference_audit([[1.]],[1.],rtol=1e-6,atol=1e-8)
+
+
+def test_native_total10c_tree_comparator_discrete_and_numeric():
+    import sys
+    path = Path(__file__).resolve().parents[1]/"scripts"/"replay_total10c_native_core.py"
+    spec = importlib.util.spec_from_file_location("total10c_native_test",path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    stats = dict(float_values=0,discrete_values=0,max_abs=0.)
+    ref = dict(a=[1.,None,False],b=np.array([1,2]))
+    module.compare_tree(dict(a=[1.,None,False],b=[1,2]),ref,"test",stats,exact=True)
+    assert stats==dict(float_values=1,discrete_values=4,max_abs=0.)
+    with pytest.raises(AssertionError):
+        module.compare_tree([True],[1],"test",stats)
+    with pytest.raises(AssertionError):
+        module.compare_tree([1.00001],[1.],"test",stats)
+    with pytest.raises(ValueError):
+        module.compare_tree([np.nan],[1.],"test",stats)
+    with pytest.raises(ValueError):
+        module.compare_tree(dict(a=1),dict(b=1),"test",stats)
