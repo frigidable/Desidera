@@ -12,6 +12,7 @@ import argparse
 from hashlib import sha256
 import importlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -39,19 +40,25 @@ FROZEN = "47ea0675aa2533349d66456f1205f369bab2a88f"
 ARCHIVE_EXCLUSIONS = frozenset(("nfev", "message"))
 
 
-def compare_archive(current, historical, path="profiles"):
-    """Strict schema/status/census equality, bounded numeric replay tolerance."""
+def compare_archive(current, historical, path="profiles", *, audit=None):
+    """Strict schema/status/census equality and unchanged numeric tolerance.
+
+    With audit supplied, collect finite floating-point discrepancies by
+    field instead of stopping at the first one. Structural and discrete
+    mismatches still abort immediately. The caller must veto any recorded
+    tolerance violations before writing a successful replay receipt.
+    """
     if isinstance(historical, dict):
         if not isinstance(current, dict) or current.keys() != historical.keys():
             raise RuntimeError("Archive schema mismatch: " + path)
         for key in historical:
             if key not in ARCHIVE_EXCLUSIONS:
-                compare_archive(current[key], historical[key], path+"/"+key)
+                compare_archive(current[key], historical[key], path+"/"+key, audit=audit)
     elif isinstance(historical, list):
         if not isinstance(current, list) or len(current) != len(historical):
             raise RuntimeError("Archive list mismatch: " + path)
         for j, (a, b) in enumerate(zip(current, historical)):
-            compare_archive(a, b, path+"/"+str(j))
+            compare_archive(a, b, path+"/"+str(j), audit=audit)
     elif isinstance(historical, bool) or historical is None or isinstance(historical, str):
         if type(current) is not type(historical) or current != historical:
             raise RuntimeError("Archive value mismatch: " + path)
@@ -60,11 +67,38 @@ def compare_archive(current, historical, path="profiles"):
             raise RuntimeError("Archive integer mismatch: " + path)
     elif isinstance(historical, float):
         if (isinstance(current, bool) or not isinstance(current, (int, float))
-                or not np.isclose(current, historical, rtol=1e-6, atol=1e-8)):
+                or not math.isfinite(current) or not math.isfinite(historical)):
+            raise RuntimeError("Archive nonfinite or invalid numerical value: " + path)
+        ok = bool(np.isclose(current, historical, rtol=1e-6, atol=1e-8))
+        if audit is not None:
+            record_numeric_audit(audit, path, current, historical, ok)
+        elif not ok:
             raise RuntimeError("Archive numerical mismatch: " + path
                                + f" ({current!r} vs {historical!r})")
     else:
         raise RuntimeError("Unexpected archive field: " + path)
+
+
+def record_numeric_audit(audit, path, current, historical, ok):
+    # Group all configurations by physical/statistical field. Retain
+    # the path of the worst absolute and tolerance-normalized discrepancy.
+    tokens = path.split("/")
+    field = next(v for v in reversed(tokens) if not v.isdecimal())
+    if field == "recovered_parameters" and tokens[-1].isdecimal():
+        field += ":" + ("I0", "Re", "n")[int(tokens[-1])]
+    delta = abs(current-historical)
+    ratio = delta/(1e-8+1e-6*abs(historical))
+    if not math.isfinite(delta) or not math.isfinite(ratio):
+        raise RuntimeError("Unrepresentable numerical difference: " + path)
+    entry = audit.setdefault(field, dict(n=0, violations=0, max_abs=0.,
+                                         max_tolerance_ratio=0.))
+    entry["n"] += 1
+    entry["violations"] += int(not ok)
+    if delta > entry["max_abs"]:
+        entry.update(max_abs=delta, max_abs_path=path)
+    if ratio > entry["max_tolerance_ratio"]:
+        entry.update(max_tolerance_ratio=ratio, worst_path=path,
+                     current=current, historical=historical)
 
 
 def main():
@@ -170,7 +204,18 @@ def main():
                     "window_xyxy","partition_sha256","science_adopted",
                     "originals_unchanged","covariance_calibrated","masked_flux_reconstructed"):
             compare_archive(result[key],historical[key],key)
-        compare_archive(result["profiles"],historical["profiles"])
+        audit = {}
+        compare_archive(result["profiles"],historical["profiles"],audit=audit)
+        violations = sum(v["violations"] for v in audit.values())
+        checked = sum(v["n"] for v in audit.values())
+        print("SPATIAL_CORE_CURRENT_PARITY_PASS",json.dumps(counter),flush=True)
+        print("SPATIAL_CORE_ARCHIVE_AUDIT",json.dumps(dict(
+            case=a.case, git_commit=result["git_commit"], historical_sha256=digest,
+            archive_rtol=1e-6, archive_atol=1e-8, checked=checked,
+            violations=violations, fields=audit),sort_keys=True,allow_nan=False),flush=True)
+        if violations:
+            raise RuntimeError(f"Historical archive HOLD: {violations}/{checked} numerical "
+                               "values outside unchanged tolerance; see audit above")
         counter["archive_comparisons"] += 1
         result["core_replay"] = dict(status="PARITY_PASS_NOT_ADOPTED",
             historical_sha256=digest,frozen_estimator_blob=FROZEN,
