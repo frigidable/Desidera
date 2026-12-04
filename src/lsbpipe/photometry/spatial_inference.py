@@ -6,8 +6,12 @@ estimation, extrapolated flux adoption or calibrated likelihood is implied.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from hashlib import sha256
+
 import numpy as np
 from scipy.optimize import least_squares
+from scipy.signal import fftconvolve
 
 from .radial_models import sersic_intensity
 from .uncertainty_budget import STATUS
@@ -96,3 +100,203 @@ def fit_spatial_sersic_blocks(data, sigma, response, nodes, *,
                 raw_standardized_residuals=v, shared_block_influence=w,
                 effective_block_count=float(w.sum()**2/np.sum(w*w)),
                 conditional_covariance=None)
+
+
+def build_spatial_blocks(radius, nodes, support, backgrounds, ivars, kernels, *,
+                         band_order, grid_id, origin, tile_size, minimum_blocks,
+                         partition=None, injected=None):
+    """Native common-support block means and finite-PSF radial responses.
+
+    Arrays must already share the caller-verified native WCS/grid; grid_id
+    labels that grid, not a WCS validation. Backgrounds are signed measured
+    or control pixels in nMgy/pixel, not fitted sky parameters. Optional
+    injected arrays are a separate signal term (zero if absent).
+    IVAR is in inverse squared nMgy/pixel units. Only supported samples
+    must be finite and have positive IVAR. Radius is finite on the full
+    grid; nodes are uniform, start at zero and extend beyond its maximum.
+
+    The optional Boolean partition splits each native tile into complement
+    and selected source strata without changing the observed support.
+    Formal mean variances assume independent pixels; no cross-stratum
+    covariance, PSF certification or science adoption is implied.
+    Origin is the parent-grid integer (x,y) coordinate of crop pixel (0,0).
+    """
+    rad, x = np.asarray(radius, float), np.asarray(nodes, float)
+    keep = np.asarray(support)
+    bands = tuple(band_order)
+    if (not bands or any(not isinstance(b, str) or not b for b in bands)
+            or len(set(bands)) != len(bands)
+            or not isinstance(grid_id, str) or not grid_id.strip()):
+        raise ValueError("Unique band order and explicit grid identity required")
+    if (rad.ndim != 2 or not rad.size or not np.isfinite(rad).all()
+            or np.any(rad < 0) or keep.shape != rad.shape
+            or keep.dtype.kind != "b" or not keep.any()
+            or x.ndim != 1 or x.size < 2 or not np.isfinite(x).all()
+            or x[0] != 0 or x[-1] <= rad.max()
+            or np.any(np.diff(x) <= 0)):
+        raise ValueError("Invalid radius, nodes or Boolean support")
+    step = float(x[1] - x[0])
+    if not np.allclose(np.diff(x), step, rtol=1e-10, atol=1e-12*step):
+        raise ValueError("Uniform radial interpolation nodes required")
+    integer = lambda z: isinstance(z, (int, np.integer)) and not isinstance(z, (bool, np.bool_))
+    if (len(origin) != 2 or not all(integer(v) for v in origin)
+            or not integer(tile_size) or tile_size < 1
+            or not integer(minimum_blocks) or minimum_blocks < 1):
+        raise ValueError("Invalid integer block settings")
+    x0, y0 = map(int, origin)
+    tile_size, minimum_blocks = int(tile_size), int(minimum_blocks)
+    part = None if partition is None else np.asarray(partition)
+    if part is not None and (part.shape != keep.shape or part.dtype.kind != "b"):
+        raise ValueError("Partition must be a same-grid Boolean mask")
+
+    def ordered(mapping, label):
+        if not isinstance(mapping, Mapping) or set(mapping) != set(bands):
+            raise ValueError("Exact band mapping required: " + label)
+        return [np.asarray(mapping[b], float) for b in bands]
+
+    bg, iv, psf = (ordered(v, name) for v, name in
+                   ((backgrounds, "backgrounds"), (ivars, "ivars"), (kernels, "kernels")))
+    inj = None if injected is None else ordered(injected, "injected")
+    for j in range(len(bands)):
+        for a in (bg[j], iv[j]) + (() if inj is None else (inj[j],)):
+            if a.shape != rad.shape or not np.isfinite(a[keep]).all():
+                raise ValueError("Invalid supported pixels")
+        if np.any(iv[j][keep] <= 0):
+            raise ValueError("Positive IVAR required on support")
+        k = psf[j]
+        if (k.ndim != 2 or not k.size or any(v % 2 != 1 for v in k.shape)
+                or not np.isfinite(k).all() or np.any(k < 0)
+                or not np.isclose(k.sum(), 1., rtol=1e-10, atol=1e-10)):
+            raise ValueError("Expected normalized nonnegative odd PSF")
+
+    counts, keys, blank, signal, formal = [], [], [], [], []
+    responses = [[] for _ in bands]
+    ny, nx = rad.shape
+    for y in range((-y0)%tile_size-tile_size, ny, tile_size):
+        for u in range((-x0)%tile_size-tile_size, nx, tile_size):
+            xa, xb = max(u, 0), min(u+tile_size, nx)
+            ya, yb = max(y, 0), min(y+tile_size, ny)
+            if xa >= xb or ya >= yb:
+                continue
+            sl = np.s_[ya:yb, xa:xb]
+            strata = ((0, keep[sl]),) if part is None else (
+                (0, keep[sl] & ~part[sl]), (1, keep[sl] & part[sl]))
+            for group, mask in strata:
+                n = int(mask.sum())
+                if not n:
+                    continue
+                key = ((u+x0)//tile_size, (y+y0)//tile_size)
+                keys.append(key if part is None else key+(group,))
+                counts.append(n)
+                blank.append([float(a[sl][mask].mean()) for a in bg])
+                signal.append([0.]*len(bands) if inj is None else
+                              [float(a[sl][mask].mean()) for a in inj])
+                formal.append([float(np.sum(1/a[sl][mask])/n**2) for a in iv])
+                for j, k in enumerate(psf):
+                    hy, hx = np.array(k.shape)//2
+                    lx, rx = max(0, xa-hx), min(nx, xb+hx)
+                    ly, ry = max(0, ya-hy), min(ny, yb+hy)
+                    v = np.zeros((ry-ly, rx-lx))
+                    v[ya-ly:yb-ly, xa-lx:xb-lx] = mask
+                    adj = fftconvolve(v, k[::-1, ::-1], mode="same")
+                    if adj.min() < -1e-10:
+                        raise ValueError("Negative adjoint mass")
+                    adj = np.maximum(adj, 0)/n
+                    rr = rad[ly:ry, lx:rx]/step
+                    lo = np.floor(rr).astype(int)
+                    if lo.max()+1 >= x.size:
+                        raise ValueError("Radial interpolation outside nodes")
+                    alpha = rr-lo
+                    h = np.bincount(lo.ravel(), weights=(adj*(1-alpha)).ravel(), minlength=x.size)
+                    h += np.bincount((lo+1).ravel(), weights=(adj*alpha).ravel(), minlength=x.size)
+                    if not np.isclose(h.sum(), 1., rtol=1e-10, atol=1e-10):
+                        raise ValueError("Truncated PSF response in block")
+                    responses[j].append(h)
+    if len(counts) < minimum_blocks:
+        raise ValueError("Insufficient spatial blocks")
+    if sum(counts) != int(keep.sum()):
+        raise ValueError("Block support census mismatch")
+
+    # Identical support and geometry fingerprints are required for comparing
+    # partitions. Hash canonical shape and values, not Python object IDs.
+    def fingerprint(a, dtype):
+        a = np.ascontiguousarray(a, dtype=dtype)
+        h = sha256(str(a.shape).encode("ascii") + b":")
+        h.update(memoryview(a).cast("B"))
+        return h.hexdigest()
+
+    result = dict(status=STATUS, science_adopted=False, covariance_calibrated=False,
+                  band_order=bands, grid_id=grid_id, origin=(x0, y0),
+                  tile_size=tile_size, stratified=part is not None,
+                  support_sha256=fingerprint(keep, np.uint8),
+                  radius_sha256=fingerprint(rad, "<f8"),
+                  nodes_sha256=fingerprint(x, "<f8"),
+                  psf_sha256=tuple(fingerprint(k, "<f8") for k in psf),
+                  counts=np.array(counts), keys=np.array(keys),
+                  blank=np.array(blank), signal=np.array(signal),
+                  formal=np.array(formal), response=np.array(responses))
+    if (not all(np.isfinite(result[k]).all() for k in ("blank", "signal", "formal"))
+            or np.any(result["formal"] <= 0)):
+        raise ValueError("Nonfinite or nonpositive block statistics")
+    return result
+
+
+def verify_spatial_partition(stratified, unpartitioned):
+    """Require matching support, per-tile signed flux, variance and PSF response.
+
+    This verifies numerical recombination, not catalogue membership or
+    statistical independence of the strata. The two products must be
+    generated from the same grid, radial model and finite kernels.
+    """
+    for key in ("band_order", "grid_id", "origin", "tile_size", "support_sha256",
+                "radius_sha256", "nodes_sha256", "psf_sha256"):
+        if stratified[key] != unpartitioned[key]:
+            raise ValueError("Partition changed provenance: " + key)
+    if not stratified["stratified"] or unpartitioned["stratified"]:
+        raise ValueError("Expected stratified and unpartitioned products")
+    keys, prior = (np.asarray(v["keys"]) for v in (stratified, unpartitioned))
+    counts, old_counts = (np.asarray(v["counts"]) for v in (stratified, unpartitioned))
+    for k, n, columns in ((keys, counts, 3), (prior, old_counts, 2)):
+        if (k.ndim != 2 or k.shape[1] != columns or k.dtype.kind not in "iu"
+                or n.shape != (len(k),) or n.dtype.kind not in "iu"
+                or np.any(n <= 0) or len(np.unique(k, axis=0)) != len(k)):
+            raise ValueError("Invalid partition census")
+    if np.any((keys[:, 2] < 0) | (keys[:, 2] > 1)):
+        raise ValueError("Invalid source stratum")
+    unique, idx = np.unique(keys[:, :2], axis=0, return_inverse=True)
+    order = {tuple(k): i for i, k in enumerate(unique)}
+    if len(unique) != len(prior) or any(tuple(k) not in order for k in prior):
+        raise ValueError("Partition changed tile census")
+    take = np.array([order[tuple(k)] for k in prior])
+    n = np.bincount(idx, weights=counts)
+    if not np.array_equal(n[take], old_counts):
+        raise ValueError("Partition changed tile counts")
+    nb = len(stratified["band_order"])
+    for field, power in (("blank", 1), ("signal", 1), ("formal", 2)):
+        v, p = (np.asarray(a[field], float) for a in (stratified, unpartitioned))
+        if v.shape != (len(keys), nb) or p.shape != (len(prior), nb):
+            raise ValueError("Invalid partition statistics: " + field)
+        if (not np.isfinite(v).all() or not np.isfinite(p).all()
+                or (field == "formal" and (np.any(v <= 0) or np.any(p <= 0)))):
+            raise ValueError("Invalid partition statistics: " + field)
+        recombined = np.column_stack([
+            np.bincount(idx, weights=v[:, j]*counts**power)/n**power for j in range(nb)])
+        if not np.allclose(recombined[take], p, rtol=1e-10, atol=1e-12):
+            raise ValueError("Partition closure failed: " + field)
+    r, p = (np.asarray(a["response"], float) for a in (stratified, unpartitioned))
+    if (r.ndim != 3 or r.shape[:2] != (nb, len(keys))
+            or p.shape != (nb, len(prior), r.shape[2])
+            or not np.isfinite(r).all() or not np.isfinite(p).all()
+            or np.any(r < 0) or np.any(p < 0)
+            or not np.allclose(r.sum(axis=2), 1., rtol=1e-10, atol=1e-10)
+            or not np.allclose(p.sum(axis=2), 1., rtol=1e-10, atol=1e-10)):
+        raise ValueError("Invalid partition responses")
+    for j in range(nb):
+        v = np.zeros((len(unique), r.shape[2]))
+        np.add.at(v, idx, r[j]*counts[:, None])
+        v /= n[:, None]
+        if not np.allclose(v[take], p[j], rtol=1e-10, atol=1e-12):
+            raise ValueError("Partition closure failed: response")
+    return dict(status=STATUS, science_adopted=False, covariance_calibrated=False,
+                partition_closure=True, n_tiles=len(prior), n_strata=len(keys),
+                n_pixels=int(old_counts.sum()))

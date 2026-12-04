@@ -84,3 +84,112 @@ def test_reject_bad_support_and_scales():
         fit_spatial_sersic_blocks(d,s,r,x,**dict(settings, band_order=("g","g")))
     with pytest.raises(ValueError, match="bounds"):
         fit_spatial_sersic_blocks(d,s,r,x,**dict(settings, initial=np.zeros((2,3))))
+
+
+def frozen_block_system():
+    from scipy.signal import fftconvolve
+    path = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_kdg61_spatial_injection.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "block_system"]
+    assert len(functions) == 1
+    ns = dict(np=np, fftconvolve=fftconvolve, TILE=64, BANDS=("g", "r"))
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), ns)
+    return ns["block_system"]
+
+
+def block_fixture():
+    from scipy.signal import fftconvolve
+    rng = np.random.default_rng(42)
+    yy, xx = np.mgrid[:321,:323]
+    rad = np.hypot((xx-160)*.262, (yy-160)*.262/.72)
+    nodes = np.arange(0, np.ceil(rad.max()*4)/4+.251, .25)
+    support = (rad<36) & (rng.random(rad.shape)>.08)
+    bands = ("g", "r")
+    kernel = np.array([[.02,.08,.04],[.13,.45,.12],[.03,.08,.05]])
+    kernels = dict(g=kernel, r=kernel.T)
+    pars = np.array([[.015,25.,.85],[.028,26.,1.05]])
+    injected = {b:fftconvolve(np.interp(rad,nodes,sersic_intensity(nodes,*p)),
+                               kernels[b],mode="same") for b,p in zip(bands,pars)}
+    bg = {b:rng.normal(0,.001,rad.shape) for b in bands}
+    iv = {b:rng.uniform(1e5,1e6,rad.shape) for b in bands}
+    for b in bands:
+        bg[b][~support] = np.nan
+        iv[b][~support] = 0.
+    part = rng.random(rad.shape)>.65
+    settings = dict(band_order=bands, grid_id="synthetic-native-grid", origin=(17,25),
+                    tile_size=64, minimum_blocks=12, injected=injected)
+    return (rad,nodes,support,bg,iv,kernels),settings,part,pars
+
+
+@pytest.mark.parametrize("stratified", [False, True])
+def test_frozen_spatial_block_response_equivalence(stratified):
+    from lsbpipe.photometry.spatial_inference import build_spatial_blocks
+    args,settings,part,pars = block_fixture()
+    rad,nodes,support,bg,iv,kernels = args
+    part = part if stratified else None
+    got = build_spatial_blocks(*args,partition=part,**settings)
+    bands = settings["band_order"]
+    ref = frozen_block_system()(rad,nodes,support,[bg[b] for b in bands],
+        [settings["injected"][b] for b in bands],[iv[b] for b in bands],
+        kernels,settings["origin"],partition=part)
+    for key in ("counts","keys"):
+        np.testing.assert_array_equal(got[key],ref[key])
+    for key in ("blank","signal","formal","response"):
+        np.testing.assert_allclose(got[key],ref[key],rtol=1e-12,atol=1e-12)
+    prediction = np.column_stack([got["response"][j] @ sersic_intensity(nodes,*p)
+                                  for j,p in enumerate(pars)])
+    np.testing.assert_allclose(prediction,got["signal"],rtol=1e-12,atol=1e-12)
+    assert got["counts"].sum() == support.sum()
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+    # End-to-end known-signal check through the extracted block and fit APIs.
+    fit = fit_spatial_sersic_blocks(got["signal"],np.full_like(prediction,2e-4),
+        got["response"],nodes,band_order=bands,
+        initial=[[.015,45.,1.],[.028,45.,1.]],
+        bounds=([[.0001,5.,.35]]*2,[[2.,120.,4.]]*2),
+        method="joint_soft_l1",f_scale=2.)
+    assert fit["recovery_status"] == "INTERIOR_FULL_RANK"
+    np.testing.assert_allclose(fit["recovered_parameters"],pars,rtol=1e-5,atol=1e-7)
+
+
+def test_partition_closes_and_rejects_changed_inputs():
+    from lsbpipe.photometry.spatial_inference import build_spatial_blocks, verify_spatial_partition
+    args,settings,part,_ = block_fixture()
+    coarse = build_spatial_blocks(*args,**settings)
+    fine = build_spatial_blocks(*args,partition=part,**settings)
+    result = verify_spatial_partition(fine,coarse)
+    assert result["partition_closure"]
+    assert result["n_pixels"] == args[2].sum()
+    assert result["n_strata"] > result["n_tiles"]
+    # Compare in a different tile order.
+    order = np.arange(len(coarse["keys"]))[::-1]
+    reordered = dict(coarse, **{k:coarse[k][order] for k in ("keys","counts","blank","signal","formal")},
+                     response=coarse["response"][:,order])
+    assert verify_spatial_partition(fine,reordered)["partition_closure"]
+    with pytest.raises(ValueError,match="provenance"):
+        verify_spatial_partition(dict(fine,support_sha256="changed"),coarse)
+    changed = fine["response"].copy()
+    changed[0,0] = np.roll(changed[0,0],1)
+    with pytest.raises(ValueError,match="response"):
+        verify_spatial_partition(dict(fine,response=changed),coarse)
+    with pytest.raises(ValueError,match="blank"):
+        verify_spatial_partition(dict(fine,blank=fine["blank"]+.001),coarse)
+
+
+def test_block_input_vetoes_and_no_injection():
+    from lsbpipe.photometry.spatial_inference import build_spatial_blocks
+    args,settings,part,_ = block_fixture()
+    rad,nodes,support,bg,iv,kernels = args
+    with pytest.raises(ValueError,match="Boolean"):
+        build_spatial_blocks(*args,partition=part.astype(int),**settings)
+    bad = dict(iv,g=iv["g"].copy())
+    bad["g"][support] = 0.
+    with pytest.raises(ValueError,match="IVAR"):
+        build_spatial_blocks(rad,nodes,support,bg,bad,kernels,**settings)
+    bad_mask = support.copy()
+    bad_mask[0,0] = True
+    bg2 = {b:np.nan_to_num(a) for b,a in bg.items()}
+    iv2 = {b:np.maximum(a,1.) for b,a in iv.items()}
+    with pytest.raises(ValueError,match="Truncated"):
+        build_spatial_blocks(rad,nodes,bad_mask,bg2,iv2,kernels,**settings)
+    got = build_spatial_blocks(*args,**dict(settings,injected=None))
+    np.testing.assert_array_equal(got["signal"],np.zeros_like(got["blank"]))
