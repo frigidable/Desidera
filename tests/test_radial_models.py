@@ -565,3 +565,53 @@ def test_recovery_error_decomposition_frozen_and_pixel_oracle():
     bad[1]=bad[1]|keep
     with pytest.raises(ValueError,match="fallback"):
         recovery_error_decomposition(L,bad,*args[2:],**kw)
+
+
+def test_conditional_donor_switch_frozen_and_signed_oracle():
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.radial_models import conditional_donor_switch_response
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_robust_scale.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name=="recovery13i_switch"]
+    assert len(funcs)==1
+    ns=dict(np=np)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    L=np.array([[1.,0.],[1.,2.]])
+    L1=np.array([[1.,0.],[2.,1.]])
+    F=[np.array([False,False,False]),np.array([False,False,True])]
+    F1=[F[0].copy(),np.array([False,True,False])]
+    retained=np.array([[-3.,6.],[5.,7.]])
+    m0=np.array([[0.,0.],[2.,4.],[1.,3.]])
+    m1=m0+1.
+    args=(L,F,L1,F1,retained,m0,m1)
+    kw=dict(band_order=("g","r"),grid_id="synthetic")
+    got=conditional_donor_switch_response(*args,**kw)
+    ref=ns["recovery13i_switch"](*args)
+    for k,v in ref.items():
+        np.testing.assert_array_equal(got[k],v,err_msg=k)
+    np.testing.assert_array_equal(got["smooth_delta_nMgy"],[[0.,0.],[1.,1.]])
+    np.testing.assert_array_equal(got["donor_switch_delta_nMgy"],[[0.,0.],[-7.,0.]])
+    np.testing.assert_array_equal(got["total_delta_nMgy"],[[0.,0.],[-6.,1.]])
+    np.testing.assert_array_equal(got["changed_weight_counts"],[0,2])
+    np.testing.assert_array_equal(got["fallback_xor_counts"],[0,2])
+    fixed=conditional_donor_switch_response(L,F,L,F,retained,m0,m1,**kw)
+    np.testing.assert_array_equal(fixed["donor_switch_delta_nMgy"],np.zeros((2,2)))
+    assert not got["covariance_calibrated"]
+
+
+def test_conditional_donor_switch_invalid_area_and_mask():
+    from lsbpipe.photometry.radial_models import conditional_donor_switch_response
+    L=np.array([[1.],[2.]])
+    F=np.array([[False,False],[False,True]])
+    data=np.array([[-1.,2.]])
+    m=np.ones((2,2))
+    kw=dict(band_order=("g","r"),grid_id="synthetic")
+    with pytest.raises(ValueError,match="reference aperture area"):
+        conditional_donor_switch_response(L,F,L+1.,F,data,m,m,**kw)
+    with pytest.raises(ValueError,match="cumulative donor switch"):
+        conditional_donor_switch_response(L,F,L,F[::-1],data,m,m,**kw)
+    bad=m.copy()
+    bad[1,0]=np.nan
+    with pytest.raises(ValueError,match="Nonfinite contributing"):
+        conditional_donor_switch_response(L,F,L,F,data,m,bad,**kw)

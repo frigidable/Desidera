@@ -930,3 +930,60 @@ def recovery_error_decomposition(weights, fallback_masks, keep, truth, model,
                 truth_donor_transfer_nMgy=transfer,fallback_model_bias_nMgy=fallback,
                 sum_nMgy=reconstructed,error_nMgy=error,
                 closure_max_nMgy=float(np.max(abs(reconstructed-error))))
+
+
+def conditional_donor_switch_response(L,F,L1,F1,retained,model0,model1,*,
+                                      band_order,grid_id):
+    """RECOVERY-13i finite geometry stress, separating model and donor changes.
+
+    L and L1 are cumulative observed weights on the SAME retained pixels
+    in the SAME order, F and F1 cumulative native fallback masks on the
+    SAME reference aperture. The caller verifies identical reference ring
+    membership, grid, retained support and disjoint fallback/retained masks.
+    Equal weighted area is necessary but not sufficient for that identity.
+    Signed retained data are fixed. Model arrays are native nMgy/pixel,
+    with a final band axis. No probability or variance is assigned to this
+    finite perturbation; it is not a derivative through donor switches.
+    """
+    bands=tuple(band_order)
+    L,L1=np.asarray(L,float),np.asarray(L1,float)
+    F,F1=np.asarray(F),np.asarray(F1)
+    retained,model0,model1=map(np.asarray,(retained,model0,model1))
+    if (isinstance(band_order,str) or not bands
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=len(bands) or not isinstance(grid_id,str) or not grid_id.strip()
+            or L.ndim!=2 or not len(L) or L1.shape!=L.shape
+            or retained.shape!=(L.shape[1],len(bands))
+            or model0.ndim<2 or model1.shape!=model0.shape or model0.shape[-1]!=len(bands)
+            or F.shape!=(len(L),)+model0.shape[:-1] or F1.shape!=F.shape
+            or F.dtype.kind!="b" or F1.dtype.kind!="b"
+            or any(v.dtype.kind not in "fiu" for v in (retained,model0,model1))
+            or not all(np.isfinite(v).all() for v in (L,L1,retained))
+            or np.any(L<0) or np.any(L1<0)
+            or np.any(np.diff(L,axis=0)<0) or np.any(np.diff(L1,axis=0)<0)
+            or np.any(F[:-1]&~F[1:]) or np.any(F1[:-1]&~F1[1:])):
+        raise ValueError("Invalid aligned cumulative donor switch operands")
+    if (not np.isfinite(model0[F[-1]]).all()
+            or not np.isfinite(model1[F[-1]|F1[-1]]).all()):
+        raise ValueError("Nonfinite contributing fallback model")
+    area0=L.sum(axis=1)+F.reshape(len(L),-1).sum(axis=1)
+    area1=L1.sum(axis=1)+F1.reshape(len(L1),-1).sum(axis=1)
+    if not np.allclose(area0,area1,rtol=0,atol=1e-8):
+        raise ValueError("Donor switch changes reference aperture area")
+    def measure(weights,masks,model):
+        return weights@retained+np.array([model[m].sum(axis=0) for m in masks])
+    base=measure(L,F,model0)
+    fixed=measure(L,F,model1)
+    switched=measure(L1,F1,model1)
+    smooth=fixed-base
+    jump=switched-fixed
+    total=switched-base
+    if not all(np.isfinite(v).all() for v in (smooth,jump,total)):
+        raise ValueError("Nonfinite donor switch flux")
+    np.testing.assert_allclose(total,smooth+jump,atol=1e-9,rtol=1e-10)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                independent_validation=False,band_order=bands,grid_id=grid_id,
+                smooth_delta_nMgy=smooth,donor_switch_delta_nMgy=jump,
+                total_delta_nMgy=total,
+                changed_weight_counts=np.count_nonzero(abs(L1-L)>1e-12,axis=1),
+                fallback_xor_counts=np.array([np.count_nonzero(a^b) for a,b in zip(F,F1)]))

@@ -1,4 +1,4 @@
-"""Native RECOVERY-13f/h score replay at immutable archived optima.
+"""Native RECOVERY-13f/h score and 13i donor replay at immutable archived optima.
 
 Run one frozen mode at a time; original driver verifies native data and
 lineage. Compare extracted score operators exactly to frozen same-run
@@ -18,6 +18,9 @@ import numpy as np
 
 from lsbpipe.photometry.spatial_inference import conditional_profiled_score_response
 from lsbpipe.photometry.annular_inference import conditional_gls_score_response
+from lsbpipe.photometry.radial_models import (
+    EllipseNode,native_restoration_geometry,native_restoration_weights,
+    conditional_donor_switch_response)
 from replay_total10ab_native_core import file_sha,resolve_parents
 from replay_total10c_native_core import compare_tree
 from replay_total10d_native_core import audit_history
@@ -41,7 +44,10 @@ CONFIG={
              statuses={"CONDITIONAL_SCORE_RESPONSE":25,"BLOCKED_SCORE_HESSIAN":1}),
     "h":dict(archive="RECOVERY13H_SHA",parent="recovery13g-report",
              parent_key="recovery13g",record="geometry_gls_response",calls=195,
-             statuses={"CONDITIONAL_GLS_RESPONSE":195})
+             statuses={"CONDITIONAL_GLS_RESPONSE":195}),
+    "i":dict(archive="RECOVERY13I_SHA",parent="recovery13h-report",
+             parent_key="recovery13h",record="restoration_covariance_stress",calls=600,
+             statuses={"DIAGNOSTIC_NOT_ADOPTED":600})
 }
 
 
@@ -81,7 +87,7 @@ def memoized_prediction(fn):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory",type=Path,required=True)
-    p.add_argument("--stage",choices=("f","h"),required=True)
+    p.add_argument("--stage",choices=("f","h","i"),required=True)
     p.add_argument("--receipt",type=Path,required=True)
     p.add_argument("--preflight-only",action="store_true")
     args=p.parse_args()
@@ -100,6 +106,8 @@ def main():
     stage=args.stage
     cfg=CONFIG[stage]
     required=COMMON if stage=="f" else {**COMMON,**EXTRA}
+    if stage=="i":
+        required={**required,"recovery13h-report":"RECOVERY13H_SHA"}
     digests={k:getattr(driver,v) for k,v in required.items()}
     parents=resolve_parents(root,digests)
     digest=getattr(driver,cfg["archive"])
@@ -130,6 +138,9 @@ def main():
     old_trials=driver.recovery13_trials
     old_f=driver.recovery13f_score_response
     old_h=driver.recovery13h_gls_response
+    old_i=driver.recovery13i_switch
+    old_scene=driver.recovery13i_scene
+    donor_counts=dict(geometry=0,weights=0,methods=0,perturbations=0,joint_cases=0,blocked_parent=0)
 
     def compare_score(got,ref):
         result={k:got[k] for k in ref}
@@ -155,9 +166,70 @@ def main():
                     band_order=tuple(driver.FIT_BANDS),interior_solution=True)
         return compare_score(got,ref)
 
+    def switch_i(L,F,L1,F1,retained,model0,model1):
+        operands=(L,F,L1,F1,retained,model0,model1)
+        ref=old_i(*operands)
+        got=conditional_donor_switch_response(*operands,
+                    band_order=tuple(driver.FIT_BANDS),grid_id="frozen-recovery-native")
+        result={k:got[k] for k in ref}
+        compare_tree(result,ref,"switch/"+str(counts["score_calls"]),same,exact=True)
+        statuses["DIAGNOSTIC_NOT_ADOPTED"]=statuses.get("DIAGNOSTIC_NOT_ADOPTED",0)+1
+        counts["score_calls"]+=1
+        return result
+
+    def scene_i(*a,**kw):
+        import benchmark_bk5n_joint_scene as joint
+        old_geometry=joint.restoration_geometry
+        old_weights=joint.restoration_weights
+        # The frozen scene receives its baseline geometry before this hook.
+        # Check the baseline as well as each perturbed native map.
+        def geo(rad,e,n,node,area):
+            ref=old_geometry(rad,e,n,node,area)
+            got=native_restoration_geometry(rad,e,n,EllipseNode(*node),joint.TOTAL_EDGES,
+                       pixel_area_arcsec2=area,bin_width_arcsec=joint.RESTORATION_BIN_ARCSEC,
+                       reflection_max_pixel_fraction=.8,grid_id="frozen-recovery-native")
+            for key,v in ref.items():
+                np.testing.assert_array_equal(got[key],v,err_msg=key)
+            donor_counts["geometry"]+=1
+            return {k:got[k] for k in ref}
+        def weights(geometry,keep,method):
+            L,F=old_weights(geometry,keep,method)
+            got=native_restoration_weights(geometry,keep,method,
+                edges_arcsec=joint.TOTAL_EDGES,grid_id="frozen-recovery-native",
+                minimum_donors=32,minimum_coverage=.30,minimum_octants=4)
+            np.testing.assert_array_equal(got["observed_weights"],L)
+            np.testing.assert_array_equal(got["fallback_masks"],F)
+            donor_counts["weights"]+=1
+            return got["observed_weights"],got["fallback_masks"]
+        if a[0]["status"]=="CONDITIONAL_MODEL_WHITE_COVARIANCE":
+            # Frozen signature: prior,stress,restoration,rad,e,n,g,p,area,
+            # kernels,geometry,keep,...
+            base=geo(a[3],a[4],a[5],a[6],a[8])
+            for key in base:
+                np.testing.assert_array_equal(base[key],a[10][key],err_msg=key)
+        with patch.object(joint,"restoration_geometry",geo), \
+             patch.object(joint,"restoration_weights",weights), \
+             patch.object(driver,"recovery13i_switch",switch_i):
+            out=old_scene(*a,**kw)
+        if out["status"]=="BLOCKED_PARENT_RESPONSE":
+            donor_counts["blocked_parent"]+=1
+            return out
+        if out["status"]!="CONDITIONAL_RESTORATION_STRESS":
+            raise RuntimeError("Unexpected restoration stress status")
+        donor_counts["methods"]+=len(out["methods"])
+        donor_counts["perturbations"]+=len(out["switches"])
+        for method in out["methods"].values():
+            if method["status"]!="CONDITIONAL_FIXED_DONOR_RESPONSE":
+                raise RuntimeError("Historical fixed donor gate changed")
+            for row in method["cases"].values():
+                if row["status"]!="CONDITIONAL_APERTURE_COVARIANCE":
+                    raise RuntimeError("Historical joint covariance gate changed")
+                donor_counts["joint_cases"]+=1
+        return out
+
     def trials(*a,**kw):
         previous=kw.get("replay")
-        if previous is None or not kw.get("fit_cov") or bool(kw.get("geometry_gls"))!=(stage=="h"):
+        if previous is None or not kw.get("fit_cov") or bool(kw.get("geometry_gls"))!=(stage in ("h","i")) or bool(kw.get("restoration_cov"))!=(stage=="i"):
             raise RuntimeError("Unexpected native replay mode")
         sig=site_signature(previous)
         if sig not in old_sites or sig in seen:
@@ -174,8 +246,8 @@ def main():
                             np.any(fit["active_or_near_bounds"]) or fit["outer_re_arcsec"] is not None):
                             raise RuntimeError("Historical GLS is not an interior single-profile solution")
         # Patch only native scene calls, not the driver's synthetic tests.
-        attr="recovery13f_score_response" if stage=="f" else "recovery13h_gls_response"
-        fn=score_f if stage=="f" else score_h
+        attr={"f":"recovery13f_score_response","h":"recovery13h_gls_response","i":"recovery13i_scene"}[stage]
+        fn={"f":score_f,"h":score_h,"i":scene_i}[stage]
         with patch.object(driver,attr,fn):
             result=old_trials(*a,**kw)
         if site_signature(result)!=sig:
@@ -206,6 +278,9 @@ def main():
         code=driver.main()
     if code!=0 or counts!=dict(sites=9,eligible=26,blocked_scene=1,score_calls=cfg["calls"]):
         raise RuntimeError("Incomplete native response replay: "+str(counts))
+    if stage=="i" and donor_counts!=dict(geometry=225,weights=675,methods=75,
+                perturbations=200,joint_cases=300,blocked_parent=1):
+        raise RuntimeError("Incomplete donor operator census: "+str(donor_counts))
     for name,path in parents.items():
         if file_sha(path)!=digests[name]:
             raise RuntimeError("Parent changed: "+name)
@@ -216,9 +291,9 @@ def main():
         incomplete.append(dict(path="score_status_census",error="Historical response gate census differs"))
     hold=bool(incomplete or archive["violations"])
     print("RECOVERY13"+stage.upper()+"_CURRENT_SCORE_PARITY_PASS",
-          json.dumps(dict(counts=counts,statuses=statuses,same_run=same),allow_nan=False),flush=True)
+          json.dumps(dict(counts=counts,statuses=statuses,same_run=same,donor_counts=donor_counts),allow_nan=False),flush=True)
     print("RECOVERY13"+stage.upper()+("_SCORE_PARITY_HISTORICAL_HOLD" if hold else "_NATIVE_SCORE_PARITY_PASS"),
-          json.dumps(dict(counts=counts,statuses=statuses,archive=archive,fields=fields,
+          json.dumps(dict(counts=counts,statuses=statuses,archive=archive,fields=fields,donor_counts=donor_counts,
               historical_status="HOLD_INCOMPLETE" if incomplete else "HOLD_NUMERIC" if hold else "PASS",
               incomplete=incomplete,historical_sha256=digest,archived_optima_used=True,
               science_refits_performed=False,science_adopted=False,covariance_calibrated=False,
