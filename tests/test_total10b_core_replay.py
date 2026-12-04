@@ -192,3 +192,17 @@ def test_native_total10e_case_census():
         module.case_at(18)
     with pytest.raises(ValueError):
         module.case_at(-1)
+
+
+def test_native_total10f_replay_import_and_frozen_archive():
+    import sys
+    path=Path(__file__).resolve().parents[1]/"scripts"/"replay_total10f_native_core.py"
+    spec=importlib.util.spec_from_file_location("total10f_native_test",path)
+    module=importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    assert module.ARCHIVE_SHA=="82e303ff375228c8e91a6bde8de4f5e17a6f17a9cb681ac8070b8b76ab50cd41"
+    assert module.RTOL==1e-10 and module.ATOL==1e-12

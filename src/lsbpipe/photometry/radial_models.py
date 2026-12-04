@@ -660,3 +660,177 @@ def native_sersic_log_derivatives(radius, radial_nodes, parameters, kernels, *,
                 band_order=bands,grid_id=grid_id,parameter_order=("log_I0","log_Re","log_n"),
                 log_step=float(log_step),half_log_step=float(log_step/2),
                 model_nMgy_pix=model,derivatives=derivatives,half_step_derivatives=half)
+
+def fit_conditional_growth_curve_gls(flux, covariance, response, *,
+                                     radii_arcsec, band_order, grid_id,
+                                     axis_ratio, pixel_area_arcsec2,
+                                     limit_arcsec, outer_re_arcsec, initial,
+                                     alternate_re_arcsec):
+    """Fixed two-band TOTAL-10f signed-flux GLS with native aperture responses.
+
+    Rows of flux are increasing cumulative apertures, covariance interleaves
+    bands within each aperture. Each response is (nodes in arcsec, cumulative
+    pixel-sum operator for the full geometric aperture on the native PSF).
+    Initial rows are (intrinsic total nMgy, Re arcsec, n). The optional outer
+    exponential has fixed Re and nonnegative independent band amplitudes.
+    Axis ratio and pixel area normalize intrinsic totals; the caller checks
+    model geometry, PSF, common WCS, response and covariance lineage.
+
+    Preserve the frozen numerical policy: total/Re/n bounds
+    [.01,5,.35] to [1e5,120,4], outer amplitude 0..1000 nMgy,
+    two starts, outer fractions 0/.20, log parameters, 500 evaluations,
+    convergence tolerance 1e-10, boundary margin 1e-5, local scaled Jacobian
+    condition <1e6. Alternate start uses supplied Re and n=1.
+    This is a diagnostic extrapolation, not a measured total, independent
+    model detection or calibrated uncertainty. No refit of sky.
+    """
+    from scipy.linalg import cholesky,solve_triangular
+    from scipy.optimize import least_squares
+
+    flux=np.asarray(flux,float);C=np.asarray(covariance,float)
+    radii=np.asarray(radii_arcsec,float)
+    bands=tuple(band_order)
+    q,area,limit,outer_re=float(axis_ratio),float(pixel_area_arcsec2),float(limit_arcsec),outer_re_arcsec
+    if outer_re is not None:
+        outer_re=float(outer_re)
+    initial=np.asarray(initial,float)
+    alternate_re=np.asarray(alternate_re_arcsec,float)
+    if (len(bands)!=2 or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands))!=2 or not isinstance(grid_id,str) or not grid_id.strip()
+            or radii.ndim!=1 or not radii.size or not np.isfinite(radii).all()
+            or radii[0]<=0 or np.any(np.diff(radii)<=0) or limit not in radii
+            or not np.isfinite(q) or not 0<q<=1 or not np.isfinite(area) or area<=0
+            or (outer_re is not None and (not np.isfinite(outer_re) or outer_re<=0))
+            or flux.shape!=(len(radii),2) or C.shape!=(2*len(radii),)*2
+            or initial.shape!=(2,3) or not np.isfinite(initial).all() or np.any(initial<=0)
+            or alternate_re.shape!=(2,) or not np.isfinite(alternate_re).all() or np.any(alternate_re<=0)
+            or len(response)!=2):
+        raise ValueError("Invalid growth-curve inputs")
+    m=int(np.sum(radii<=limit))
+    if 2*m <= (6 if outer_re is None else 8):
+        raise ValueError("Insufficient aperture constraints")
+    if not np.isfinite(flux).all() or not np.isfinite(C).all() or not np.allclose(C,C.T,rtol=1e-10,atol=1e-10):
+        raise ValueError("Invalid growth-curve covariance")
+    checked=[]
+    for nodes,R in response:
+        nodes,R=np.asarray(nodes,float),np.asarray(R,float)
+        if (nodes.ndim!=1 or len(nodes)<2 or not np.isfinite(nodes).all()
+                or nodes[0]<0 or np.any(np.diff(nodes)<=0)
+                or R.shape!=(len(radii),len(nodes)) or not np.isfinite(R).all()
+                or np.any(R<0) or np.any(np.diff(R,axis=0)<0)
+                or np.any(R.sum(axis=1)<=0)):
+            raise ValueError("Invalid cumulative native aperture response")
+        checked.append((nodes,R))
+    response=checked
+    metadata=dict(science_adopted=False,covariance_calibrated=False,
+                  independent_validation=False,band_order=bands,grid_id=grid_id,
+                  kind="CONDITIONAL_MODEL_EXTRAPOLATION")
+    def total(i0,re,n,q,area):
+        bn=gammaincinv(2*n,.5)
+        return 2*np.pi*q*i0/area*n*re**2*np.exp(gammaln(2*n)-2*n*np.log(bn))
+    def structure_basis(nodes,outer_re,q,area):
+        return sersic_intensity(nodes,1./total(1.,outer_re,1.,q,area),outer_re,1.)
+    y=flux[:m].ravel();C=C[:2*m,:2*m]
+    # Adjacent cumulative differences give nonoverlapping radial shells.
+    # Their noise remains correlated; no diagonal approximation here.
+    T=np.eye(2*m)
+    T[2:,:-2]-=np.eye(2*m-2)
+    Cr=T@C@T.T
+    try:
+        L=cholesky(Cr,lower=True)
+        Lc=cholesky(C,lower=True)
+    except np.linalg.LinAlgError:
+        return dict(status="BLOCKED_COVARIANCE",**metadata)
+    npar=6 if outer_re is None else 8
+    has=outer_re is not None
+    def unpack(z):
+        p=np.exp(z[:6].reshape(2,3))
+        # Parameter p is [total flux, profile scale, Sersic n].
+        amp=100.*z[6:8] if has else np.zeros(2)
+        return p,amp
+    def forward(z):
+        p,amp=unpack(z)
+        columns=[]
+        for j,(nodes,R) in enumerate(response):
+            F,re,n=p[j]
+            i0=F/total(1.,re,n,q,area)
+            v=sersic_intensity(nodes,i0,re,n)
+            if has:
+                v=v+amp[j]*structure_basis(nodes,outer_re,q,area)
+            columns.append(R@v)
+        return np.column_stack(columns)
+    def residual(z):
+        r=forward(z)[:m].ravel()-y
+        return solve_triangular(L,T@r,lower=True)
+    lo=np.r_[np.log([.01,5.,.35]*2),[0.,0.] if has else []]
+    hi=np.r_[np.log([1e5,120.,4.]*2),[10.,10.] if has else []]
+    starts=[initial,np.column_stack((np.maximum(flux[m-1],1.),alternate_re,[1.,1.]))]
+    trials=[]
+    for p0 in starts:
+        for fraction in ((0.,.20) if has else (0.,)):
+            z=np.r_[np.log(p0).ravel(),p0[:,0]*fraction/100. if has else []]
+            z=np.clip(z,lo+1e-9,hi-1e-9)
+            trials.append(least_squares(residual,z,bounds=(lo,hi),x_scale="jac",
+                max_nfev=500,ftol=1e-10,xtol=1e-10,gtol=1e-10))
+    f=min(trials,key=lambda a:a.cost)
+    p,amp=unpack(f.x);pred=forward(f.x);res=pred[:m].ravel()-y
+    loss=float(2*f.cost)
+    direct=solve_triangular(Lc,res,lower=True)
+    np.testing.assert_allclose(loss,direct@direct,rtol=1e-8,atol=1e-8)
+    np.testing.assert_allclose(loss,residual(f.x)@residual(f.x),rtol=1e-10,atol=1e-10)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.maximum(norm,1e-30)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    cond=float(singular[0]/singular[-1]) if singular[-1]>0 else None
+    near=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
+    good=bool(f.success and rank==npar and not near[:6].any() and not (has and np.any(near[6:]&(amp>1.))))
+    Ftot=p[:,0]+amp
+    outer_fraction=amp/Ftot
+    extra=Ftot-pred[m-1]
+    obs_extra=Ftot-flux[m-1]
+    # Tail relative to the predicted convolved aperture includes PSF
+    # transfer and the aperture/fit geometry difference. It is not a
+    # direct observation of the exterior and is not added twice.
+    own=np.column_stack([p[j,0]*gammainc(2*p[j,2],gammaincinv(2*p[j,2],.5)*(radii/p[j,1])**(1/p[j,2])) for j in range(2)])
+    if has:
+        own+=gammainc(2.,gammaincinv(2.,.5)*radii/outer_re)[:,None]*amp
+    info=dict(status="DIAGNOSTIC_NOT_ADOPTED" if good else "BLOCKED_FIT",
+              success=bool(f.success),n_parameters=npar,jacobian_rank=rank,scaled_condition=cond,
+              scaled_singular_values=singular,active_or_near_bounds=near,
+              limit_arcsec=limit,outer_re_arcsec=outer_re,parameters_total_re_n=p,outer_flux_nMgy=amp,
+              outer_fraction=outer_fraction,total_flux_nMgy=Ftot,total_AB=22.5-2.5*np.log10(Ftot),
+              predicted_cumulative_flux_nMgy=pred,observed_cumulative_flux_nMgy=flux,
+              intrinsic_enclosed_at_own_geometry_nMgy=own,
+              observed_aperture_flux_at_limit_nMgy=flux[m-1],
+              predicted_aperture_flux_at_limit_nMgy=pred[m-1],
+              extrapolation_model_tail_nMgy=extra,extrapolation_model_tail_fraction=extra/Ftot,
+              intrinsic_outer_tail_at_own_geometry_nMgy=Ftot-own[m-1],
+              asymptote_minus_observed_nMgy=obs_extra,
+              cumulative_residual_nMgy=flux-pred,objective=loss,
+              direct_cumulative_objective=float(direct@direct),
+              all_start_objectives=[float(2*a.cost) for a in trials],
+              all_start_success=[bool(a.success) for a in trials],
+              covariance_condition=float(np.linalg.cond(C)),ring_covariance_condition=float(np.linalg.cond(Cr)),
+              conditional_linear_covariance_status="BLOCKED_BOUNDARY_OR_CONDITION")
+    # Local GLS curvature only. No residual variance rescaling and no
+    # Gaussian interval for active nonnegative outer-component boundary.
+    if good and not near.any() and cond is not None and cond<1e6:
+        # SVD on column-scaled Jacobian, then restore parameter units.
+        _,sv,vt=np.linalg.svd(J,full_matrices=False)
+        inv=(vt.T/sv**2)@vt
+        Cp=inv/norm[:,None]/norm[None,:]
+        G=np.zeros((2,npar))
+        G[0,0]=p[0,0];G[1,3]=p[1,0]
+        if has:
+            G[0,6]=100.;G[1,7]=100.
+        Cf=G@Cp@G.T
+        D=np.diag(-2.5/np.log(10)/Ftot)
+        Cm=D@Cf@D.T
+        color=np.array([1.,-1.])
+        info.update(conditional_linear_covariance_status="CONDITIONAL_NOT_CALIBRATED",
+                    parameter_covariance=Cp,total_flux_covariance_nMgy2=Cf,
+                    total_mag_covariance=Cm,total_mag_sd=np.sqrt(np.maximum(np.diag(Cm),0.)),
+                    total_color_sd=float(np.sqrt(max(0.,color@Cm@color))))
+    info.update(metadata)
+    return info

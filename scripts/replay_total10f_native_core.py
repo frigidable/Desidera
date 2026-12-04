@@ -1,0 +1,150 @@
+"""Replay the 144 frozen TOTAL-10f conditional GLS diagnostics on native responses.
+
+The original driver reconstructs native aperture operators, verifies FITS and
+immutable parents, and retains the original restored flux and covariance.
+No new model choice, uncertainty calibration or physical halo inference.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+import zipfile
+
+from lsbpipe.photometry.radial_models import fit_conditional_growth_curve_gls
+from replay_total10ab_native_core import DRIVER_BLOB,PARENTS,file_sha,resolve_parents
+from replay_total10c_native_core import compare_tree
+from replay_total10d_native_core import audit_history
+
+ARCHIVE_SHA="82e303ff375228c8e91a6bde8de4f5e17a6f17a9cb681ac8070b8b76ab50cd41"
+RTOL,ATOL=1e-10,1e-12
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory",type=Path,required=True)
+    parser.add_argument("--receipt",type=Path,required=True)
+    parser.add_argument("--preflight-only",action="store_true")
+    args=parser.parse_args()
+    root=args.directory.resolve(strict=True)
+    if file_sha(args.receipt)!=ARCHIVE_SHA:
+        raise ValueError("Unexpected immutable TOTAL-10f archive")
+    with zipfile.ZipFile(args.receipt) as z:
+        if z.testzip() is not None:
+            raise ValueError("Historical archive CRC failure")
+        historical=json.loads(z.read("joint-scene.json"))
+    if (historical["total10f_status"]!="DIAGNOSTIC_NOT_ADOPTED"
+            or historical["science_adopted"] or historical["geometry_adopted"]
+            or historical["covariance_calibrated"] or historical["masked_flux_reconstructed"]
+            or historical["git_dirty"] or not historical["originals_unchanged"]
+            or not historical["total10f_self_test_pass"]
+            or historical["n_total10f_attempts"]!=144
+            or historical["total10f_status_counts"]!={"DIAGNOSTIC_NOT_ADOPTED":144}):
+        raise ValueError("Inadmissible historical GLS receipt")
+    repo=Path(__file__).resolve().parent.parent
+
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+
+    if git("status","--porcelain"):
+        raise ValueError("Clean checkout required")
+    if git("rev-parse","HEAD:scripts/benchmark_bk5n_joint_scene.py")!=DRIVER_BLOB:
+        raise ValueError("Frozen joint-scene driver changed")
+    import benchmark_bk5n_joint_scene as driver
+    required={**PARENTS,"aperture-covariance-report":"TOTAL10B_SHA",
+              "mask-restoration-report":"TOTAL10C_SHA","mask-recovery-report":"TOTAL10D_SHA",
+              "restored-covariance-report":"TOTAL10E_SHA"}
+    parents=resolve_parents(root,{k:getattr(driver,v) for k,v in required.items()})
+    print("TOTAL10F_PREFLIGHT_PASS",json.dumps({k:str(v) for k,v in parents.items()}),flush=True)
+    if args.preflight_only:
+        return 0
+    bands=tuple(driver.FIT_BANDS)
+    radii=driver.TOTAL_EDGES[1:]
+    if bands!=("g","r") or len(radii)!=8:
+        raise ValueError("Unexpected frozen band/radius order")
+    old_fit,old_run=driver.growth_curve_gls,driver.run_total10f
+    old_test=driver.total10f_self_test
+    same=dict(float_values=0,discrete_values=0,max_abs=0.)
+    archive=dict(float_values=0,discrete_values=0,violations=0)
+    fields={}
+    counts=dict(fits=0,conditional_covariance=0,blocked_covariance=0)
+    history_status="NOT_RUN"
+    history_error=None
+
+    def fit(flux,covariance,response,q,area,limit,outer_re,initial):
+        ref=old_fit(flux,covariance,response,q,area,limit,outer_re,initial)
+        got=fit_conditional_growth_curve_gls(flux,covariance,response,
+            radii_arcsec=radii,band_order=bands,grid_id="frozen-bk5n-native",
+            axis_ratio=q,pixel_area_arcsec2=area,limit_arcsec=limit,
+            outer_re_arcsec=outer_re,initial=initial,alternate_re_arcsec=[20.,35.])
+        result={k:got[k] for k in ref}
+        compare_tree(result,ref,"fit/"+str(counts["fits"]),same,exact=True)
+        counts["fits"]+=1
+        if result.get("conditional_linear_covariance_status")=="CONDITIONAL_NOT_CALIBRATED":
+            counts["conditional_covariance"]+=1
+        else:
+            counts["blocked_covariance"]+=1
+        return result
+
+    def self_test():
+        with patch.object(driver,"growth_curve_gls",old_fit):
+            return old_test()
+
+    def run(out,*a,**kw):
+        nonlocal history_status,history_error
+        with patch.object(driver,"growth_curve_gls",fit), \
+             patch.object(driver,"total10f_self_test",self_test):
+            old_run(out,*a,**kw)
+        if counts["fits"]!=144 or out["n_total10f_attempts"]!=144:
+            raise RuntimeError("Unexpected TOTAL-10f census")
+        print("TOTAL10F_CURRENT_CORE_PARITY_PASS",json.dumps(dict(
+            counts=counts,same_run=same,status_counts=out["total10f_status_counts"]),
+            allow_nan=False),flush=True)
+        # Exact schema and discrete comparisons are never relaxed. Report
+        # a distinct incomplete historical audit if optimizer gates differ.
+        try:
+            audit_history(out["total10f_fits"],historical["total10f_fits"],
+                          "fits",archive,fields)
+            audit_history(out["total10f_status_counts"],historical["total10f_status_counts"],
+                          "status_counts",archive,fields)
+        except (AssertionError,ValueError) as exc:
+            history_status="HOLD_INCOMPLETE"
+            history_error=str(exc)
+        else:
+            history_status="HOLD_NUMERIC" if archive["violations"] else "PASS"
+        audit_history(out["parent_sha256"],historical["parent_sha256"],
+                      "parent_sha256",archive,fields)
+        for name,path in parents.items():
+            if file_sha(path)!=getattr(driver,required[name]):
+                raise RuntimeError("Parent changed: "+name)
+        if file_sha(args.receipt)!=ARCHIVE_SHA:
+            raise RuntimeError("Historical archive changed")
+        out["native_growth_gls_core_replay"]=dict(
+            status="PARITY_NOT_ADOPTED" if history_status=="PASS" else "HISTORICAL_HOLD",
+            historical_status=history_status,historical_error=history_error,
+            counts=counts,same_run=same,archive=archive,fields=fields,
+            historical_sha256=ARCHIVE_SHA,rtol=RTOL,atol=ATOL,
+            science_adopted=False,covariance_calibrated=False,independent_validation=False)
+
+    argv=[str(repo/"scripts"/"benchmark_bk5n_joint_scene.py"),"--directory",str(root)]
+    for name,path in parents.items():
+        argv.extend(["--"+name,str(path)])
+    with patch.object(driver,"run_total10f",run),patch.object(sys,"argv",argv):
+        code=driver.main()
+    if code!=0 or counts["fits"]!=144 or history_status=="NOT_RUN":
+        raise RuntimeError("Incomplete native GLS replay")
+    hold=history_status!="PASS"
+    print("TOTAL10F_CORE_PARITY_HISTORICAL_HOLD" if hold else "TOTAL10F_NATIVE_CORE_PARITY_PASS",
+          json.dumps(dict(counts=counts,same_run=same,archive=archive,fields=fields,
+              historical_status=history_status,historical_error=history_error,
+              historical_sha256=ARCHIVE_SHA,rtol=RTOL,atol=ATOL,
+              science_adopted=False,covariance_calibrated=False,independent_validation=False),
+              allow_nan=False),flush=True)
+    return 2 if hold else 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

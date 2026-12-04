@@ -376,3 +376,75 @@ def test_native_sersic_log_derivatives_reject_uncovered_grid_and_invalid_kernel(
     with pytest.raises(ValueError,match="step"):
         native_sersic_log_derivatives(r,[0,10],p,{"g":np.ones((1,1))},
                                        **dict(kw,log_step=1e-20))
+
+
+def _frozen_growth_gls():
+    import ast
+    from pathlib import Path
+    from scipy.optimize import least_squares
+    from scipy.special import gammainc,gammaincinv,gammaln
+    root=Path(__file__).resolve().parents[1]/"scripts"
+    ns=dict(np=np,least_squares=least_squares,gammainc=gammainc,
+            gammaincinv=gammaincinv,gammaln=gammaln,sersic_intensity=sersic_intensity,
+            TOTAL_EDGES=np.array([0.,5.,10.,20.,30.,40.,50.,60.,75.]),
+            COG_LIMITS=(60.,75.),COG_OUTER_SCALES=(None,50.,80.))
+    for file,names in (("benchmark_kdg61_spatial_injection.py",{"total"}),
+                      ("benchmark_bk5n_joint_scene.py",{"growth_curve_gls","structure_basis"})):
+        tree=ast.parse((root/file).read_text(encoding="utf-8"))
+        funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        assert {n.name for n in funcs}==names
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),file,"exec"),ns)
+    return ns
+
+
+@pytest.mark.parametrize("outer",[None,50.])
+def test_growth_gls_frozen_and_correlated_quadrature(outer):
+    from lsbpipe.photometry.radial_models import fit_conditional_growth_curve_gls
+    ns=_frozen_growth_gls()
+    q,area=.67,.262**2
+    radii=ns["TOTAL_EDGES"][1:]
+    nodes=np.arange(.125,75.,.25)
+    R=np.array([(nodes<r)*nodes*.25*2*np.pi*q/area for r in radii])
+    p=np.array([[150.,24.,.75],[260.,27.,.9]])
+    y=np.column_stack([R@sersic_intensity(nodes,F/ns["total"](1.,re,n,q,area),re,n)
+                       for F,re,n in p])
+    amp=np.array([15.,25.]) if outer is not None else np.zeros(2)
+    if outer is not None:
+        y+=np.column_stack([R@ns["structure_basis"](nodes,outer,q,area)*v for v in amp])
+    T=np.kron(np.tril(np.ones((8,8))),np.eye(2))
+    C=T@np.kron(np.eye(8),np.array([[.4,.15],[.15,.7]]))@T.T
+    start=np.array([[140.,20.,1.],[250.,30.,1.]])
+    ref=ns["growth_curve_gls"](y,C,[(nodes,R)]*2,q,area,75.,outer,start)
+    got=fit_conditional_growth_curve_gls(y,C,[(nodes,R)]*2,
+        radii_arcsec=radii,band_order=("g","r"),grid_id="synthetic",
+        axis_ratio=q,pixel_area_arcsec2=area,limit_arcsec=75.,
+        outer_re_arcsec=outer,initial=start,alternate_re_arcsec=[20.,35.])
+    for key,value in ref.items():
+        np.testing.assert_array_equal(got[key],value,err_msg=key)
+    assert got["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(got["total_flux_nMgy"],p[:,0]+amp,rtol=1e-5,atol=1e-5)
+    delta=(got["predicted_cumulative_flux_nMgy"]-y).ravel()
+    np.testing.assert_allclose(got["objective"],delta@np.linalg.solve(C,delta),atol=1e-8)
+    np.testing.assert_allclose(got["predicted_aperture_flux_at_limit_nMgy"]
+        +got["extrapolation_model_tail_nMgy"],got["total_flux_nMgy"],atol=1e-12)
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+
+
+def test_growth_gls_signed_inputs_and_covariance_veto():
+    from lsbpipe.photometry.radial_models import fit_conditional_growth_curve_gls
+    radii=np.arange(1.,9.)
+    nodes=np.arange(.5,8.,1.)
+    R=np.array([nodes<r for r in radii],float)
+    y=np.ones((8,2))
+    y[0,0]=-1.
+    kw=dict(radii_arcsec=radii,band_order=("g","r"),grid_id="synthetic",
+        axis_ratio=.7,pixel_area_arcsec2=1.,limit_arcsec=8.,
+        outer_re_arcsec=None,initial=[[10.,10.,1.],[10.,10.,1.]],
+        alternate_re_arcsec=[20.,35.])
+    blocked=fit_conditional_growth_curve_gls(y,np.zeros((16,16)),[(nodes,R)]*2,**kw)
+    assert blocked["status"]=="BLOCKED_COVARIANCE"
+    assert not blocked["science_adopted"]
+    with pytest.raises(ValueError,match="response"):
+        fit_conditional_growth_curve_gls(y,np.eye(16),[(nodes,R[::-1])]*2,**kw)
+    with pytest.raises(ValueError,match="growth-curve inputs"):
+        fit_conditional_growth_curve_gls(y,np.eye(16),[(nodes,R)]*2,**dict(kw,limit_arcsec=7.5))
