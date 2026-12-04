@@ -1303,6 +1303,202 @@ def f9i_common(grids,target,node,scales):
                       cases=cases,convergence=convergence))
 
 
+F9I_SHA="a370de51a1452c934946637a57b956fa3008013a3b51225d92ce69860cf55670"
+
+
+def f9j_density(r2,w,beta):
+    import numpy as np
+    a=w/(2*np.sqrt(np.expm1(np.log(2.)/beta)))
+    return (beta-1)/(np.pi*a*a)*np.exp(-beta*np.log1p(r2/(a*a)))
+
+
+def f9j_star(hdus,w,star,zpt):
+    """Pixel-integrated circular Moffat, fixed F9f center and sky."""
+    import numpy as np
+    from scipy.optimize import least_squares
+    from lsbpipe.geometry import sky_fractional_aperture_weights
+    replay=f9f_star_stamp(hdus,w,star,zpt,hdus[0].shape)
+    if replay["status"]!="CONDITIONAL_STAR_MEASUREMENT":raise ValueError("F9f star no longer admitted")
+    for k in ("catalog_xy_pix","centroid_offset_arcsec","sky_nMgy_pix","flux_nMgy","white_covariance_nMgy2"):
+        np.testing.assert_allclose(replay[k],star[k],rtol=1e-8,atol=1e-9)
+    px,py=star["catalog_xy_pix"];ix,iy=int(np.floor(px+.5)),int(np.floor(py+.5))
+    x0,x1,y0,y1=ix-52,ix+53,iy-52,iy+53
+    yy,xx=np.mgrid[y0:y1,x0:x1];ra,dec=star["ra_deg"],star["dec_deg"]
+    de,dn=star["centroid_offset_arcsec"]
+    def offset(x,y):
+        a,b=w.all_pix2world(x,y,0)
+        return ((a-ra+180.)%360.-180.)*np.cos(np.deg2rad(dec))*3600.,(b-dec)*3600.
+    e,n=offset(xx,yy)
+    des=sky_fractional_aperture_weights(xx,yy,e,n,[de,dn,1.,0.],[0.,*F9F_RADII],offset,subpixels=(8,))
+    ids=des["flat_indices"];W=des["weights"]["8"];A=des["pixel_area_arcsec2"]
+    im,iv,v,_=bok_provisional_nanomaggies(*[np.asarray(h.section[y0:y1,x0:x1]) for h in hdus],zpt)
+    keep=(W[-1]>0)&v.ravel()[ids]
+    if not np.array_equal(keep,W[-1]>0):raise ValueError("Frozen star support differs")
+    ids=ids[keep];A=A[keep];W=W[:,keep]
+    x=xx.ravel()[ids];y=yy.ravel()[ids];D=im.ravel()[ids]-star["sky_nMgy_pix"]
+    weight=iv.ravel()[ids];sw=np.sqrt(weight)
+    r2={}
+    for q in (4,8):
+        u=(np.arange(q)+.5)/q-.5
+        r2[q]=np.array([(a-de)**2+(b-dn)**2 for dy in u for dx in u for a,b in [offset(x+dx,y+dy)]])
+    def prediction(p,q):
+        return A*f9j_density(r2[q],*p).mean(axis=0)
+    def evaluate(p,q):
+        t=prediction(p,q);amp=max(0.,float((t*weight)@D/((t*weight)@t)))
+        m=t*amp;F=W@m
+        return dict(amplitude_infinite_model_nMgy=amp,finite_growth=(F/F[-1]).tolist(),
+                    conditional_weighted_rms=float(np.sqrt(np.mean((sw*(D-m))**2)))) if amp>0 and F[-1]>0 else None
+    fits={}
+    for q in (4,8):
+        def residual(p):
+            t=prediction(p,q);amp=max(0.,float((t*weight)@D/((t*weight)@t)))
+            return sw*(amp*t-D)
+        fit=least_squares(residual,[1.5,3.],bounds=([.3,1.05],[5.,15.]),
+                         loss="linear",max_nfev=120,ftol=1e-9,xtol=1e-9,gtol=1e-9)
+        p=fit.x
+        ok=fit.success and not np.any(fit.active_mask) and np.all(p>[.3001,1.0501]) and np.all(p<[4.9999,14.9999])
+        result=evaluate(p,q)
+        fits[str(q)]=dict(status="CONDITIONAL_PIXEL_FIT" if ok and result is not None else "HOLD_PIXEL_FIT",
+                          parameters=p.tolist(),nfev=int(fit.nfev),diagnostics=result)
+    return fits,evaluate
+
+
+def f9j_stars(hdus,w,cohort,zpt,target):
+    import numpy as np
+    rows=[];predict={}
+    for star in cohort:
+        if star["status"]!="CONDITIONAL_STAR_MEASUREMENT":continue
+        key=star["gaia_id"]
+        fits,ev=f9j_star(hdus,w,star,zpt)
+        rows.append(dict(gaia_id=key,ra_deg=star["ra_deg"],dec_deg=star["dec_deg"],
+                         measured_growth=star["finite_growth_fraction"],fits=fits))
+        # Retain only the small per-star predictor closure, never a FITS handle.
+        predict[key]=ev
+    good=[r for r in rows if r["fits"]["8"]["status"]=="CONDITIONAL_PIXEL_FIT"]
+    ra,dec=target
+    loc=np.array([[((r["ra_deg"]-ra+180)%360-180)*np.cos(np.deg2rad(dec))*3600.,
+                   (r["dec_deg"]-dec)*3600.] for r in good]).reshape(-1,2)
+    params=np.array([r["fits"]["8"]["parameters"] for r in good]).reshape(-1,2)
+    if len(good)<9:return dict(status="HOLD_TOO_FEW_PIXEL_FITS",stars=rows)
+    loo=[]
+    for i,r in enumerate(good):
+        d=np.linalg.norm(loc-loc[i],axis=1);d[i]=np.inf
+        idx=np.argsort(d,kind="stable")[:8];p=np.median(params[idx],axis=0)
+        v=predict[r["gaia_id"]](p,8)
+        if v is None:raise ValueError("Held-out amplitude not positive")
+        truth=np.array(r["measured_growth"]);emp=np.median([good[j]["measured_growth"] for j in idx],axis=0)
+        loo.append(dict(gaia_id=r["gaia_id"],training_ids=[good[j]["gaia_id"] for j in idx],
+            parameters=p.tolist(),prediction=v,mean_abs_growth_error=float(np.mean(abs(np.array(v["finite_growth"])[:5]-truth[:5]))),
+            empirical_mean_abs_growth_error=float(np.mean(abs(emp[:5]-truth[:5])))))
+    idx=np.argsort(np.linalg.norm(loc,axis=1),kind="stable")[:8]
+    p=np.median(params[idx],axis=0)
+    med=float(np.median([r["mean_abs_growth_error"] for r in loo]))
+    # Exploratory predeclared gate, not physical PSF certification.
+    return dict(status="CONDITIONAL_FINITE_CORE" if med<=.015 else "HOLD_GROWTH_PREDICTION",
+        stars=rows,held_out=loo,median_loo_growth_error=med,
+        target_parameters=p.tolist(),target_training_ids=[good[j]["gaia_id"] for j in idx],
+        target_training_distances_arcsec=np.linalg.norm(loc[idx],axis=1).tolist())
+
+
+def f9j_render(item,node,pars,psf,step):
+    """Render ONLY a smooth model; no observed-image interpolation."""
+    import numpy as np
+    from scipy.special import gammaincinv,gamma
+    from scipy.signal import fftconvolve
+    from scipy.interpolate import RegularGridInterpolator
+    F,re,n=map(float,pars);E,N,q,pa=map(float,node);pa=np.deg2rad(pa)
+    b=gammaincinv(2*n,.5);norm=F*b**(2*n)/(2*np.pi*q*re*re*n*gamma(2*n))
+    def sb(e,y):
+        de=e-E;dn=y-N
+        R=np.hypot(de*np.sin(pa)+dn*np.cos(pa),(de*np.cos(pa)-dn*np.sin(pa))/q)
+        return norm*np.exp(-b*(R/re)**(1/n))
+    yy,xx=np.indices(item["corrected"].shape,dtype=float)
+    forward=item["pixel_to_offsets"];e,y=forward(xx,yy)
+    # Explicit padding outside every native crop, for finite 8 arcsec support.
+    L=int(np.ceil((max(np.max(abs(e)),np.max(abs(y)))+12.)/step))
+    axis=np.arange(-L,L+1)*step;X,Y=np.meshgrid(axis,axis)
+    field=sb(X,Y)
+    if psf is not None:
+        K=int(np.ceil(8./step));t=np.arange(-K,K+1)*step
+        U,V=np.meshgrid(t,t);r2=U*U+V*V
+        kernel=np.where(r2<=64.,f9j_density(r2,*psf),0.)
+        kernel/=kernel.sum()
+        field=fftconvolve(field,kernel,mode="same")
+    interp=RegularGridInterpolator((axis,axis),field,bounds_error=True)
+    # Corner quadrilateral area, same local chart as the aperture operator.
+    cy,cx=np.indices((yy.shape[0]+1,yy.shape[1]+1),dtype=float);ce,cn=forward(cx-.5,cy-.5)
+    a,b,c,d=[(ce[z],cn[z]) for z in (np.s_[:-1,:-1],np.s_[:-1,1:],np.s_[1:,1:],np.s_[1:,:-1])]
+    def cross(u,v):return u[0]*v[1]-u[1]*v[0]
+    def diff(u,v):return u[0]-v[0],u[1]-v[1]
+    A=.5*abs(cross(diff(b,a),diff(c,a))+cross(diff(c,a),diff(d,a)))
+    if not np.isfinite(A).all() or np.any(A<=0):raise ValueError("Invalid model pixel area")
+    out=np.zeros_like(A);u=(np.arange(4)+.5)/4-.5
+    for dy in u:
+        for dx in u:
+            e,y=forward(xx+dx,yy+dy)
+            out+=interp((y,e))
+    return A*out/16.
+
+
+def f9j_forward(grids,target,node,pars,stars,prior,scales):
+    import numpy as np
+    from lsbpipe.profiles import measure_common_native_apertures
+    if any(v["status"]!="CONDITIONAL_FINITE_CORE" for v in stars.values()):
+        return dict(status="HOLD_STELLAR_CORE")
+    items={k:f9i_inputs(v,target) for k,v in grids.items()}
+    def measure(inputs):
+        z=measure_common_native_apertures(inputs,node,F9G_EDGES,subpixels=8,common_area_rtol=.01)
+        if not np.all(z["common_ring_area_gate"]) or not np.all(z["common_cumulative_area_gate"]):
+            raise ValueError("Common support area gate")
+        return z["bands"]
+    # Reproduce actual observed F9i q8. Coadd is a mask, not a PSF prediction.
+    data=measure(items)
+    for name,v in data.items():
+        for k in ("independent","common"):
+            for field,a in v[k].items():
+                np.testing.assert_allclose(a,prior["bands"][name][k][field],atol=1e-8,rtol=1e-8)
+    models={};convergence={}
+    for label in ("intrinsic","finite_core"):
+        inp={}
+        for name,item in items.items():
+            if name=="coadd":im=np.zeros_like(item["corrected"])
+            else:
+                p=stars[name]["target_parameters"] if label=="finite_core" else None
+                im=f9j_render(item,node,pars,p,.1)
+                coarse=f9j_render(item,node,pars,p,.2)
+                convergence[name+":"+label]=dict(max_abs_pixel_delta_nMgy=float(np.max(abs(im-coarse))),
+                    sum_abs_pixel_delta_nMgy=float(np.sum(abs(im-coarse))))
+            inp[name]=dict(item,corrected=im)
+        out=measure(inp)
+        models[label]={k:{"ring_flux_nMgy":out[k]["common"]["ring_flux_nMgy"].tolist(),
+                          "ring_area_arcsec2":out[k]["common"]["ring_area_arcsec2"].tolist()}
+                       for k in stars}
+        for k in stars:np.testing.assert_allclose(out[k]["common"]["ring_area_arcsec2"],data[k]["common"]["ring_area_arcsec2"],atol=1e-8,rtol=1e-8)
+    first,second=list(stars)
+    def mean(r):return np.array(r["ring_flux_nMgy"])/np.array(r["ring_area_arcsec2"])
+    A,B=[mean(data[k]["common"]) for k in (first,second)]
+    result={}
+    for label,v in models.items():
+        a,b=[mean(v[k]) for k in (first,second)]
+        result[label]=dict(predicted_first_SB=a.tolist(),predicted_second_SB=b.tolist(),
+            predicted_difference_SB=(b-a).tolist(),
+            original_residual_difference_SB=((B-A)-(b-a)).tolist(),
+            stellar_scaled_residual_difference_SB=((scales[second]*B-A)-(b-a)).tolist())
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED",observed_q8_replay_pass=True,
+                first=first,second=second,observed_first_SB=A.tolist(),observed_second_SB=B.tolist(),
+                model_parameters_total_re_n=pars,models=models,comparisons=result,render_convergence=convergence)
+
+
+def f9j_self_test():
+    import numpy as np
+    from scipy.integrate import quad
+    for w,b in ((1.4,2.6),(1.,2.4)):
+        val=quad(lambda r:2*np.pi*r*f9j_density(r*r,w,b),0,np.inf)[0]
+        np.testing.assert_allclose(val,1.,atol=1e-9)
+        np.testing.assert_allclose(f9j_density((w/2)**2,w,b)/f9j_density(0.,w,b),.5,atol=1e-12)
+    return True
+
+
 def f9g_main():
     import io,zipfile
     import numpy as np
@@ -1314,6 +1510,7 @@ def f9g_main():
     p=argparse.ArgumentParser(description="CCD-F9g / F9h native galaxy annuli and differential sky")
     p.add_argument("--ccd-f9g-report",type=Path)
     p.add_argument("--ccd-f9h-report",type=Path)
+    p.add_argument("--ccd-f9i-report",type=Path)
     for name in ("directory","ccd-f9f-report","ccd-f9e-report","ccd-f9d-report",
                  "download-report","scene-report","asymptotic-report"):
         p.add_argument("--"+name,type=Path,required=True)
@@ -1330,7 +1527,7 @@ def f9g_main():
         if hashlib.sha256(raw).hexdigest()!=sha:raise ValueError("Frozen "+key+" differs")
         with zipfile.ZipFile(io.BytesIO(raw)) as z:return json.loads(z.read(member))
     scene=read_zip("scene","scene-sky-report.json");total=read_zip("asymptotic","joint-scene.json")
-    previous=None;common_parent=None
+    previous=None;common_parent=None;psf_parent=None
     if a.ccd_f9g_report is not None:
         previous=frozen(a.ccd_f9g_report,F9G_SHA)
         if (previous["stage"]!="CCD-F9g" or previous["git_commit"]!="7de3c38fe442a30aec66e4b9b4d80006647d37cb"
@@ -1349,6 +1546,17 @@ def f9g_main():
         for key in ("bands","geometry_node","edges_major_axis_arcsec","stellar_scale_sensitivity"):
             f9h_replay(common_parent[key],previous[key],key)
         parents["ccd_f9h"]=(a.ccd_f9h_report,F9H_SHA)
+    if a.ccd_f9i_report is not None:
+        if common_parent is None:raise ValueError("F9j requires F9g/h/i")
+        psf_parent=frozen(a.ccd_f9i_report,F9I_SHA)
+        if (psf_parent["stage"]!="CCD-F9i" or psf_parent["git_commit"]!="b6c230a38294f52bb7cc15129be6892ebc097adb"
+            or psf_parent["git_dirty"] or not psf_parent["originals_unchanged"] or not psf_parent["self_test_pass"]
+            or any(psf_parent[k] for k in ("science_adopted","calibration_adopted","psf_adopted","sky_adopted","independent_validation","psf_matched","restoration_applied","uncertainty_calibrated"))
+            or psf_parent["parent_sha256"]!={k:v[1] for k,v in parents.items()}):raise ValueError("Unexpected F9i receipt")
+        for key in ("bands","geometry_node","edges_major_axis_arcsec","stellar_scale_sensitivity","differential_sky"):
+            f9h_replay(psf_parent[key],common_parent[key],key)
+        parents["ccd_f9i"]=(a.ccd_f9i_report,F9I_SHA)
+        assert f9j_self_test()
     old=data["ccd_f9f"];d=data["ccd_f9d"];pre={r["expnum"]:r for r in data["ccd_f9e"]["rows"]}
     if (old["git_commit"]!="d9bb043f3d132a5d7add27b3b5344b538db624b9"
         or old["git_dirty"] or old["science_adopted"] or old["calibration_adopted"]
@@ -1380,7 +1588,11 @@ def f9g_main():
         scales[pair["first"]]=1.;scales[pair["second"]]=10.**(.4*med)
         paired_scales[band]=dict(first=pair["first"],second=pair["second"],median_delta_mag8=med,
                                 hypothetical_second_scale=scales[pair["second"]],common_stars=len(pair["stars"]))
-    result={};differential={};common_support={}
+    result={};differential={};common_support={};stellar_cores={};forward_tests={}
+    if psf_parent is not None:
+        reference=total["total10f_fits"]["elliptical_dev:outer_profile:constant"]["supports"]["outer_complement"]["isophote_then_model"]["fits"]["white_plus_exp33p5_rho0p7:75:single"]
+        frozen_pars=reference["parameters_total_re_n"]
+        cohort={r["expnum"]:r["stars"] for r in old["exposures"]}
     for band in ("g","r"):
         cat=scene["bands"][band]["near_or_large_sources"];candidate=total["candidate_source"]
         if not any(s["source_brick"]==candidate["source_brick"] and int(s["objid"])==int(candidate["objid"]) for s in cat):cat=cat+[candidate]
@@ -1388,15 +1600,18 @@ def f9g_main():
         for exp,(b,ccd,hdu) in F9C_PILOT.items():
             if b!=band:continue
             with ExitStack() as stack:
-                arrays=[];headers=[];ws=[]
+                arrays=[];headers=[];ws=[];selected_hdus=[]
                 for role in ("ooi","oow","ood"):
                     item=rr[exp,role];hdul=stack.enter_context(fits.open(root/item["relative_path"],mode="readonly",memmap=True))
                     hdul.verify("exception");h=hdul[hdu];bok_header_identity(hdul[0].header,h.header,item)
                     if tuple(h.shape)!=(4096,4032):raise ValueError("Pilot shape differs")
                     w=WCS(h.header,relax=True).celestial;ws.append(w);headers.append(dict(w.to_header(relax=True)))
                     if not arrays:win=f9g_window(w,h.shape,TARGET)
-                    x0,y0,x1,y1=win;arrays.append(np.array(h.section[y0:y1,x0:x1],copy=True))
+                    x0,y0,x1,y1=win;arrays.append(np.array(h.section[y0:y1,x0:x1],copy=True));selected_hdus.append(h)
                 if any(h!=headers[0] for h in headers[1:]):raise ValueError("Triplet WCS differs")
+                if psf_parent is not None:
+                    stellar_cores[exp]=f9j_stars(selected_hdus,ws[0],cohort[exp],pre[exp]["ccdzpt"],TARGET)
+                    print("CCD-F9j",exp,stellar_cores[exp]["status"],flush=True)
             im,iv,v,_=bok_provisional_nanomaggies(*arrays,pre[exp]["ccdzpt"]);del arrays
             grids[exp]=f9g_grid(ws[0],win,(4096,4032),TARGET,node,im,iv,v,cat,scales[exp],capture=previous is not None)
             print("CCD-F9g",exp,band,flush=True)
@@ -1415,8 +1630,13 @@ def f9g_main():
                 differential[band]=f9h_pair(grids[first],grids[second],scales[second],pairs[first+":"+second])
                 print("CCD-F9h",band,"differential sky complete",flush=True)
             else:
-                common_support[band]=f9i_common(grids,TARGET,node,scales)
-                print("CCD-F9i",band,"common footprint complete",flush=True)
+                if psf_parent is None:
+                    common_support[band]=f9i_common(grids,TARGET,node,scales)
+                    print("CCD-F9i",band,"common footprint complete",flush=True)
+                else:
+                    forward_tests[band]=f9j_forward(grids,TARGET,node,frozen_pars[0 if band=="g" else 1],
+                        {k:stellar_cores[k] for k in (first,second)},psf_parent["common_support"][band]["cases"]["8"],scales)
+                    print("CCD-F9j",band,forward_tests[band]["status"],flush=True)
         del grids,ci,cv,ciw
         print("CCD-F9g",band,"comparison complete",flush=True)
     verify()
@@ -1442,6 +1662,11 @@ def f9g_main():
                    f9h_parent_verified=True,f9h_differential_recomputed=False,common_support=common_support,
                    common_support_policy="All three same-band native/native/coadd grids intersect their valid native pixel squares in common angular coordinates using 8 and 16 midpoint samples per axis. Frozen F9g mask 4.5 and 120-210 full plane; no new sky optimization. Independent q8 flux, area and white covariance replay. Per-grid common area agreement gate 1 percent; quadrature differences retained separately. Conditional white covariance per grid only, no cross-image independence or coadd variance calibration. Native piecewise constant SB within pixel, no interpolation, PSF matching, infill, scale or science adoption.")
         prefix="ccd-f9i-90prime-common-support-"
+    if psf_parent is not None:
+        out.update(stage="CCD-F9j",common_support=psf_parent["common_support"],f9i_parent_verified=True,
+                   finite_stellar_cores=stellar_cores,forward_tests=forward_tests,
+                   finite_core_policy="Frozen F9f accepted stars, actual native pixel fluxes, fixed measured centroid and median sky; q4/q8 midpoint integration with corner area, circular Moffat, positive profiled amplitude, conditional white weights. Nearest-eight star-held-out shape prediction; held-out amplitude profiled, not used to train shape. At least nine successful q8 fits and median held-out finite growth MAE <= .015 required for exploratory forward test; not calibrated PSF. Fixed TOTAL10f intrinsic single Sersic, finite 8 arcsec circular normalized kernel, model-only angular grid .1 arcsec vs .2 diagnostic; native q4 pixel integration, no data interpolation. F9i q8 observed replay and common footprint; coadd mask only, no coadd PSF or model prediction. Compare signed native SB difference to intrinsic and finite-core predictions, original/stellar-scale sensitivity; no fit to galaxy, no background change or PSF/scale adoption. Missing compact-source wings, spatial variation across galaxy, physical wide-angle PSF, sky and upstream transfer remain unresolved.")
+        prefix="ccd-f9j-90prime-finite-core-forward-"
     dest=root/(prefix+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
     with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
     print("Report:",dest,flush=True)
@@ -1450,7 +1675,7 @@ def f9g_main():
 
 def main():
     import sys
-    if any(flag in sys.argv[1:] for flag in ("--ccd-f9h-report","--ccd-f9g-report","--ccd-f9f-report")):
+    if any(flag in sys.argv[1:] for flag in ("--ccd-f9i-report","--ccd-f9h-report","--ccd-f9g-report","--ccd-f9f-report")):
         return f9g_main()
     if "--ccd-f9e-report" in sys.argv[1:]:
         return f9f_main()
