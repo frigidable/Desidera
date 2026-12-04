@@ -601,3 +601,62 @@ def recovery_truth_metrics(estimate, truth, reference, *, band_order):
                 independent_validation=False,signed_ring_error_nMgy=delta,
                 signed_total_error_nMgy=total,absolute_ring_error_sum_nMgy=absolute,
                 relative_error_to_reference_aperture=relative)
+
+
+def native_sersic_log_derivatives(radius, radial_nodes, parameters, kernels, *,
+                                  band_order, grid_id, log_step):
+    """Fixed native PSF-convolved diffuse model and two log-parameter steps.
+
+    Radius and interpolation nodes are in arcsec; parameters are central
+    intensity in nMgy/pixel, Re in arcsec, and index n, ordered by band.
+    Kernels are caller-reviewed, normalized odd-sized pixel-integrated PSFs
+    on the same native grid. Render on the full supplied crop, with the
+    frozen zero-padded same-mode convolution. Adequate crop padding,
+    geometry, PSF and WCS provenance remain caller responsibilities.
+
+    Derivative rows are with respect to log(I0), log(Re), log(n); compare
+    integrated fallback derivatives at log_step and log_step/2 in
+    native_restored_aperture_operands. No refit or geometry derivatives.
+    """
+    from collections.abc import Mapping
+    from scipy.signal import fftconvolve
+
+    r,x,p = (np.asarray(v,float) for v in (radius,radial_nodes,parameters))
+    bands = tuple(band_order)
+    if (not bands or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands))!=len(bands) or not isinstance(grid_id,str)
+            or not grid_id.strip() or not isinstance(kernels,Mapping)
+            or set(kernels)!=set(bands)):
+        raise ValueError("Explicit band order, kernels and grid identity required")
+    if (r.ndim!=2 or min(r.shape)<3 or not np.isfinite(r).all() or np.any(r<0)
+            or x.ndim!=1 or len(x)<2 or not np.isfinite(x).all()
+            or x[0]!=0 or np.any(np.diff(x)<=0) or x[-1]<r.max()
+            or p.shape!=(len(bands),3) or not np.isfinite(p).all() or np.any(p<=0)
+            or not np.isfinite(log_step) or not 1e-8<=log_step<=.01):
+        raise ValueError("Invalid native radius, interpolation nodes, parameters or step")
+    model,derivatives,half = {},{},{}
+    for j,b in enumerate(bands):
+        k = np.asarray(kernels[b])
+        if (k.ndim!=2 or min(k.shape)<1 or any(n%2!=1 for n in k.shape)
+                or k.dtype.kind not in "fiu" or not np.isfinite(k).all()
+                or np.any(k<0) or not np.isclose(k.sum(),1.,rtol=1e-8,atol=1e-10)):
+            raise ValueError("Invalid normalized native PSF kernel")
+        z = np.log(p[j])
+
+        def render(logp):
+            return fftconvolve(np.interp(r,x,sersic_intensity(x,*np.exp(logp))),k,mode="same")
+
+        model[b] = render(z)
+        for step,destination in ((log_step,derivatives),(log_step/2,half)):
+            dp = []
+            for i in range(3):
+                delta = np.zeros(3)
+                delta[i] = step
+                dp.append((render(z+delta)-render(z-delta))/(2*step))
+            destination[b] = np.asarray(dp)
+        if not all(np.isfinite(v[b]).all() for v in (model,derivatives,half)):
+            raise ValueError("Nonfinite native diffuse model or derivative")
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                band_order=bands,grid_id=grid_id,parameter_order=("log_I0","log_Re","log_n"),
+                log_step=float(log_step),half_log_step=float(log_step/2),
+                model_nMgy_pix=model,derivatives=derivatives,half_step_derivatives=half)

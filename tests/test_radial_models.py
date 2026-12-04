@@ -329,3 +329,50 @@ def test_recovery_truth_metrics_signed_and_positive_reference():
     np.testing.assert_allclose(got["relative_error_to_reference_aperture"],[-.2,.05])
     with pytest.raises(ValueError,match="positive reference"):
         recovery_truth_metrics(est,truth,[0.,20.],band_order=("g","r"))
+
+
+def test_native_sersic_log_derivatives_frozen_and_amplitude_oracle():
+    from scipy.signal import fftconvolve
+    from lsbpipe.photometry.radial_models import native_sersic_log_derivatives
+    y,x = np.indices((35,37),dtype=float)
+    r = np.hypot(x-18.2,(y-17.3)/.67)
+    nodes = np.arange(0,np.ceil(r.max()*4)/4+.251,.25)
+    p = np.array([[.03,8.,1.2],[.015,6.,.8]])
+    bands = ("r","g")
+    kernels = dict(r=np.array([[0.,.1,0.],[.2,.3,.1],[0.,.3,0.]]),
+                   g=np.array([[.1,.2,0.],[.1,.4,.1],[0.,.1,0.]]))
+    got = native_sersic_log_derivatives(r,nodes,p,kernels,
+                  band_order=bands,grid_id="synthetic",log_step=1e-5)
+    for j,b in enumerate(bands):
+        def render(logp):
+            return fftconvolve(np.interp(r,nodes,sersic_intensity(nodes,*np.exp(logp))),
+                               kernels[b],mode="same")
+        z = np.log(p[j])
+        np.testing.assert_array_equal(got["model_nMgy_pix"][b],render(z))
+        for step,key in ((1e-5,"derivatives"),(5e-6,"half_step_derivatives")):
+            for i in range(3):
+                delta = np.zeros(3)
+                delta[i] = step
+                np.testing.assert_array_equal(got[key][b][i],
+                                  (render(z+delta)-render(z-delta))/(2*step))
+            # The derivative with respect to log amplitude equals model.
+            np.testing.assert_allclose(got[key][b][0],got["model_nMgy_pix"][b],
+                                       rtol=1e-8,atol=1e-11)
+        np.testing.assert_allclose(got["derivatives"][b],got["half_step_derivatives"][b],
+                                   rtol=1e-5,atol=1e-9)
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+
+
+def test_native_sersic_log_derivatives_reject_uncovered_grid_and_invalid_kernel():
+    from lsbpipe.photometry.radial_models import native_sersic_log_derivatives
+    y,x = np.indices((9,9),dtype=float)
+    r = np.hypot(x-4,y-4)
+    kw = dict(band_order=("g",),grid_id="synthetic",log_step=1e-5)
+    p = [[.01,3.,1.]]
+    with pytest.raises(ValueError,match="radius"):
+        native_sersic_log_derivatives(r,[0,1],p,{"g":np.ones((1,1))},**kw)
+    with pytest.raises(ValueError,match="PSF"):
+        native_sersic_log_derivatives(r,[0,10],p,{"g":np.ones((3,3))},**kw)
+    with pytest.raises(ValueError,match="step"):
+        native_sersic_log_derivatives(r,[0,10],p,{"g":np.ones((1,1))},
+                                       **dict(kw,log_step=1e-20))

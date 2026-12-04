@@ -172,3 +172,23 @@ def test_native_total10d_historical_audit_preserves_numeric_and_discrete_gates()
         module.audit_history(dict(got,parameters=[np.nan,2.]),ref,"test",stats,fields)
     with pytest.raises(ValueError):
         module.audit_history(dict(got,parameters=[1.]),ref,"test",stats,fields)
+
+
+def test_native_total10e_case_census():
+    import sys
+    path = Path(__file__).resolve().parents[1]/"scripts"/"replay_total10e_native_core.py"
+    spec = importlib.util.spec_from_file_location("total10e_native_test",path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    assert len(set(module.CASES))==18
+    assert module.case_at(0)==("elliptical_exp:outer_profile:constant","all","model")
+    assert module.case_at(17)==("elliptical_dev:outer_profile:constant",
+                                "catalogue_complement","symmetry_then_model")
+    with pytest.raises(ValueError):
+        module.case_at(18)
+    with pytest.raises(ValueError):
+        module.case_at(-1)
