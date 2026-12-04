@@ -1,0 +1,48 @@
+"""Synthetic receipt comparator tests, not historical receipt validation."""
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def load_replay():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "replay_total10b_core.py"
+    spec = importlib.util.spec_from_file_location("total10b_core_replay_test",path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fixture_row():
+    rng = np.random.default_rng(10)
+    L = rng.normal(size=(16,40))
+    D = np.eye(40)[:20]
+    variance = np.ones(20)
+    A = rng.normal(size=(10,20))*.01
+    B = rng.normal(size=(16,10))
+    P = B@A
+    V = L@L.T
+    W = L@D.T
+    cross = W@P.T
+    white = (L-P@D)@(L-P@D).T
+    row = dict(status="CONDITIONAL_NOT_CALIBRATED",
+        raw_fitdata_cross_white=W, correction_parameter_jacobian=B,
+        aperture_group_counts=np.zeros_like(W),
+        covariance_nMgy2=dict(raw_white=V,fitted_correction_white=P@P.T,
+                              raw_correction_cross_white=cross,corrected_white=white),
+        summary=dict(corrected_white=dict(flux_sd_nMgy=np.sqrt(np.diag(white)).reshape(8,2))))
+    return row,A,variance
+
+
+def test_white_receipt_replay_pixel_oracle():
+    row,A,v = fixture_row()
+    result = load_replay().compare_support(row,A,v)
+    assert max(result["max_abs_covariance_delta_nMgy2"].values()) < 1e-12
+
+
+def test_white_receipt_replay_vetoes_altered_covariance():
+    row,A,v = fixture_row()
+    row["covariance_nMgy2"]["corrected_white"][0,0] += .001
+    with pytest.raises(AssertionError):
+        load_replay().compare_support(row,A,v)
