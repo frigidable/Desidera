@@ -46,3 +46,40 @@ def test_white_receipt_replay_vetoes_altered_covariance():
     row["covariance_nMgy2"]["corrected_white"][0,0] += .001
     with pytest.raises(AssertionError):
         load_replay().compare_support(row,A,v)
+
+
+def load_native_replay():
+    import sys
+    path = Path(__file__).resolve().parents[1] / "scripts" / "replay_total10ab_native_core.py"
+    spec = importlib.util.spec_from_file_location("native_total10ab_replay_test",path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    return module
+
+
+def test_native_total10ab_parent_resolution_by_bytes(tmp_path):
+    module = load_native_replay()
+    a = tmp_path/"renamed.zip"
+    a.write_bytes(b"original")
+    b = tmp_path/"download-report.json"
+    b.write_bytes(b"snapshot")
+    required = {"archive":module.file_sha(a),"download":module.file_sha(b)}
+    assert module.resolve_parents(tmp_path,required)=={"archive":a,"download":b}
+    a.write_bytes(b"changed")
+    with pytest.raises(ValueError,match="Missing exact frozen parents"):
+        module.resolve_parents(tmp_path,required)
+
+
+def test_native_total10ab_comparator_rejects_shape_and_changed_values():
+    module = load_native_replay()
+    errors = {}
+    module.compare_arrays([1.,2.],[1.,2.],"V",errors)
+    assert errors=={"V":0.}
+    with pytest.raises(ValueError,match="Shape"):
+        module.compare_arrays([[1.,2.]],[1.,2.],"V",errors)
+    with pytest.raises(AssertionError):
+        module.compare_arrays([1.,2.01],[1.,2.],"V",errors)
