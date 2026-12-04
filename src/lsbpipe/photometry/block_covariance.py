@@ -571,3 +571,134 @@ def native_aperture_group_overlap(radius, support, groups, counts, ivars, edges,
                 target_group_counts=n.copy(),external_group_counts=tuple(len(a) for a in ext),
                 raw_white=V,raw_group_cross_white=W,raw_group_response=M,
                 group_variance=v)
+
+
+def native_restored_aperture_operands(weights, groups, counts, ivars, templates,
+                                      sky_units, fallback_derivatives,
+                                      fallback_derivatives_half_step, *,
+                                      band_order, grid_id, external_variances):
+    """Fixed donor TOTAL-10e covariance operands and net subtraction derivative.
+
+    weights is a native_restoration_weights record. L columns follow retained
+    flattened C-order pixels; group means still use the FULL original grouped
+    support, not only donors. Each IVAR is inverse squared nMgy/pixel.
+    templates are native compact images per unit compact flux. sky_units are
+    positive nMgy/pixel per unit scaled sky parameter, ordered by band.
+    Each derivative mapping has shape (3,y,x) per band, for the convolved
+    diffuse intensity derivatives in log(I0),log(Re),log(n); caller supplies
+    the two finite-difference evaluations. Check the original integrated
+    derivative step agreement, not the physical validity of the derivative.
+
+    Output aperture rows interleave bands per cumulative aperture; group
+    columns interleave bands per target group then external groups by band.
+    Parameter columns are three log diffuse parameters per band, followed
+    by compact fluxes in band order, then scaled constant skies. B subtracts
+    the fitted sky/compact contribution to weighted observed light; H adds
+    the missing diffuse model. Pass B-H to the TOTAL-10b propagation core.
+    External mean variances and derivative provenance require independent
+    caller checks, including common native WCS and disjoint external support.
+    No new variance is assigned to reconstructed pixels.
+    """
+    from collections.abc import Mapping
+
+    bands = tuple(band_order)
+    if (not bands or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands))!=len(bands) or not isinstance(grid_id,str)
+            or not grid_id.strip() or not isinstance(weights,Mapping)
+            or weights.get("grid_id")!=grid_id
+            or weights.get("status")!=STATUS
+            or weights.get("science_adopted") is not False
+            or weights.get("covariance_calibrated") is not False):
+        raise ValueError("Explicit compatible restoration weights and band order required")
+    maps = (ivars,templates,fallback_derivatives,fallback_derivatives_half_step,external_variances)
+    if any(not isinstance(m,Mapping) or set(m)!=set(bands) for m in maps):
+        raise ValueError("Explicit per-band operand mappings required")
+    g,n = np.asarray(groups),np.asarray(counts)
+    if (g.ndim!=2 or g.dtype.kind!="i" or n.ndim!=1 or not n.size
+            or n.dtype.kind not in "iu" or np.any(n<=0)
+            or np.any(g< -1) or np.any(g>=len(n))):
+        raise ValueError("Invalid native group labels or counts")
+    grouped = g>=0
+    if not np.array_equal(np.bincount(g[grouped],minlength=len(n)),n):
+        raise ValueError("Native group count mismatch")
+    ids = np.asarray(weights["retained_flat_indices"])
+    L = np.asarray(weights["observed_weights"],float)
+    F = np.asarray(weights["fallback_masks"])
+    edges = np.asarray(weights["edges_arcsec"],float)
+    if (ids.ndim!=1 or ids.dtype.kind not in "iu" or np.any(ids<0)
+            or np.any(ids>=g.size) or not np.array_equal(ids,np.unique(ids))
+            or not grouped.ravel()[ids].all()
+            or edges.ndim!=1 or len(edges)<2 or edges[0]!=0
+            or not np.isfinite(edges).all() or np.any(np.diff(edges)<=0)
+            or L.shape!=(len(edges)-1,len(ids)) or not np.isfinite(L).all()
+            or np.any(L<0) or np.any(np.diff(L,axis=0)<0)
+            or F.shape!=(len(edges)-1,)+g.shape or F.dtype.kind!="b"):
+        raise ValueError("Invalid retained pixel weights or fallback masks")
+    keep = np.zeros(g.size,bool)
+    keep[ids] = True
+    keep = keep.reshape(g.shape)
+    if np.any(F&keep) or np.any(F[:-1]&~F[1:]):
+        raise ValueError("Fallback masks overlap retained pixels or are not cumulative")
+    donor = np.asarray(weights["donor_mask"])
+    fallback = np.asarray(weights["model_fallback_mask"])
+    if (donor.shape!=g.shape or donor.dtype.kind!="b"
+            or fallback.shape!=g.shape or fallback.dtype.kind!="b"
+            or np.any(donor&(keep|fallback)) or not np.array_equal(F[-1],fallback)):
+        raise ValueError("Inconsistent donor and model fallback census")
+    if (not np.allclose(L.sum(axis=1),weights["donor_weight_sum"],rtol=0,atol=1e-8)
+            or not np.allclose(np.sum(L**2,axis=1),weights["donor_weight_squared_sum"],rtol=1e-12,atol=1e-12)
+            or not np.isclose(L[-1].sum(),keep.sum()+donor.sum(),rtol=0,atol=1e-8)
+            or np.any(L[-1]<1)):
+        raise ValueError("Inconsistent restoration weight census")
+    nb,nt,nr = len(bands),len(n),len(L)
+    units = np.asarray(sky_units,float)
+    ext = [np.asarray(external_variances[b],float) for b in bands]
+    if (units.shape!=(nb,) or not np.isfinite(units).all() or np.any(units<=0)
+            or any(a.ndim!=1 or not np.isfinite(a).all() or np.any(a<=0) for a in ext)):
+        raise ValueError("Invalid scaled sky units or external variance")
+    ng = nb*nt+sum(len(a) for a in ext)
+    V = np.zeros((nr*nb,nr*nb))
+    W = np.zeros((nr*nb,ng))
+    M = np.zeros_like(W)
+    B = np.zeros((nr*nb,5*nb))
+    H,H2 = np.zeros_like(B),np.zeros_like(B)
+    gv = np.empty((nt,nb))
+    group_ids = g[keep]
+    for j,b in enumerate(bands):
+        iv = np.asarray(ivars[b])
+        template = np.asarray(templates[b],float)
+        dh = np.asarray(fallback_derivatives[b],float)
+        dh2 = np.asarray(fallback_derivatives_half_step[b],float)
+        if (iv.shape!=g.shape or iv.dtype.kind not in "fiu"
+                or not np.isfinite(iv[grouped]).all() or np.any(iv[grouped]<=0)
+                or template.shape!=g.shape or not np.isfinite(template[keep]).all()
+                or dh.shape!=(3,)+g.shape or dh2.shape!=dh.shape
+                or not np.isfinite(dh[:,fallback]).all() or not np.isfinite(dh2[:,fallback]).all()):
+            raise ValueError("Invalid native IVAR, compact template or fallback derivatives")
+        all_variance = 1./iv[grouped]
+        variance = 1./iv[keep]
+        if not np.isfinite(all_variance).all() or np.any(all_variance<=0):
+            raise ValueError("Invalid native reciprocal IVAR")
+        gv[:,j] = np.bincount(g[grouped],weights=all_variance,minlength=nt)/n**2
+        V[j::nb,j::nb] = (L*variance)@L.T
+        for i,w in enumerate(L):
+            k = nb*i+j
+            W[k,j:nb*nt:nb] = np.bincount(group_ids,weights=w*variance,minlength=nt)/n
+            M[k,j:nb*nt:nb] = np.bincount(group_ids,weights=w,minlength=nt)
+            B[k,3*nb+j] = w@template[keep]
+            B[k,4*nb+j] = w.sum()*units[j]
+            H[k,3*j:3*j+3] = [im[F[i]].sum() for im in dh]
+            H2[k,3*j:3*j+3] = [im[F[i]].sum() for im in dh2]
+    v = np.concatenate([gv.ravel(),*ext])
+    if not all(np.isfinite(a).all() for a in (V,W,M,B,H,H2,v)) or np.any(v<=0):
+        raise ValueError("Invalid restored covariance operands")
+    if not np.allclose(H,H2,rtol=1e-5,atol=1e-6):
+        raise ValueError("Integrated fallback derivative step disagreement")
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,band_order=bands,edges_arcsec=edges.copy(),
+                parameter_order=tuple((b,p) for b in bands for p in ("log_I0","log_Re","log_n"))
+                    +tuple((b,"compact_flux") for b in bands)+tuple((b,"scaled_sky") for b in bands),
+                target_group_counts=n.copy(),external_group_counts=tuple(len(a) for a in ext),
+                raw_white=V,raw_group_cross_white=W,raw_group_response=M,group_variance=v,
+                subtraction_jacobian=B,fallback_galaxy_jacobian=H,net_subtraction_jacobian=B-H,
+                max_derivative_step_change=float(np.max(np.abs(H-H2))))

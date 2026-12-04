@@ -267,3 +267,108 @@ def test_native_aperture_group_overlap_rejects_bad_census_and_ivar():
     with pytest.raises(ValueError,match="external"):
         native_aperture_group_overlap(r,keep,g,n,iv,[0,2,5],
                                        **dict(kw,external_variances={"g":[-1.]}))
+
+
+@pytest.mark.parametrize("dtype",[np.float32,np.float64])
+def test_native_restored_aperture_operands_pixel_oracle(dtype):
+    from lsbpipe.photometry.block_covariance import native_restored_aperture_operands
+    from lsbpipe.photometry.radial_models import native_restoration_weights
+    from lsbpipe.photometry.uncertainty_budget import conditional_aperture_correction_covariance
+    geom = np.zeros((7,7),bool)
+    geom[2:5,2:5] = True
+    keep = geom.copy()
+    keep[2,2:5] = False
+    ring = np.zeros(geom.shape,int)
+    ring[3:,3:] = 1
+    ref = np.full(geom.shape,-1,int)
+    ref[2,2:4] = 24  # Same outer retained donor used twice.
+    geo = dict(geom=geom,ring=ring,bins=np.zeros_like(ring),
+               octant=np.zeros_like(ring),reflection=ref)
+    weights = native_restoration_weights(geo,keep,"symmetry_then_model",
+                  edges_arcsec=[0,1,2],grid_id="synthetic",minimum_donors=1,
+                  minimum_coverage=.30,minimum_octants=1)
+    L,F = weights["observed_weights"],weights["fallback_masks"]
+    grouped = geom.copy()
+    grouped[2,4] = False  # Fallback pixel has no measured original IVAR.
+    y,x = np.indices(geom.shape)
+    groups = np.full(geom.shape,-1,int)
+    groups[grouped] = (x[grouped]>=3).astype(int)
+    counts = np.bincount(groups[grouped])
+    bands = ("r","g")
+    iv = dict(r=(1+x+y).astype(dtype),g=(2+2*x+y).astype(dtype))
+    for b in bands:
+        iv[b][~grouped] = 0
+    templates = dict(r=(x+y)/100.,g=(x+2*y)/100.)
+    dh = {b:np.stack([x*.03,y*.04,(x-y)*.01]) for b in bands}
+    units = [.01,.02]
+    kw = dict(band_order=bands,grid_id="synthetic",external_variances=dict(r=[.3],g=[.8]))
+    z = native_restored_aperture_operands(weights,groups,counts,iv,templates,units,dh,dh,**kw)
+    p = int(grouped.sum())
+    pixvar = np.concatenate([1./iv[b][grouped] for b in bands]+[np.array([.3,.8])])
+    raw = np.zeros((4,2*p+2))
+    D = np.zeros((6,2*p+2))
+    G = np.zeros((2*p+2,6))
+    pixel_sub = np.zeros((2*p+2,10))
+    missing_add = np.zeros((4,10))
+    for j,b in enumerate(bands):
+        sl = slice(j*p,(j+1)*p)
+        block = np.zeros((2,p))
+        block[:,keep[grouped]] = L
+        raw[j::2,sl] = block
+        for k,n in enumerate(counts):
+            mask = groups[grouped]==k
+            D[2*k+j,sl] = mask/n
+            G[sl,2*k+j] = mask
+        pixel_sub[sl,6+j] = templates[b][grouped]
+        pixel_sub[sl,8+j] = units[j]
+        for i,m in enumerate(F):
+            missing_add[2*i+j,3*j:3*j+3] = dh[b][:,m].sum(axis=1)
+    D[4:,2*p:] = np.eye(2)
+    G[2*p:,4:] = np.eye(2)
+    V = (raw*pixvar)@raw.T
+    W = (raw*pixvar)@D.T
+    v = np.diag((D*pixvar)@D.T)
+    for k,want in (("raw_white",V),("raw_group_cross_white",W),
+                   ("raw_group_response",raw@G),("group_variance",v),
+                   ("subtraction_jacobian",raw@pixel_sub),
+                   ("fallback_galaxy_jacobian",missing_add),
+                   ("net_subtraction_jacobian",raw@pixel_sub-missing_add)):
+        np.testing.assert_allclose(z[k],want,rtol=1e-12,atol=1e-12)
+    rng = np.random.default_rng(16)
+    A = rng.normal(size=(10,6))*.01
+    P = (raw@pixel_sub-missing_add)@A
+    R = raw-P@D
+    K = np.eye(6)*.02
+    cov = conditional_aperture_correction_covariance(z["raw_white"],z["raw_group_cross_white"],
+               z["group_variance"],A,z["net_subtraction_jacobian"],z["raw_group_response"],
+               coherent_hypotheses={"test":K})
+    expected = (R*pixvar)@R.T
+    np.testing.assert_allclose(cov["corrected_white"],expected,rtol=1e-12,atol=1e-12)
+    np.testing.assert_allclose(cov["coherent_hypotheses"]["test"],
+                                expected+(raw@G-P)@K@(raw@G-P).T,rtol=1e-12,atol=1e-12)
+    assert z["max_derivative_step_change"]==0
+    assert not z["science_adopted"] and not z["covariance_calibrated"]
+
+
+def test_native_restored_aperture_operands_invalid_fallback_and_derivatives():
+    from lsbpipe.photometry.block_covariance import native_restored_aperture_operands
+    from lsbpipe.photometry.radial_models import native_restoration_weights
+    geom = np.zeros((5,5),bool)
+    geom[2,1:4] = True
+    keep = geom.copy()
+    keep[2,1] = False
+    z = np.zeros(geom.shape,int)
+    geo = dict(geom=geom,ring=z,bins=z,octant=z,reflection=np.full_like(z,-1))
+    w = native_restoration_weights(geo,keep,"model",edges_arcsec=[0,1],grid_id="synthetic",
+                                  minimum_donors=1,minimum_coverage=.3,minimum_octants=1)
+    groups = np.where(geom,0,-1)
+    args = (groups,[3],{"g":np.ones_like(z)},{"g":np.zeros_like(z)},[1.])
+    dh = {"g":np.ones((3,)+geom.shape)}
+    kw = dict(band_order=("g",),grid_id="synthetic",external_variances={"g":[]})
+    with pytest.raises(ValueError,match="step disagreement"):
+        native_restored_aperture_operands(w,*args,dh,{"g":dh["g"]*2},**kw)
+    bad = dict(w,fallback_masks=np.array([geom]))
+    with pytest.raises(ValueError,match="overlap"):
+        native_restored_aperture_operands(bad,*args,dh,dh,**kw)
+    with pytest.raises(ValueError,match="count mismatch"):
+        native_restored_aperture_operands(w,groups,[2],*args[2:],dh,dh,**kw)
