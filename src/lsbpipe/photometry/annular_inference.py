@@ -227,3 +227,86 @@ def control_model_comparison(observed, nominal_model_flux, control_residuals,
             "control_provenance":control_provenance,"reference_support_id":reference_support_id,
             "calibrated_false_positive_rate":None,"exchangeability_verified":False,
             "kind":"RING_DOMAIN_CONTROL_STRESS_TEST"}
+
+
+def native_cumulative_aperture_response(reference_radius, model_radius, edges, psf, *,
+                                        radial_step_arcsec, grid_id, model_grid_id):
+    """Fixed native full-geometric aperture response for conditional TOTAL-10f.
+
+    Both radii are pixel-center angular maps on the same caller-reviewed WCS.
+    Reference radius defines disjoint geometric rings; model radius defines
+    the interpolated intrinsic intensity. Construct a sparse finite PSF
+    adjoint for ring means, radialize it, then accumulate pixel sums. No
+    data interpolation, no mask filling, no geometry or PSF optimization.
+    Require sufficient crop padding for every aperture pixel and a unit-sum
+    nonnegative odd kernel. The output maps nMgy/pixel to nMgy; it describes
+    a model aperture, not an observed integral or scientific adoption.
+    """
+    from scipy.ndimage import find_objects
+    from scipy.sparse import csr_matrix
+
+    r,rr,e = (np.asarray(v,float) for v in (reference_radius,model_radius,edges))
+    k = np.asarray(psf)
+    step = float(radial_step_arcsec)
+    if (not isinstance(grid_id,str) or not grid_id.strip() or grid_id!=model_grid_id
+            or r.ndim!=2 or min(r.shape)<3 or rr.shape!=r.shape
+            or not all(np.isfinite(v).all() for v in (r,rr,e))
+            or np.any(r<0) or np.any(rr<0) or e.ndim!=1 or len(e)<2
+            or e[0]!=0 or np.any(np.diff(e)<=0) or not np.isfinite(step) or step<=0):
+        raise ValueError("Invalid native aperture geometry, grid or radial step")
+    if (k.ndim!=2 or not k.size or any(v%2!=1 for v in k.shape)
+            or k.dtype.kind not in "fiu" or not np.isfinite(k).all()
+            or np.any(k<0) or not np.isclose(k.sum(),1.,rtol=1e-10,atol=1e-10)):
+        raise ValueError("Invalid native PSF kernel")
+    geom=r<e[-1]
+    if not geom.any():
+        raise ValueError("Empty geometric aperture")
+    ny,nx=r.shape
+    hy,hx=np.array(k.shape)//2
+    iy,ix=np.nonzero(geom)
+    if (iy.min()<max(1,hy) or ix.min()<max(1,hx)
+            or iy.max()>=ny-max(1,hy) or ix.max()>=nx-max(1,hx)):
+        raise ValueError("Geometric aperture lacks full PSF crop padding")
+    labels=np.full(r.shape,-1,int)
+    labels[geom]=np.searchsorted(e,r[geom],side="right")-1
+    counts=np.bincount(labels[geom],minlength=len(e)-1)
+    if np.any(counts<=0):
+        raise ValueError("Empty geometric ring")
+    indices,values,ptr=[],[],[0]
+    for j,sl in enumerate(find_objects(labels+1,max_label=len(counts))):
+        sy,sx=sl
+        ya,yb=sy.start,sy.stop
+        xa,xb=sx.start,sx.stop
+        ly,ry=max(0,ya-hy),min(ny,yb+hy)
+        lx,rx=max(0,xa-hx),min(nx,xb+hx)
+        a=np.zeros((ry-ly,rx-lx))
+        a[ya-ly:yb-ly,xa-lx:xb-lx]=labels[sl]==j
+        adj=fftconvolve(a,k[::-1,::-1],mode="same")
+        if adj.min()<-1e-10:
+            raise ValueError("Negative native adjoint")
+        adj=np.maximum(adj,0.)/counts[j]
+        np.testing.assert_allclose(adj.sum(),1.,rtol=1e-10,atol=1e-10)
+        y,x=np.nonzero(adj>0)
+        indices.append((y+ly)*nx+x+lx)
+        values.append(adj[y,x])
+        ptr.append(ptr[-1]+len(x))
+    pix,inv=np.unique(np.concatenate(indices),return_inverse=True)
+    A=csr_matrix((np.concatenate(values),inv,np.asarray(ptr)),shape=(len(counts),len(pix)))
+    np.testing.assert_allclose(np.asarray(A.sum(axis=1)).ravel(),1.,rtol=1e-10,atol=1e-10)
+    rad=rr.ravel()[pix]
+    # Preserve the frozen interpolation arithmetic and sparse multiplication.
+    nodes=np.arange(0,np.ceil(rad.max()/step)*step+step*1.004,step)
+    t=rad/step
+    lo=np.floor(t).astype(int)
+    alpha=t-lo
+    i=np.arange(len(rad))
+    P=csr_matrix((np.r_[1-alpha,alpha],(np.r_[i,i],np.r_[lo,lo+1])),
+                 shape=(len(rad),len(nodes)))
+    R=(A@P).toarray()
+    np.testing.assert_allclose(R.sum(axis=1),1.,rtol=1e-10,atol=1e-10)
+    C=np.cumsum(R*counts[:,None],axis=0)
+    np.testing.assert_allclose(C.sum(axis=1),np.cumsum(counts),rtol=1e-10,atol=1e-8)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,edges_arcsec=e.copy(),radial_nodes_arcsec=nodes,
+                geometric_ring_counts=counts,ring_mean_response=R,
+                cumulative_flux_response=C,kind="FULL_GEOMETRIC_MODEL_APERTURE")

@@ -448,3 +448,54 @@ def test_growth_gls_signed_inputs_and_covariance_veto():
         fit_conditional_growth_curve_gls(y,np.eye(16),[(nodes,R[::-1])]*2,**kw)
     with pytest.raises(ValueError,match="growth-curve inputs"):
         fit_conditional_growth_curve_gls(y,np.eye(16),[(nodes,R)]*2,**dict(kw,limit_arcsec=7.5))
+
+
+def test_native_cumulative_response_frozen_and_asymmetric_psf_oracle():
+    import ast
+    from pathlib import Path
+    from scipy.signal import fftconvolve
+    from lsbpipe.photometry.annular_inference import native_cumulative_aperture_response
+    root=Path(__file__).resolve().parents[1]/"scripts"
+    ns=dict(np=np,fftconvolve=fftconvolve,NS=8)
+    for file,names in (("benchmark_kdg61_annular.py",{"ellipse"}),
+                      ("benchmark_bk5n_joint_scene.py",{"native_geometry_adjoint","radialize_adjoint"})):
+        tree=ast.parse((root/file).read_text(encoding="utf-8"))
+        funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        assert {n.name for n in funcs}==names
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),file,"exec"),ns)
+    y,x=np.indices((45,49),dtype=float)
+    e,n=x-24.,y-22.
+    r=np.hypot(e,n/.8)
+    node=np.array([.37,-.29,.63,27.])
+    rr=ns["ellipse"](e,n,node)[0]
+    edges=np.array([0.,3.,7.,12.,16.])
+    k=np.array([[0.,.1,0.],[.2,.3,.1],[0.,.3,0.]])
+    geom=r<edges[-1]
+    labels=np.where(geom,np.searchsorted(edges,r,side="right")-1,-1)
+    counts=np.bincount(labels[geom],minlength=4)
+    nodes,R=ns["radialize_adjoint"](ns["native_geometry_adjoint"](labels,counts,k,e,n),node)
+    got=native_cumulative_aperture_response(r,rr,edges,k,radial_step_arcsec=.25,
+                                          grid_id="synthetic",model_grid_id="synthetic")
+    np.testing.assert_array_equal(got["radial_nodes_arcsec"],nodes)
+    np.testing.assert_array_equal(got["ring_mean_response"],R)
+    np.testing.assert_array_equal(got["geometric_ring_counts"],counts)
+    np.testing.assert_array_equal(got["cumulative_flux_response"],np.cumsum(R*counts[:,None],axis=0))
+    profile=sersic_intensity(nodes,.03,8.,1.2)-.0003
+    direct=fftconvolve(np.interp(rr,nodes,profile),k,mode="same")
+    np.testing.assert_allclose(got["cumulative_flux_response"]@profile,
+        [direct[r<a].sum() for a in edges[1:]],rtol=1e-10,atol=1e-10)
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+
+
+def test_native_cumulative_response_vetoes_padding_and_grid():
+    from lsbpipe.photometry.annular_inference import native_cumulative_aperture_response
+    y,x=np.indices((21,21),dtype=float)
+    r=np.hypot(x-10,y-10)
+    k=np.ones((5,5))/25
+    kw=dict(radial_step_arcsec=.25,grid_id="synthetic",model_grid_id="synthetic")
+    with pytest.raises(ValueError,match="padding"):
+        native_cumulative_aperture_response(r,r,[0,4,10],k,**kw)
+    with pytest.raises(ValueError,match="grid"):
+        native_cumulative_aperture_response(r,r,[0,4,8],k,**dict(kw,model_grid_id="other"))
+    with pytest.raises(ValueError,match="Empty geometric ring"):
+        native_cumulative_aperture_response(r,r,[0,.1,.2,8],k,**kw)
