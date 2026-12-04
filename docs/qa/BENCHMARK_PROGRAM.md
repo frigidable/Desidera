@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–i AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / CCD-F9j READY / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–j AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / F9j FORWARD HOLD / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -184,3 +184,6 @@ CCD-F9i executed: all 64 ring/cumulative common-area gates passed, q16 area spre
 
 
 CCD-F9j ready: frozen F9f star pixel-integrated circular Moffat and held-out finite growth, followed by fixed TOTAL10f native forward comparison on F9i q8 support. Idealized full-annulus feasibility suggests finite diffuse core differences are much smaller than observed discrepancies; actual native masked forward test pending. Checkpoint section 75. No science adoption, no additional sky/aperture tuning or next-object transfer.
+
+
+CCD-F9j executed: all 176 pixel fits converged, only 1/4 exposures passed frozen finite-growth prediction gate; both galaxy forward tests HOLD_STELLAR_CORE. Empirical nearest-eight growth predictions outperform circular pixel-fit Moffat; no validated 2D/physical PSF. Checkpoint section 76. Stop local core/sky/aperture tuning on these exposures; no gate relaxation, science adoption or next-object transfer. F11b and independent recovery/negative controls remain open.
