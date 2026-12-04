@@ -380,3 +380,34 @@ def test_geometry_gls_score_covariance_and_bound_veto():
     assert conditional_gls_score_response(*args,**dict(kw,interior_solution=False))["status"]=="BLOCKED_PARAMETER_BOUND"
     with pytest.raises(ValueError,match="GLS score design"):
         conditional_gls_score_response(*args[:-1],np.zeros(4),**kw)
+
+
+def test_recovery_score_replay_cache_and_site_signature():
+    import importlib.util
+    import sys
+    path=Path(__file__).resolve().parents[1]/"scripts"/"replay_recovery13_score_core.py"
+    spec=importlib.util.spec_from_file_location("recovery_score_replay_test",path)
+    mod=importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
+    calls=[]
+    def f(x,y):
+        calls.append(1)
+        return x+y
+    cached=mod.memoized_prediction(f)
+    x=np.array([1.,2.])
+    y=np.array([3.,4.])
+    first=cached(x,y)
+    first[:]=99.
+    np.testing.assert_array_equal(cached(x.copy(),y.copy()),[4.,6.])
+    assert len(calls)==1
+    np.testing.assert_array_equal(cached(x,y+1.),[5.,7.])
+    assert len(calls)==2
+    cases={"a":dict(status="DIAGNOSTIC_NOT_ADOPTED",training_sha256="hash"),
+           "b":dict(status="BLOCKED_FIT")}
+    assert mod.site_signature(cases)==mod.site_signature(dict(reversed(list(cases.items()))))
+    assert mod.CONFIG["f"]["calls"]==26 and mod.CONFIG["h"]["calls"]==195
+    assert len(mod.COMMON)==16 and len(mod.EXTRA)==2
