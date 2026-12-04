@@ -480,3 +480,94 @@ def native_scene_block_covariance(frames, records, halo_fits, *,
         result["external_validation"]=validate_far_background(frames,halo_fits,split,
             length_arcsec=length_arcsec,mix=mix,minimum_tiles=minimum_control_tiles,max_tiles=max_tiles)
     return result
+
+
+def native_aperture_group_overlap(radius, support, groups, counts, ivars, edges, *,
+                                  band_order, grid_id, external_variances):
+    """TOTAL-10b raw aperture/group overlap for disjoint native pixel groups.
+
+    All arrays must refer to a caller-verified common native grid and
+    fixed operation-specific support. Group labels -1 denote excluded
+    pixels; other labels are consecutive indices into counts. The aperture
+    support must be a subset of grouped pixels. Radii/edges are in arcsec,
+    IVAR in inverse squared nMgy/pixel; retained pixel fluxes are not used.
+
+    Rows of V,W,M interleave bands within each cumulative pixel-center
+    aperture. Columns of W,M and entries of v interleave bands within
+    target groups, followed by external groups in explicit band order.
+    External group variances are caller-provided, with independent white
+    noise and disjoint footprints from target and other external groups
+    as prerequisites; this function cannot verify those external masks.
+    W = Cov(raw aperture sum, group mean); M is the response of raw
+    aperture flux to a spatially constant offset per native group.
+    This is not a fractional aperture operator or a calibrated noise model.
+    """
+    from collections.abc import Mapping
+
+    r,e = np.asarray(radius,float),np.asarray(edges,float)
+    keep,g,n = map(np.asarray,(support,groups,counts))
+    bands = tuple(band_order)
+    if (not bands or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands)) != len(bands)
+            or not isinstance(grid_id,str) or not grid_id.strip()
+            or not isinstance(ivars,Mapping) or set(ivars) != set(bands)
+            or not isinstance(external_variances,Mapping)
+            or set(external_variances) != set(bands)):
+        raise ValueError("Explicit band order, mappings and grid identity required")
+    if (r.ndim != 2 or min(r.shape)<3 or not np.isfinite(r).all()
+            or np.any(r<0) or keep.shape != r.shape or keep.dtype.kind != "b"
+            or g.shape != r.shape or g.dtype.kind != "i"
+            or n.ndim != 1 or not n.size or n.dtype.kind not in "iu"
+            or np.any(n<=0) or np.any(g < -1) or np.any(g >= len(n))
+            or e.ndim != 1 or len(e)<2 or not np.isfinite(e).all()
+            or e[0]!=0 or np.any(np.diff(e)<=0)):
+        raise ValueError("Invalid aperture geometry, Boolean support or group labels")
+    grouped = g >= 0
+    domain = r < e[-1]
+    if np.any(keep & (~grouped | ~domain)):
+        raise ValueError("Aperture support outside grouped reference")
+    if np.any(domain[0]) or np.any(domain[-1]) or np.any(domain[:,0]) or np.any(domain[:,-1]):
+        raise ValueError("Geometric aperture touches crop boundary")
+    if not np.array_equal(np.bincount(g[grouped],minlength=len(n)),n):
+        raise ValueError("Native group count mismatch")
+    if np.any(np.bincount(np.searchsorted(e,r[domain],side="right")-1,
+                          minlength=len(e)-1)<=0):
+        raise ValueError("Empty geometric ring")
+    nb,nt,nr = len(bands),len(n),len(e)-1
+    ext = [np.asarray(external_variances[b],float) for b in bands]
+    if any(a.ndim!=1 or not np.isfinite(a).all() or np.any(a<=0) for a in ext):
+        raise ValueError("Invalid external formal variance")
+    ng = nb*nt + sum(len(a) for a in ext)
+    V = np.zeros((nr*nb,nr*nb))
+    W = np.zeros((nr*nb,ng))
+    M = np.zeros_like(W)
+    gv = np.empty((nt,nb))
+    for j,b in enumerate(bands):
+        iv = np.asarray(ivars[b])
+        if (iv.shape!=r.shape or iv.dtype.kind not in "fiu"
+                or not np.isfinite(iv[grouped]).all() or np.any(iv[grouped]<=0)):
+            raise ValueError("Invalid IVAR on grouped support")
+        # Retain frozen native reciprocal arithmetic, including float32.
+        variance = np.zeros(r.shape,dtype=float)
+        variance[grouped] = 1./iv[grouped]
+        if not np.isfinite(variance[grouped]).all() or np.any(variance[grouped]<=0):
+            raise ValueError("Invalid native reciprocal IVAR")
+        gv[:,j] = np.bincount(g[grouped],weights=variance[grouped],minlength=nt)/n**2
+        # Use disjoint ring sums for V, matching TOTAL-10a accumulation.
+        ring = np.searchsorted(e,r[keep],side="right")-1
+        cv = np.cumsum(np.bincount(ring,weights=variance[keep],minlength=nr))
+        V[j::nb,j::nb] = np.minimum.outer(cv,cv)
+        for i,limit in enumerate(e[1:]):
+            m = keep & (r<limit)
+            ids = g[m]
+            k = nb*i+j
+            W[k,j:nb*nt:nb] = np.bincount(ids,weights=variance[m],minlength=nt)/n
+            M[k,j:nb*nt:nb] = np.bincount(ids,minlength=nt)
+    v = np.concatenate([gv.ravel(),*ext])
+    if not all(np.isfinite(a).all() for a in (V,W,M,v)) or np.any(v<=0):
+        raise ValueError("Invalid aperture/group covariance operands")
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,band_order=bands,edges_arcsec=e.copy(),
+                target_group_counts=n.copy(),external_group_counts=tuple(len(a) for a in ext),
+                raw_white=V,raw_group_cross_white=W,raw_group_response=M,
+                group_variance=v)

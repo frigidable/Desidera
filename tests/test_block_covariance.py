@@ -186,3 +186,84 @@ def test_native_scene_block_covariance_pipeline(distributed):
     with pytest.raises(ValueError):
         native_scene_block_covariance(frames,[bad,records[1]],fits,
             length_arcsec=5,mix=.5,minimum_control_tiles=8,clip_sigma=3.)
+
+
+@pytest.mark.parametrize("dtype",[np.float32,np.float64])
+def test_native_aperture_group_overlap_pixel_oracle(dtype):
+    from lsbpipe.photometry.block_covariance import native_aperture_group_overlap
+    from lsbpipe.photometry.radial_models import observed_native_apertures
+    from lsbpipe.photometry.uncertainty_budget import conditional_aperture_correction_covariance
+    y,x = np.indices((13,15))
+    r = np.hypot(x-7,y-6)
+    grouped = r<5
+    keep = grouped & ((x+y)%3!=0)
+    labels = np.full(r.shape,-1,int)
+    labels[grouped] = (x[grouped]>=7).astype(int)
+    counts = np.bincount(labels[grouped])
+    edges = [0,2,4,5]
+    iv = dict(g=(2+x+y).astype(dtype),r=(3+2*x+y).astype(dtype))
+    for b in iv:
+        iv[b][~grouped] = 0
+    bands = ("r","g")
+    ext = dict(r=[.3,.4],g=[.8])
+    z = native_aperture_group_overlap(r,keep,labels,counts,iv,edges,
+             band_order=bands,grid_id="synthetic",external_variances=ext)
+    # Independent pixel space: native pixels of each band, then three
+    # external means (modeled as independent single-pixel observations).
+    p = int(grouped.sum())
+    L = np.zeros((6,2*p+3))
+    D = np.zeros((7,2*p+3))
+    H = np.zeros((2*p+3,7))
+    pixvar = np.concatenate([1./iv[b][grouped] for b in bands]+[np.array([.3,.4,.8])])
+    for j,b in enumerate(bands):
+        sl = slice(j*p,(j+1)*p)
+        for i,limit in enumerate(edges[1:]):
+            L[2*i+j,sl] = keep[grouped] & (r[grouped]<limit)
+        for k,n in enumerate(counts):
+            mask = labels[grouped]==k
+            D[2*k+j,sl] = mask/n
+            H[sl,2*k+j] = mask
+    D[4:,2*p:] = np.eye(3)
+    H[2*p:,4:] = np.eye(3)
+    V = (L*pixvar)@L.T
+    W = (L*pixvar)@D.T
+    v = np.diag((D*pixvar)@D.T)
+    np.testing.assert_allclose(z["raw_white"],V,atol=1e-12,rtol=1e-12)
+    np.testing.assert_allclose(z["raw_group_cross_white"],W,atol=1e-12,rtol=1e-12)
+    np.testing.assert_allclose(z["group_variance"],v,atol=1e-12,rtol=1e-12)
+    np.testing.assert_array_equal(z["raw_group_response"],L@H)
+    m = observed_native_apertures(r,keep,{b:np.ones_like(r) for b in bands},iv,edges,
+                 pixel_area_arcsec2=1.,band_order=bands,grid_id="synthetic")
+    for j,b in enumerate(bands):
+        np.testing.assert_array_equal(z["raw_white"][j::2,j::2],
+                                     m["formal_cumulative_covariance_nMgy2"][b])
+    rng = np.random.default_rng(2)
+    A,B = rng.normal(size=(2,7))*.01,rng.normal(size=(6,2))
+    out = conditional_aperture_correction_covariance(
+        z["raw_white"],z["raw_group_cross_white"],z["group_variance"],
+        A,B,z["raw_group_response"])
+    R = L-B@A@D
+    np.testing.assert_allclose(out["corrected_white"],(R*pixvar)@R.T,atol=1e-12,rtol=1e-12)
+    assert not z["science_adopted"] and not z["covariance_calibrated"]
+
+
+def test_native_aperture_group_overlap_rejects_bad_census_and_ivar():
+    from lsbpipe.photometry.block_covariance import native_aperture_group_overlap
+    y,x = np.indices((13,13))
+    r = np.hypot(x-6,y-6)
+    keep = r<5
+    g = np.where(keep,0,-1)
+    n = np.array([keep.sum()])
+    iv = dict(g=np.ones_like(r))
+    kw = dict(band_order=("g",),grid_id="synthetic",external_variances={"g":[]})
+    with pytest.raises(ValueError,match="count mismatch"):
+        native_aperture_group_overlap(r,keep,g,n+1,iv,[0,2,5],**kw)
+    bad = keep.copy()
+    bad[0,0] = True
+    with pytest.raises(ValueError,match="outside"):
+        native_aperture_group_overlap(r,bad,g,n,iv,[0,2,5],**kw)
+    with pytest.raises(ValueError,match="IVAR"):
+        native_aperture_group_overlap(r,keep,g,n,dict(g=np.zeros_like(r)),[0,2,5],**kw)
+    with pytest.raises(ValueError,match="external"):
+        native_aperture_group_overlap(r,keep,g,n,iv,[0,2,5],
+                                       **dict(kw,external_variances={"g":[-1.]}))
