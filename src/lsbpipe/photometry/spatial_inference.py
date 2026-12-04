@@ -300,3 +300,79 @@ def verify_spatial_partition(stratified, unpartitioned):
     return dict(status=STATUS, science_adopted=False, covariance_calibrated=False,
                 partition_closure=True, n_tiles=len(prior), n_strata=len(keys),
                 n_pixels=int(old_counts.sum()))
+
+
+def fit_retained_sersic_blocks(data, design, sigma, *, band_order, starts, bounds,
+                               f_scale, max_nfev, tolerance, boundary_margin):
+    """Conditional independent-band, multistart Sérsic fit (TOTAL-10d).
+
+    Unlike the joint-block P5.3 loss, each band has an independent
+    soft-L1 objective and optimizer. Data and sigma contain ONLY retained
+    native group means and their positive conditional scales (nMgy/pixel).
+    Each ordered design entry is (radial nodes in arcsec, PSF-convolved
+    mean-intensity response matrix). Parameters are I0, Re, n in physical
+    units. All starts and common bounds are explicit, with log-space
+    optimization and the frozen minimum-cost selection among starts.
+
+    The caller must enforce disjoint training/hidden support, recompute
+    group means, IVAR and responses after masking, and establish common
+    native grid and fixed geometry/PSF. This numerical fit cannot certify
+    those prerequisites. Blocked solutions are retained diagnostically.
+    No calibrated uncertainty, validation or adoption is implied.
+    """
+    d,s = np.asarray(data,float),np.asarray(sigma,float)
+    bands = tuple(band_order)
+    p = np.asarray(starts,float)
+    lower,upper = (np.asarray(v,float) for v in bounds)
+    if (not bands or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands))!=len(bands)):
+        raise ValueError("Unique explicit band order required")
+    nb = len(bands)
+    if (d.ndim!=2 or d.shape[1]!=nb or d.shape[0]<4
+            or s.shape!=d.shape or not np.isfinite(d).all()
+            or not np.isfinite(s).all() or np.any(s<=0) or len(design)!=nb):
+        raise ValueError("Invalid retained block inputs")
+    if (p.ndim!=2 or p.shape[1]!=3 or not len(p)
+            or lower.shape!=(3,) or upper.shape!=(3,)
+            or not all(np.isfinite(v).all() for v in (p,lower,upper))
+            or np.any(lower<=0) or np.any(p<=lower) or np.any(p>=upper)):
+        raise ValueError("Positive interior starts and ordered bounds required")
+    if (not np.isfinite(f_scale) or f_scale<=0
+            or type(max_nfev) is not int or max_nfev<1
+            or not np.isfinite(tolerance) or tolerance<=np.finfo(float).eps
+            or not np.isfinite(boundary_margin) or boundary_margin<0):
+        raise ValueError("Invalid fit settings")
+    checked = []
+    for nodes,response in design:
+        x,R = np.asarray(nodes,float),np.asarray(response,float)
+        if (x.ndim!=1 or len(x)<2 or not np.isfinite(x).all()
+                or x[0]<0 or np.any(np.diff(x)<=0)
+                or R.shape!=(len(d),len(x)) or not np.isfinite(R).all()
+                or np.any(R<0)
+                or not np.allclose(R.sum(axis=1),1.,rtol=1e-10,atol=1e-10)):
+            raise ValueError("Invalid retained radial response")
+        checked.append((x,R))
+    lo,hi = np.log(lower),np.log(upper)
+    parameters,details = [],[]
+    for j,(nodes,R) in enumerate(checked):
+        y,w = d[:,j],s[:,j]
+
+        def fun(z):
+            return (R@sersic_intensity(nodes,*np.exp(z))-y)/w
+
+        trials = [least_squares(fun,np.log(start),bounds=(lo,hi),loss="soft_l1",
+                        f_scale=f_scale,x_scale="jac",max_nfev=max_nfev,
+                        ftol=tolerance,xtol=tolerance,gtol=tolerance) for start in p]
+        f = min(trials,key=lambda v:v.cost)
+        J = f.jac/np.maximum(np.linalg.norm(f.jac,axis=0),1e-30)
+        rank = int(np.linalg.matrix_rank(J))
+        boundary = bool(np.any(f.active_mask) or
+                        np.any(np.minimum(f.x-lo,hi-f.x)<boundary_margin))
+        good = bool(f.success and rank==3 and not boundary)
+        parameters.append(np.exp(f.x))
+        details.append(dict(success=bool(f.success),rank=rank,boundary=boundary,usable=good,
+                    objective=float(2*f.cost),all_start_objectives=[float(2*v.cost) for v in trials]))
+    return dict(status=STATUS if all(v["usable"] for v in details) else "BLOCKED_TRAINING_FIT",
+                parameters=np.asarray(parameters),bands=details,band_order=bands,
+                method="separable_soft_l1",science_adopted=False,
+                covariance_calibrated=False,conditional_covariance=None)

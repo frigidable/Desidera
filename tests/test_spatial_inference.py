@@ -193,3 +193,68 @@ def test_block_input_vetoes_and_no_injection():
         build_spatial_blocks(rad,nodes,bad_mask,bg2,iv2,kernels,**settings)
     got = build_spatial_blocks(*args,**dict(settings,injected=None))
     np.testing.assert_array_equal(got["signal"],np.zeros_like(got["blank"]))
+
+
+def frozen_retained_fit():
+    path = Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    funcs = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="mask_recovery_fit"]
+    assert len(funcs)==1
+    ns = dict(np=np,least_squares=least_squares,sersic_intensity=sersic_intensity)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    return ns["mask_recovery_fit"]
+
+
+def retained_settings():
+    return dict(band_order=("g","r"),starts=[[.015,25.,.7],[.03,45.,1.2]],
+                bounds=([.0001,5.,.35],[2.,120.,4.]),f_scale=2.,
+                max_nfev=250,tolerance=1e-9,boundary_margin=1e-5)
+
+
+@pytest.mark.parametrize("contaminated",[False,True])
+def test_retained_sersic_fit_frozen_parity(contaminated):
+    from lsbpipe.photometry.spatial_inference import fit_retained_sersic_blocks
+    nodes = np.arange(0.,100.25,.25)
+    R = np.eye(len(nodes))[::8]
+    # Simulate exclusion by removing rows from BOTH design and data.
+    R = R[(np.arange(len(R))%4)!=1]
+    truth = np.array([[.018,24.,.8],[.032,28.,.9]])
+    design = [(nodes,R),(nodes,R)]
+    y = np.column_stack([R@sersic_intensity(nodes,*v) for v in truth])
+    s = np.full_like(y,.0005)
+    if contaminated:
+        y[4,0] = -.003
+        y[9,1] += .005
+    ref = frozen_retained_fit()(y,design,s)
+    got = fit_retained_sersic_blocks(y,design,s,**retained_settings())
+    assert got["status"]==ref["status"]
+    np.testing.assert_array_equal(got["parameters"],ref["parameters"])
+    for a,b in zip(got["bands"],ref["bands"]):
+        assert a==b
+    if not contaminated:
+        np.testing.assert_allclose(got["parameters"],truth,rtol=1e-5,atol=1e-8)
+    assert got["conditional_covariance"] is None
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+
+
+def test_retained_sersic_fit_independent_bands_and_vetoes():
+    from lsbpipe.photometry.spatial_inference import fit_retained_sersic_blocks
+    d,s,r,x,truth,_ = fixture_inputs()
+    design = [(x,r[0]),(x,r[1])]
+    kw = retained_settings()
+    got = fit_retained_sersic_blocks(d,design,s,**kw)
+    altered = d.copy()
+    altered[4,0] -= .02
+    alt = fit_retained_sersic_blocks(altered,design,s,**kw)
+    np.testing.assert_array_equal(alt["parameters"][1],got["parameters"][1])
+    assert alt["bands"][1]==got["bands"][1]
+    with pytest.raises(ValueError,match="block inputs"):
+        fit_retained_sersic_blocks(d,design,s*0,**kw)
+    with pytest.raises(ValueError,match="radial response"):
+        fit_retained_sersic_blocks(d,[(x,r[0]*.9),design[1]],s,**kw)
+    with pytest.raises(ValueError,match="starts"):
+        fit_retained_sersic_blocks(d,design,s,**dict(kw,starts=[[0.,25.,1.]]))
+    # A constant single-radius response has no identifiable 3-parameter fit.
+    R = np.repeat(r[0][:1],len(d),axis=0)
+    blocked = fit_retained_sersic_blocks(d,[(x,R),(x,R)],s,**kw)
+    assert blocked["status"]=="BLOCKED_TRAINING_FIT"
