@@ -118,3 +118,75 @@ def test_observed_native_aperture_vetoes_and_explicit_band_order():
         observed_native_apertures(radius,keep,images,ivars,[0,4,12],**kw)
     with pytest.raises(ValueError,match="retained"):
         observed_native_apertures(radius,keep,images,dict(ivars,r=np.zeros_like(radius)),[0,4,8],**kw)
+
+
+def _restoration_fixture():
+    y,x = np.indices((41,41))
+    x,y = x-20,y-20
+    r = np.hypot(x,y)
+    edges = np.array([0.,5.,10.,15.])
+    geom = r<edges[-1]
+    ref = np.arange(r.size).reshape(r.shape)[::-1,::-1].copy()
+    ref[~geom] = -1
+    geometry = dict(geom=geom,ring=np.searchsorted(edges,r,side="right")-1,
+        bins=np.floor(r/2.5).astype(int),
+        octant=np.minimum(7,np.floor(np.mod(np.arctan2(y,x),2*np.pi)/(np.pi/4)).astype(int)),
+        reflection=ref)
+    original = geom&~((x>3)&(y>0)&(y<4))
+    keep = original&~((x<0)&(y<0)&(x>-6)&(y>-6))
+    model = np.stack((.01+geometry["bins"]*.001,-.002+r*0),axis=-1)
+    corrected = model.copy()
+    corrected[~keep] = np.nan
+    kw = dict(edges_arcsec=edges,band_order=("g","r"),grid_id="synthetic",
+              bin_width_arcsec=2.5,minimum_donors=32,minimum_coverage=.30,minimum_octants=4)
+    return geometry,keep,original,corrected,model,kw
+
+
+def test_conditional_restoration_frozen_parity_signed_and_categories():
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.radial_models import conditional_mask_restoration
+    geo,keep,orig,corrected,model,kw = _restoration_fixture()
+    path = Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    funcs = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="restore_aperture"]
+    assert len(funcs)==1
+    ns = dict(np=np,TOTAL_EDGES=kw["edges_arcsec"],RESTORATION_BIN_ARCSEC=2.5)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    def sums(a):
+        return np.column_stack([np.bincount(geo["ring"][keep],weights=a[...,j][keep],minlength=3)
+                                for j in range(2)])
+    old = ns["restore_aperture"](geo,keep,orig,corrected,model,
+        dict(corrected_ring_flux_nMgy=sums(corrected),model_diffuse_ring_flux_nMgy=sums(model)))
+    before = corrected.copy()
+    got = conditional_mask_restoration(geo,keep,orig,corrected,model,**kw)
+    def compare(a,b):
+        if isinstance(b,dict):
+            for key in b:
+                compare(a[key],b[key])
+        else:
+            np.testing.assert_array_equal(a,b)
+    compare(got,old)
+    np.testing.assert_array_equal(corrected,before)
+    for result in got["methods"].values():
+        np.testing.assert_allclose(result["restored_cumulative_flux_nMgy"][-1],
+                                    model[geo["geom"]].sum(axis=0),atol=1e-10)
+        assert result["restored_cumulative_color_gr"][-1] is None
+    assert not got["science_adopted"] and not got["covariance_calibrated"]
+
+
+def test_conditional_restoration_no_donors_and_bad_indices():
+    from lsbpipe.photometry.radial_models import conditional_mask_restoration
+    geo,keep,orig,corrected,model,kw = _restoration_fixture()
+    result = conditional_mask_restoration(geo,np.zeros_like(keep),orig,corrected,model,**kw)
+    for method in result["methods"].values():
+        assert not method["pure_donor_complete"]
+        assert method["pure_donor_cumulative_flux_nMgy"]==[None]*3
+        assert np.all(method["donor_ring_counts"]==0)
+        np.testing.assert_array_equal(method["model_ring_counts"],result["geometric_ring_counts"])
+    bad = dict(geo,reflection=geo["reflection"].copy())
+    bad["reflection"][geo["geom"]] = geo["geom"].size
+    with pytest.raises(ValueError,match="indices"):
+        conditional_mask_restoration(bad,keep,orig,corrected,model,**kw)
+    with pytest.raises(ValueError,match="support"):
+        conditional_mask_restoration(geo,keep.astype(int),orig,corrected,model,**kw)

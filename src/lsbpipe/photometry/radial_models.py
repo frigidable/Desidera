@@ -287,3 +287,131 @@ def observed_native_apertures(radius, support, images, ivars, edges, *,
                 formal_ring_variance_nMgy2=variance,formal_cumulative_variance_nMgy2=cv,
                 formal_cumulative_covariance_nMgy2={
                     b:np.minimum.outer(cv[:,j],cv[:,j]) for j,b in enumerate(bands)})
+
+
+def conditional_mask_restoration(geometry, keep, original_use, corrected, model, *,
+                                 edges_arcsec, band_order, grid_id, bin_width_arcsec,
+                                 minimum_donors, minimum_coverage, minimum_octants):
+    """Fixed-geometry TOTAL-10c conditional integrated light alternatives.
+
+    Geometry maps geom, ring, bins, octant, reflection must be caller-reviewed
+    on the same native grid. Reflection contains flattened native indices
+    (or -1 for no match). Donor bins/octants and reflection geometry are
+    supplied, not independently established by this function. Images are
+    ordered (y,x,band), in signed nMgy/pixel. Exactly two bands are required
+    for the paired color diagnostic. No infill of input images, no IVAR
+    assignment, no uncertainty calibration, and no scientific adoption.
+    """
+    from collections.abc import Mapping
+
+    if not isinstance(geometry,Mapping):
+        raise ValueError("Explicit restoration geometry required")
+    geom,ring,bins,octant,ref = (np.asarray(geometry[key]) for key in
+                                    ("geom","ring","bins","octant","reflection"))
+    keep,original = np.asarray(keep),np.asarray(original_use)
+    corrected,model = np.asarray(corrected),np.asarray(model)
+    edges = np.asarray(edges_arcsec,float)
+    bands = tuple(band_order)
+    if (len(bands)!=2 or any(not isinstance(b,str) or not b for b in bands)
+            or len(set(bands))!=2 or not isinstance(grid_id,str) or not grid_id.strip()
+            or edges.ndim!=1 or len(edges)<2 or not np.isfinite(edges).all()
+            or edges[0]!=0 or np.any(np.diff(edges)<=0)
+            or not np.isfinite(bin_width_arcsec) or bin_width_arcsec<=0
+            or type(minimum_donors) is not int or minimum_donors<1
+            or not np.isfinite(minimum_coverage) or not 0<minimum_coverage<=1
+            or type(minimum_octants) is not int or not 1<=minimum_octants<=8):
+        raise ValueError("Invalid explicit restoration settings")
+    if (geom.ndim!=2 or min(geom.shape)<3 or geom.dtype.kind!="b" or not geom.any()
+            or any(a.shape!=geom.shape for a in (ring,bins,octant,ref,keep,original))
+            or keep.dtype.kind!="b" or original.dtype.kind!="b"
+            or any(a.dtype.kind!="i" for a in (ring,bins,octant,ref))
+            or corrected.shape!=geom.shape+(2,) or model.shape!=corrected.shape
+            or corrected.dtype.kind not in "fiu" or model.dtype.kind not in "fiu"
+            or np.any(keep&~original) or np.any(original&~geom)
+            or not np.isfinite(corrected[keep]).all() or not np.isfinite(model[geom]).all()):
+        raise ValueError("Invalid restoration support or signed inputs")
+    if np.any(geom[0]) or np.any(geom[-1]) or np.any(geom[:,0]) or np.any(geom[:,-1]):
+        raise ValueError("Restoration aperture touches crop boundary")
+    k = len(edges)-1
+    if (np.any(ring[geom]<0) or np.any(ring[geom]>=k)
+            or np.any(bins[geom]<0) or np.any(bins[geom]>=geom.size)
+            or np.any(octant[geom]<0) or np.any(octant[geom]>=8)
+            or np.any(ref[geom]<-1) or np.any(ref[geom]>=geom.size)):
+        raise ValueError("Invalid restoration map indices")
+    mapped = geom&(ref>=0)
+    if not geom.ravel()[ref[mapped]].all():
+        raise ValueError("Reflection outside geometric aperture")
+
+    def sums(values,mask):
+        return np.column_stack([np.bincount(ring[mask],weights=values[...,j][mask],
+                                             minlength=k) for j in range(2)])
+
+    def census(mask):
+        return np.bincount(ring[mask],minlength=k)
+
+    missing,invalid,catalogue = geom&~keep,geom&~original,original&~keep
+    observed = sums(corrected,keep)
+    np.testing.assert_array_equal(census(keep)+census(invalid)+census(catalogue),census(geom))
+    nb = int(bins[geom].max())+1
+    n_geom = np.bincount(bins[geom],minlength=nb)
+    n_donor = np.bincount(bins[keep],minlength=nb)
+    oc = np.bincount(8*bins[keep]+octant[keep],minlength=8*nb).reshape(nb,8)
+    coverage = np.divide(n_donor,n_geom,out=np.zeros(nb),where=n_geom>0)
+    good = ((n_donor>=minimum_donors)&(coverage>=minimum_coverage)
+            &((oc>0).sum(axis=1)>=minimum_octants))
+    means = np.column_stack([np.divide(
+        np.bincount(bins[keep],weights=corrected[...,j][keep],minlength=nb),
+        n_donor,out=np.zeros(nb),where=n_donor>0) for j in range(2)])
+    iso = np.zeros_like(keep)
+    iso[missing] = good[bins[missing]]
+    ip = np.zeros(geom.shape+(2,),dtype=float)
+    ip[iso] = means[bins[iso]]
+    sym = np.zeros_like(keep)
+    eligible = missing&(ref>=0)
+    sym[eligible] = keep.ravel()[ref[eligible]]
+    sp = np.zeros_like(ip)
+    sp[sym] = corrected.reshape(-1,2)[ref[sym]]
+    result = {}
+    for name,donor,values in (("model",np.zeros_like(keep),np.zeros_like(ip)),
+                              ("isophote_then_model",iso,ip),("symmetry_then_model",sym,sp)):
+        fallback = missing&~donor
+        nf,nd = census(fallback),census(donor)
+        np.testing.assert_array_equal(nf+nd,census(missing))
+        filled_data,filled_model = sums(values,donor),sums(model,fallback)
+        filled = filled_data+filled_model
+        restored = observed+filled
+        cum = np.cumsum(restored,axis=0)
+        if not np.isfinite(cum).all() or not np.isfinite(filled).all():
+            raise ValueError("Nonfinite restored light")
+        frac = np.divide(np.cumsum(filled,axis=0),cum,out=np.zeros_like(cum),where=cum!=0)
+        fractions = [[float(frac[i,j]) if cum[i,j]!=0 else None for j in range(2)] for i in range(k)]
+        mags = [[float(22.5-2.5*np.log10(x)) if x>0 else None for x in v] for v in cum]
+        colors = [float(-2.5*np.log10(v[0]/v[1])) if np.all(v>0) else None for v in cum]
+        pure = np.cumsum(observed+filled_data,axis=0)
+        pure_values = [[float(x) for x in pure[i]] if np.sum(nf[:i+1])==0 else None for i in range(k)]
+        categories = {}
+        for label,mask in (("original_excluded",invalid),("catalogue_excluded",catalogue)):
+            categories[label] = dict(donor_ring_counts=census(mask&donor),
+                model_ring_counts=census(mask&fallback),
+                donor_ring_flux_nMgy=sums(values,mask&donor),
+                model_ring_flux_nMgy=sums(model,mask&fallback))
+        np.testing.assert_allclose(sum(np.asarray(v["donor_ring_flux_nMgy"])+
+                        v["model_ring_flux_nMgy"] for v in categories.values()),filled,atol=1e-9,rtol=1e-10)
+        result[name] = dict(observed_ring_flux_nMgy=observed,donor_ring_counts=nd,model_ring_counts=nf,
+            donor_ring_flux_nMgy=filled_data,model_ring_flux_nMgy=filled_model,
+            restored_ring_flux_nMgy=restored,restored_cumulative_flux_nMgy=cum,
+            restored_cumulative_AB=mags,restored_cumulative_color_gr=colors,
+            signed_restored_light_fraction=fractions,pure_donor_cumulative_flux_nMgy=pure_values,
+            pure_donor_complete=bool(not fallback.any()),missing_categories=categories)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                masked_flux_reconstructed=False,kind="CONDITIONAL_INTEGRATED_LIGHT_ALTERNATIVES",
+                band_order=bands,grid_id=grid_id,edges_arcsec=edges.copy(),
+                minimum_donors=minimum_donors,minimum_coverage=minimum_coverage,
+                minimum_octants=minimum_octants,
+                geometric_ring_counts=census(geom),observed_ring_counts=census(keep),
+                original_excluded_ring_counts=census(invalid),catalogue_excluded_ring_counts=census(catalogue),
+                model_full_ring_flux_nMgy=sums(model,geom),
+                isophote_diagnostics=dict(bin_width_arcsec=bin_width_arcsec,
+                    geometric_count=n_geom,donor_count=n_donor,donor_octant_count=(oc>0).sum(axis=1),
+                    coverage=coverage,passed=good,donor_mean_nMgy_pix=means),
+                methods=result)
