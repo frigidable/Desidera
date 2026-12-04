@@ -310,3 +310,77 @@ def native_cumulative_aperture_response(reference_radius, model_radius, edges, p
                 grid_id=grid_id,edges_arcsec=e.copy(),radial_nodes_arcsec=nodes,
                 geometric_ring_counts=counts,ring_mean_response=R,
                 cumulative_flux_response=C,kind="FULL_GEOMETRIC_MODEL_APERTURE")
+
+def conditional_gls_score_response(forward,p,g,y,C,ps,gs,*,band_order,
+                                   interior_solution):
+    """RECOVERY-13h fixed-weight GLS score derivative in flux and geometry.
+
+    Six ordered log(total flux, Re, n) parameters, four geometry
+    coordinates (east,north,q,PA), signed interleaved cumulative fluxes.
+    C is the fixed aperture covariance in the same flux order. ps and gs
+    are explicit native parameter steps. Caller certifies an interior
+    solution, fixed support/weights and a matching native forward model.
+    The Hessian includes residual curvature; covariance-weight derivatives,
+    discrete switches and PSF/calibration uncertainty are not included.
+    """
+    p,g,y,C,ps,gs=map(lambda a:np.asarray(a,float),(p,g,y,C,ps,gs))
+    bands=tuple(band_order)
+    if (isinstance(band_order,str) or len(bands)!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=2 or type(interior_solution) is not bool
+            or p.shape!=(6,) or g.shape!=(4,) or y.ndim!=1 or len(y)<=6 or len(y)%2
+            or C.shape!=(len(y),len(y)) or ps.shape!=p.shape or gs.shape!=g.shape
+            or not all(np.isfinite(v).all() for v in (p,g,y,C,ps,gs))
+            or np.any(ps<=0) or np.any(gs<=0)
+            or np.any(p+ps*.5==p) or np.any(p-ps*.5==p)
+            or np.any(g+gs*.5==g) or np.any(g-gs*.5==g)):
+        raise ValueError("Invalid GLS score design")
+    metadata=dict(science_adopted=False,covariance_calibrated=False,
+                  independent_validation=False,band_order=bands)
+    if not interior_solution:
+        return dict(status="BLOCKED_PARAMETER_BOUND",**metadata)
+    _covariance(C,len(y))
+    try:
+        L=cholesky(C,lower=True)
+    except np.linalg.LinAlgError:
+        return dict(status="BLOCKED_COVARIANCE",**metadata)
+    original_forward=forward
+    def forward(p,g):
+        v=np.asarray(original_forward(p,g),float)
+        if v.shape!=y.shape or not np.isfinite(v).all():
+            raise ValueError("Invalid GLS prediction")
+        return v
+    def whiten(v):return solve_triangular(L,v,lower=True)
+    def score(p,g,h):
+        mu=forward(p,g)
+        J=np.column_stack([(forward(p+d,g)-forward(p-d,g))/(2*h[i])
+                           for i,d in enumerate(np.diag(h))])
+        Jw=whiten(J)
+        return Jw.T@whiten(mu-y),Jw
+    def calculate(h,k):
+        score0,Jw=score(p,g,h)
+        H=np.column_stack([(score(p+d,g,h)[0]-score(p-d,g,h)[0])/(2*h[i])
+                           for i,d in enumerate(np.diag(h))])
+        U=np.column_stack([(score(p,g+d,h)[0]-score(p,g-d,h)[0])/(2*k[i])
+                           for i,d in enumerate(np.diag(k))])
+        Q=solve_triangular(L.T,Jw,lower=False).T
+        return H,U,Q,score0
+    a=calculate(ps,gs);H,U,Q,score0=calculate(ps*.5,gs*.5)
+    if not all(np.isfinite(v).all() for v in (*a,H,U,Q,score0)):
+        raise ValueError("Nonfinite GLS derivatives")
+    scale=np.sqrt(np.maximum(abs(np.diag(H)),1e-30))
+    norm=H/scale[:,None]/scale[None,:];sym=(norm+norm.T)/2
+    eigen=np.linalg.eigvalsh(sym)
+    asym=float(np.linalg.norm(norm-norm.T)/max(np.linalg.norm(sym),1e-30))
+    rel=float(np.linalg.norm((a[0]-H)/scale[:,None]/scale[None,:])/max(np.linalg.norm(sym),1e-30))
+    urel=float(np.linalg.norm((a[1]-U)/scale[:,None])/max(np.linalg.norm(U/scale[:,None]),1e-30))
+    info=dict(**metadata,hessian_scaled_eigenvalues=eigen,hessian_asymmetry=asym,
+              hessian_step_change=rel,mixed_step_change=urel)
+    if eigen[0]<=0 or eigen[-1]/eigen[0]>1e10 or asym>1e-3 or rel>.02 or urel>.02:
+        return dict(status="BLOCKED_GLS_RESPONSE",**info)
+    H=(H+H.T)/2
+    stationarity=float(np.max(abs(np.linalg.solve(H,score0))))
+    info["max_abs_newton_step"]=stationarity
+    if stationarity>1e-3:return dict(status="BLOCKED_GLS_STATIONARITY",**info)
+    return dict(status="CONDITIONAL_GLS_RESPONSE",hessian=H,score_flux_response=Q,score_geometry_derivative=U,
+                flux_influence=np.linalg.solve(H,Q),geometry_influence=-np.linalg.solve(H,U),**info)

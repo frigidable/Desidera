@@ -258,3 +258,125 @@ def test_retained_sersic_fit_independent_bands_and_vetoes():
     R = np.repeat(r[0][:1],len(d),axis=0)
     blocked = fit_retained_sersic_blocks(d,[(x,R),(x,R)],s,**kw)
     assert blocked["status"]=="BLOCKED_TRAINING_FIT"
+
+
+def _frozen_score_operators():
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_robust_scale.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    names={"recovery13f_score_response","recovery13h_gls_response"}
+    funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name in names]
+    assert {v.name for v in funcs}==names
+    ns=dict(np=np)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    return ns
+
+
+@pytest.mark.parametrize("nonlinear",[False,True])
+def test_profiled_score_frozen_and_perturbed_refit(nonlinear):
+    from lsbpipe.photometry.spatial_inference import conditional_profiled_score_response
+    rng=np.random.default_rng(1306)
+    X=rng.normal(size=(48,14));z=rng.normal(size=14);sig=rng.uniform(.5,2.,48)
+    lin=np.zeros_like(X);lin[:,6:10]=X[:,6:10]
+    N=rng.normal(size=48)*.3
+    profile=np.zeros(16,bool)
+    if nonlinear:
+        profile[::3]=True
+        def predict(t):
+            return X@t+N*t[0]**2
+        y=predict(z)+rng.normal(size=48)*.25
+    else:
+        def predict(t):
+            return X@t
+        y=predict(z)
+    def residual(t,obs):
+        r=(predict(t)-obs)/sig
+        rt=r[:32].reshape(16,2).copy()
+        rt[profile]=np.maximum(rt[profile],0.)
+        h=np.sqrt(1.+np.sum(rt**2,axis=1)/4.)
+        return np.r_[(rt*np.sqrt(2/(h+1))[:,None]).ravel(),
+                     r[32:]*np.sqrt(2/(np.hypot(1.,r[32:]/2)+1))]
+    def solve(obs,start):
+        f=least_squares(lambda t:residual(t,obs),start,ftol=1e-13,xtol=1e-13,gtol=1e-13)
+        assert f.success
+        return f.x
+    zz=solve(y,z) if nonlinear else z
+    steps=np.full(14,1e-5 if nonlinear else 1e-3)
+    args=(predict,zz,y,sig,profile,lin,steps)
+    ref=_frozen_score_operators()["recovery13f_score_response"](*args)
+    got=conditional_profiled_score_response(*args,band_order=("g","r"),interior_solution=True)
+    for k,v in ref.items():
+        np.testing.assert_array_equal(got[k],v,err_msg=k)
+    assert got["status"]=="CONDITIONAL_SCORE_RESPONSE"
+    assert not got["covariance_calibrated"]
+    if nonlinear:
+        dy=rng.normal(size=len(y));h=1e-3
+        fd=(solve(y+h*dy,zz)-solve(y-h*dy,zz))/(2*h)
+        np.testing.assert_allclose(got["influence"]@dy,fd,rtol=3e-3,atol=2e-5)
+    else:
+        oracle=np.linalg.solve((X/sig[:,None]).T@(X/sig[:,None]),(X/sig[:,None]**2).T)
+        np.testing.assert_allclose(got["influence"],oracle,rtol=1e-8,atol=1e-9)
+
+
+def test_profiled_score_active_switch_and_bound_veto():
+    from lsbpipe.photometry.spatial_inference import conditional_profiled_score_response
+    rng=np.random.default_rng(21)
+    X=rng.normal(size=(48,14));z=np.zeros(14);sig=np.ones(48)
+    lin=np.zeros_like(X);lin[:,6:10]=X[:,6:10]
+    profile=np.zeros(16,bool);profile[0]=True
+    args=(lambda t:X@t,z,X@z,sig,profile,lin,np.full(14,1e-4))
+    kw=dict(band_order=("g","r"),interior_solution=True)
+    got=conditional_profiled_score_response(*args,**kw)
+    assert got["status"]=="BLOCKED_SCORE_HESSIAN"
+    assert got["active_switch_count"]>0 and "influence" not in got
+    assert conditional_profiled_score_response(*args,**dict(kw,interior_solution=False))["status"]=="BLOCKED_PARAMETER_BOUND"
+    with pytest.raises(ValueError,match="score design"):
+        conditional_profiled_score_response(*args[:-1],np.zeros(14),**kw)
+
+
+@pytest.mark.parametrize("nonlinear",[False,True])
+def test_geometry_gls_score_frozen_and_perturbed_refit(nonlinear):
+    from lsbpipe.photometry.annular_inference import conditional_gls_score_response
+    rng=np.random.default_rng(1308)
+    X=rng.normal(size=(16,6));Z=rng.normal(size=(16,4));p=rng.normal(size=6);g=rng.normal(size=4)
+    V=rng.normal(size=(16,16));C=V@V.T+np.eye(16)
+    N=rng.normal(size=16)*.2
+    if nonlinear:
+        def fun(p,g):
+            return X@p+Z@g+N*p[0]*g[0]+.1*N*p[1]**2
+        y=fun(p,g)+rng.normal(size=16)*.1
+    else:
+        def fun(p,g):
+            return X@p+Z@g
+        y=fun(p,g)
+    L=np.linalg.cholesky(C)
+    def solve(y,g,start):
+        f=least_squares(lambda v:np.linalg.solve(L,fun(v,g)-y),start,ftol=1e-13,gtol=1e-13,xtol=1e-13)
+        assert f.success
+        return f.x
+    p=solve(y,g,p) if nonlinear else p
+    args=(fun,p,g,y,C,np.full(6,1e-4),np.full(4,1e-4))
+    ref=_frozen_score_operators()["recovery13h_gls_response"](*args)
+    got=conditional_gls_score_response(*args,band_order=("g","r"),interior_solution=True)
+    for k,v in ref.items():
+        np.testing.assert_array_equal(got[k],v,err_msg=k)
+    assert got["status"]=="CONDITIONAL_GLS_RESPONSE"
+    assert not got["covariance_calibrated"]
+    if nonlinear:
+        dy=rng.normal(size=16);dg=rng.normal(size=4);step=1e-3
+        fd=(solve(y+step*dy,g+step*dg,p)-solve(y-step*dy,g-step*dg,p))/(2*step)
+        np.testing.assert_allclose(got["flux_influence"]@dy+got["geometry_influence"]@dg,fd,rtol=.003,atol=2e-5)
+    else:
+        oracle=np.linalg.solve(X.T@np.linalg.solve(C,X),X.T@np.linalg.inv(C))
+        np.testing.assert_allclose(got["flux_influence"],oracle,rtol=1e-8,atol=1e-9)
+        np.testing.assert_allclose(got["geometry_influence"],-oracle@Z,rtol=1e-8,atol=1e-9)
+
+
+def test_geometry_gls_score_covariance_and_bound_veto():
+    from lsbpipe.photometry.annular_inference import conditional_gls_score_response
+    args=(lambda p,g:np.zeros(16),np.zeros(6),np.zeros(4),np.zeros(16),
+          np.zeros((16,16)),np.full(6,1e-4),np.full(4,1e-4))
+    kw=dict(band_order=("g","r"),interior_solution=True)
+    assert conditional_gls_score_response(*args,**kw)["status"]=="BLOCKED_COVARIANCE"
+    assert conditional_gls_score_response(*args,**dict(kw,interior_solution=False))["status"]=="BLOCKED_PARAMETER_BOUND"
+    with pytest.raises(ValueError,match="GLS score design"):
+        conditional_gls_score_response(*args[:-1],np.zeros(4),**kw)

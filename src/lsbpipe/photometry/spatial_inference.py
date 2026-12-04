@@ -376,3 +376,114 @@ def fit_retained_sersic_blocks(data, design, sigma, *, band_order, starts, bound
                 parameters=np.asarray(parameters),bands=details,band_order=bands,
                 method="separable_soft_l1",science_adopted=False,
                 covariance_calibrated=False,conditional_covariance=None)
+
+def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
+                                        band_order,interior_solution):
+    """RECOVERY-13f implicit derivative of the profiled joint soft-L1 score.
+
+    Parameter order is fixed: six log Sérsic parameters, two compact fluxes,
+    two scaled skies, east/north offsets, axis ratio, PA offset. Target data
+    are interleaved by band, then scalar external observations. Profile is
+    a Boolean target-row indicator: positive observed excess is profiled
+    away; only positive model-minus-data residuals remain active there.
+    Linear design has nonzero columns only for compact fluxes and skies.
+    The frozen soft-L1 scale is 2. Steps use the parameter's own units.
+    The caller must certify interior fit, fixed support, consistent band/
+    parameter order, correct prediction, and exact affine linear columns.
+    No refit, no derivative through changing support or calibrated errors.
+    """
+    z,y,sig,linear,steps=map(lambda a:np.asarray(a,float),(z,y,sig,linear,steps))
+    profile=np.asarray(profile)
+    bands=tuple(band_order)
+    if (isinstance(band_order,str) or len(bands)!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=2 or type(interior_solution) is not bool
+            or z.shape!=(14,) or y.ndim!=1 or len(y)<14 or sig.shape!=y.shape
+            or profile.ndim!=1 or profile.dtype.kind!="b" or not len(profile)
+            or 2*len(profile)>len(y) or linear.shape!=(len(y),14)
+            or steps.shape!=(14,) or not all(np.isfinite(v).all() for v in (z,y,sig,linear,steps))
+            or np.any(sig<=0) or np.any(steps<=0) or np.any(linear[:,np.r_[0:6,10:14]]!=0)
+            or np.any(z+steps*.5==z) or np.any(z-steps*.5==z)):
+        raise ValueError("Invalid profiled score design")
+    metadata=dict(science_adopted=False,covariance_calibrated=False,
+                  independent_validation=False,band_order=bands)
+    if not interior_solution:
+        return dict(status="BLOCKED_PARAMETER_BOUND",**metadata)
+    nt=len(profile);n=len(z)
+    original_predict=predict
+    def predict(t):
+        v=np.asarray(original_predict(t),float)
+        if v.shape!=y.shape or not np.isfinite(v).all():
+            raise ValueError("Invalid profiled prediction")
+        return v
+    nonlinear=(0,1,2,3,4,5,10,11,12,13)
+    mu=np.asarray(predict(z),float)
+    def active(v):
+        a=np.ones(len(y),bool)
+        a[:2*nt]=(~profile[:,None]|((v-y)[:2*nt].reshape(nt,2)>0)).ravel()
+        return a
+    act=active(mu)
+    r=np.where(act,(mu-y)/sig,0.)
+    rt=r[:2*nt].reshape(nt,2)
+    h=np.sqrt(1.+np.sum(rt**2,axis=1)/4.)
+    w=r.copy();w[:2*nt]=(rt/h[:,None]).ravel()
+    w[2*nt:]/=np.sqrt(1.+r[2*nt:]**2/4.)
+    Dt=np.eye(2)[None,:,:]/h[:,None,None]-rt[:,:,None]*rt[:,None,:]/(4*h[:,None,None]**3)
+    de=(1.+r[2*nt:]**2/4.)**(-1.5)
+    contraction=w*act/sig
+    def calculate(step):
+        J=linear.copy();curv=np.zeros((n,n));switches=0
+        plus={};minus={}
+        def evaluate(d):
+            nonlocal switches
+            v=predict(z+d)
+            switches+=int(np.sum(active(v)!=act))
+            return v-mu
+        for i in nonlinear:
+            d=np.zeros(n);d[i]=step[i]
+            plus[i]=evaluate(d);minus[i]=evaluate(-d)
+            J[:,i]=(plus[i]-minus[i])/(2*step[i])
+            curv[i,i]=contraction@(plus[i]+minus[i])/step[i]**2
+        for ii,i in enumerate(nonlinear):
+            for j in nonlinear[ii+1:]:
+                d=np.zeros(n);d[i]=step[i];d[j]=step[j]
+                u=evaluate(d)+evaluate(-d)
+                d[j]*=-1
+                v=evaluate(d)+evaluate(-d)
+                curv[i,j]=curv[j,i]=contraction@(u-v)/(4*step[i]*step[j])
+        # Linear compact/sky perturbations can also switch the profiled set.
+        for i in (6,7,8,9):
+            switches+=int(np.sum(active(mu+linear[:,i]*step[i])!=act)
+                          +np.sum(active(mu-linear[:,i]*step[i])!=act))
+        Js=J*act[:,None]/sig[:,None]
+        Q=np.empty((n,len(y)))
+        Q[:,:2*nt]=np.einsum("nik,nij->nkj",Js[:2*nt].reshape(nt,2,n),Dt).transpose(1,0,2).reshape(n,2*nt)
+        Q[:,2*nt:]=Js[2*nt:].T*de
+        Q*=act[None,:]/sig[None,:]
+        H=Q@J+curv
+        return H,Q,Js.T@w,J,switches
+    a=calculate(np.asarray(steps));b=calculate(np.asarray(steps)*.5)
+    H,Q,score,J,switches=b
+    if not all(np.isfinite(v).all() for v in (a[0],H,Q,score,J)):
+        raise ValueError("Nonfinite score derivatives")
+    scale=np.sqrt(np.maximum(abs(np.diag(H)),1e-30))
+    norm=H/scale[:,None]/scale[None,:];sym=(norm+norm.T)/2
+    eigen=np.linalg.eigvalsh(sym)
+    rel=float(np.linalg.norm((a[0]-H)/scale[:,None]/scale[None,:])/max(np.linalg.norm(sym),1e-30))
+    asym=float(np.linalg.norm(norm-norm.T)/max(np.linalg.norm(sym),1e-30))
+    info=dict(**metadata,hessian_scaled_eigenvalues=eigen,relative_hessian_step_change=rel,
+              relative_hessian_asymmetry=asym,active_switch_count=a[4]+switches,
+              active_target_rows=act[:2*nt].reshape(nt,2).sum(axis=0),
+              step=np.asarray(steps)*.5)
+    if eigen[0]<=0 or eigen[-1]/eigen[0]>1e10 or asym>1e-8 or rel>.02 or a[4]+switches:
+        return dict(status="BLOCKED_SCORE_HESSIAN",**info)
+    H=(H+H.T)/2
+    newton=np.linalg.solve(H,score)
+    # Dimensionless stationarity on natural parameter scales.
+    natural=np.array([1.]*6+[10.,10.,1.,1.,5.,5.,.1,15.])
+    info["max_scaled_newton_step"]=float(np.max(abs(newton/natural)))
+    if info["max_scaled_newton_step"]>1e-3:
+        return dict(status="BLOCKED_SCORE_STATIONARITY",**info)
+    A=np.linalg.solve(H,Q)
+    return dict(status="CONDITIONAL_SCORE_RESPONSE",influence=A,hessian=H,score_data_response=Q,
+                parameters_scaled=z,**info)
