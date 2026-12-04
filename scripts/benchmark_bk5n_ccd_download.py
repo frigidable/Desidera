@@ -1111,7 +1111,7 @@ def f9g_grid(w,win,shape,target,node,image,ivar,valid,cat,scale,*,capture=False)
                 row["profiles"][tag]=p
                 if tag.startswith("full:"):paired[key+":"+tag]=(keep,(image-bg*area)/area)
     out=dict(w=w,win=win,rho=rho,rad=rad,profiles=result,paired=paired)
-    if capture:out.update(raw_SB=image/area,area=area,east=e,north=n,target_masks=target_masks,sky_masks=sky_masks)
+    if capture:out.update(raw_SB=image/area,area=area,east=e,north=n,target_masks=target_masks,sky_masks=sky_masks,raw_image=image,ivar=ivar)
     return out
 
 
@@ -1237,6 +1237,72 @@ def f9h_pair(a,b,scale,baseline):
                 max_separation_arcsec=float(dist.max()),cases=cases)
 
 
+F9H_SHA="4eb19b963ea6932a417ddb34996e678197397cc28f8b0bc986544b2d58e57bf4"
+
+
+def f9i_inputs(grid,target):
+    """Crop around the entire target aperture with ample local WCS guard."""
+    import numpy as np
+    yy,xx=np.nonzero(grid["rad"]<=80.)
+    if not len(xx):raise ValueError("No aperture pixels")
+    shape=grid["rad"].shape
+    x0=max(0,int(xx.min())-8);x1=min(shape[1],int(xx.max())+9)
+    y0=max(0,int(yy.min())-8);y1=min(shape[0],int(yy.max())+9)
+    sl=np.s_[y0:y1,x0:x1]
+    ox=grid["win"][0]+x0;oy=grid["win"][1]+y0
+    w=grid["w"];ra0,dec0=target;factor=np.cos(np.deg2rad(dec0))*3600.
+    def forward(x,y):
+        ra,dec=w.all_pix2world(x+ox,y+oy,0)
+        return ((ra-ra0+180.)%360.-180.)*factor,(dec-dec0)*3600.
+    def inverse(e,n):
+        x,y=w.all_world2pix((ra0+e/factor)%360.,dec0+n/3600.,0)
+        return x-ox,y-oy
+    case=grid["profiles"]["cases"]["4.5:120.0"]
+    fit=case["sky"]["models"].get("full:plane")
+    if fit is None or fit["status"]!="CONDITIONAL_SKY":raise ValueError("No frozen plane")
+    c=fit["coefficients_SB"]
+    bg=c[0]+c[1]*grid["east"][sl]/100.+c[2]*grid["north"][sl]/100.
+    image=grid["raw_image"][sl]-bg*grid["area"][sl]
+    return dict(corrected=image,valid=grid["target_masks"][4.5][sl],
+                inverse_variance=grid["ivar"][sl],pixel_to_offsets=forward,offsets_to_pixel=inverse)
+
+
+def f9i_common(grids,target,node,scales):
+    import numpy as np
+    from lsbpipe.profiles import measure_common_native_apertures
+    inputs={name:f9i_inputs(grid,target) for name,grid in grids.items()}
+    cases={}
+    for n in (8,16):
+        z=measure_common_native_apertures(inputs,node,F9G_EDGES,subpixels=n,common_area_rtol=.01)
+        for name,entry in z["bands"].items():
+            if n==8:
+                p=grids[name]["profiles"]["cases"]["4.5:120.0"]["profiles"]["full:plane"]
+                for a,b in (("ring_flux_nMgy","signed_ring_flux_nMgy"),
+                            ("ring_area_arcsec2","retained_ring_area_arcsec2"),
+                            ("ring_white_covariance_nMgy2","white_ring_covariance_nMgy2")):
+                    np.testing.assert_allclose(entry["independent"][a],p[b],atol=1e-8,rtol=1e-8)
+            for rec in entry.values():
+                flux=rec["ring_flux_nMgy"];area=rec["ring_area_arcsec2"]
+                rec["signed_mean_ring_SB"]=[float(f/a) if a>0 else None for f,a in zip(flux,area)]
+                rec["hypothetical_scale"]=scales.get(name,1.)
+        cases[str(n)]=z
+    # Gate common-area agreement independently from quadrature convergence.
+    a,b=cases["8"],cases["16"]
+    convergence={}
+    for name in inputs:
+        r,s=a["bands"][name]["common"],b["bands"][name]["common"]
+        convergence[name]=dict(delta_ring_flux_nMgy=s["ring_flux_nMgy"]-r["ring_flux_nMgy"],
+              delta_ring_area_arcsec2=s["ring_area_arcsec2"]-r["ring_area_arcsec2"])
+    def plain(obj):
+        if isinstance(obj,np.ndarray):return obj.tolist()
+        if isinstance(obj,np.generic):return obj.item()
+        if isinstance(obj,dict):return {k:plain(v) for k,v in obj.items()}
+        if isinstance(obj,(tuple,list)):return [plain(v) for v in obj]
+        return obj
+    return plain(dict(status="DIAGNOSTIC_NOT_ADOPTED",own_q8_replay_pass=True,
+                      cases=cases,convergence=convergence))
+
+
 def f9g_main():
     import io,zipfile
     import numpy as np
@@ -1247,6 +1313,7 @@ def f9g_main():
     from lsbpipe.photometry.native_fits import load_native_legacy_quartet
     p=argparse.ArgumentParser(description="CCD-F9g / F9h native galaxy annuli and differential sky")
     p.add_argument("--ccd-f9g-report",type=Path)
+    p.add_argument("--ccd-f9h-report",type=Path)
     for name in ("directory","ccd-f9f-report","ccd-f9e-report","ccd-f9d-report",
                  "download-report","scene-report","asymptotic-report"):
         p.add_argument("--"+name,type=Path,required=True)
@@ -1263,7 +1330,7 @@ def f9g_main():
         if hashlib.sha256(raw).hexdigest()!=sha:raise ValueError("Frozen "+key+" differs")
         with zipfile.ZipFile(io.BytesIO(raw)) as z:return json.loads(z.read(member))
     scene=read_zip("scene","scene-sky-report.json");total=read_zip("asymptotic","joint-scene.json")
-    previous=None
+    previous=None;common_parent=None
     if a.ccd_f9g_report is not None:
         previous=frozen(a.ccd_f9g_report,F9G_SHA)
         if (previous["stage"]!="CCD-F9g" or previous["git_commit"]!="7de3c38fe442a30aec66e4b9b4d80006647d37cb"
@@ -1272,6 +1339,16 @@ def f9g_main():
             or previous["parent_sha256"]!={k:v[1] for k,v in parents.items()}):raise ValueError("Unexpected F9g receipt")
         parents["ccd_f9g"]=(a.ccd_f9g_report,F9G_SHA)
         assert f9h_self_test()
+    if a.ccd_f9h_report is not None:
+        if previous is None:raise ValueError("F9i requires F9g and F9h")
+        common_parent=frozen(a.ccd_f9h_report,F9H_SHA)
+        if (common_parent["stage"]!="CCD-F9h" or common_parent["git_commit"]!="7b6d080f43818eb9fc95769f3a845a543b30d347"
+            or common_parent["git_dirty"] or not common_parent["originals_unchanged"] or not common_parent["f9g_replay_pass"] or not common_parent["self_test_pass"]
+            or any(common_parent[k] for k in ("science_adopted","calibration_adopted","psf_adopted","sky_adopted","independent_validation","psf_matched","restoration_applied","uncertainty_calibrated"))
+            or common_parent["parent_sha256"]!={k:v[1] for k,v in parents.items()}):raise ValueError("Unexpected F9h receipt")
+        for key in ("bands","geometry_node","edges_major_axis_arcsec","stellar_scale_sensitivity"):
+            f9h_replay(common_parent[key],previous[key],key)
+        parents["ccd_f9h"]=(a.ccd_f9h_report,F9H_SHA)
     old=data["ccd_f9f"];d=data["ccd_f9d"];pre={r["expnum"]:r for r in data["ccd_f9e"]["rows"]}
     if (old["git_commit"]!="d9bb043f3d132a5d7add27b3b5344b538db624b9"
         or old["git_dirty"] or old["science_adopted"] or old["calibration_adopted"]
@@ -1303,7 +1380,7 @@ def f9g_main():
         scales[pair["first"]]=1.;scales[pair["second"]]=10.**(.4*med)
         paired_scales[band]=dict(first=pair["first"],second=pair["second"],median_delta_mag8=med,
                                 hypothetical_second_scale=scales[pair["second"]],common_stars=len(pair["stars"]))
-    result={};differential={}
+    result={};differential={};common_support={}
     for band in ("g","r"):
         cat=scene["bands"][band]["near_or_large_sources"];candidate=total["candidate_source"]
         if not any(s["source_brick"]==candidate["source_brick"] and int(s["objid"])==int(candidate["objid"]) for s in cat):cat=cat+[candidate]
@@ -1327,15 +1404,19 @@ def f9g_main():
         cw=frame.wcs;cwin=f9g_window(cw,frame.shape,TARGET);x0,y0,x1,y1=cwin
         sl=np.s_[y0:y1,x0:x1];cshape=frame.shape
         ci=frame.image_nMgy[sl].copy();cv=frame.valid[sl].copy();ciw=frame.invvar_nMgy2[sl].copy();del frame
-        grids["coadd"]=f9g_grid(cw,cwin,cshape,TARGET,node,ci,ciw,cv,cat,1.)
+        grids["coadd"]=f9g_grid(cw,cwin,cshape,TARGET,node,ci,ciw,cv,cat,1.,capture=common_parent is not None)
         first,second=paired_scales[band]["first"],paired_scales[band]["second"]
         pairs={A+":"+B:f9g_pair(grids[A],grids[B],scales.get(A,1.),scales.get(B,1.))
                for A,B in ((first,second),(first,"coadd"),(second,"coadd"))}
         result[band]=dict(profiles={k:v["profiles"] for k,v in grids.items()},paired=pairs,catalogue_source_count=len(cat))
         if previous is not None:
             f9h_replay(result[band],previous["bands"][band],band)
-            differential[band]=f9h_pair(grids[first],grids[second],scales[second],pairs[first+":"+second])
-            print("CCD-F9h",band,"differential sky complete",flush=True)
+            if common_parent is None:
+                differential[band]=f9h_pair(grids[first],grids[second],scales[second],pairs[first+":"+second])
+                print("CCD-F9h",band,"differential sky complete",flush=True)
+            else:
+                common_support[band]=f9i_common(grids,TARGET,node,scales)
+                print("CCD-F9i",band,"common footprint complete",flush=True)
         del grids,ci,cv,ciw
         print("CCD-F9g",band,"comparison complete",flush=True)
     verify()
@@ -1355,6 +1436,12 @@ def f9g_main():
         out.update(stage="CCD-F9h",f9g_replay_pass=True,differential_sky=differential,
                    differential_policy="Native-native only, reciprocal centers <=0.2 arcsec. Both sky masks and both sky radial cuts. Midpoint angular coordinates, min of native pixel areas as sampling proxy, not exact common footprint; equal 20 arcsec cells >=100 arcsec2 proxy, >=12 and >=2 per quadrant. Fit signed B-A and stellar-scaled B-A separately on external sky only, constant/plane and quadrant omissions. Apply predicted difference to common target-center ring residuals; separate-sky baseline preserved. No absolute background gauge, PSF matching, corrected individual fluxes, uncertainty calibration or adoption. Sky differences can include residual sources or PSF wings.")
         prefix="ccd-f9h-90prime-differential-sky-"
+    if common_parent is not None:
+        out.update(stage="CCD-F9i",differential_sky=common_parent["differential_sky"],
+                   differential_policy=common_parent["differential_policy"],
+                   f9h_parent_verified=True,f9h_differential_recomputed=False,common_support=common_support,
+                   common_support_policy="All three same-band native/native/coadd grids intersect their valid native pixel squares in common angular coordinates using 8 and 16 midpoint samples per axis. Frozen F9g mask 4.5 and 120-210 full plane; no new sky optimization. Independent q8 flux, area and white covariance replay. Per-grid common area agreement gate 1 percent; quadrature differences retained separately. Conditional white covariance per grid only, no cross-image independence or coadd variance calibration. Native piecewise constant SB within pixel, no interpolation, PSF matching, infill, scale or science adoption.")
+        prefix="ccd-f9i-90prime-common-support-"
     dest=root/(prefix+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
     with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
     print("Report:",dest,flush=True)
@@ -1363,7 +1450,7 @@ def f9g_main():
 
 def main():
     import sys
-    if "--ccd-f9g-report" in sys.argv[1:] or "--ccd-f9f-report" in sys.argv[1:]:
+    if any(flag in sys.argv[1:] for flag in ("--ccd-f9h-report","--ccd-f9g-report","--ccd-f9f-report")):
         return f9g_main()
     if "--ccd-f9e-report" in sys.argv[1:]:
         return f9f_main()
