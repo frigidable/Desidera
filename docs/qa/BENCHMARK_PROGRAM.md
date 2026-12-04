@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–h AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / CCD-F9i READY / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–i AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -178,3 +178,6 @@ CCD-F9g executed: six native/coadd grids, 20/24 sky cases, 200 sky fits and prof
 
 
 CCD-F9h executed: 10/16 differential sky configurations, 100 fits, no consistent gain over separate planes, stellar scaling still worsens most paired ring comparisons. Stop additional local sky prescription search on same support. F9i ready: common native/native/coadd footprint, fixed prior sky and mask, 8/16 quadrature, checkpoint section 73. No science adoption; BK5N remains active.
+
+
+CCD-F9i executed: all 64 ring/cumulative common-area gates passed, q16 area spread <0.14%, common footprint reduces median native SB disagreement only 3.5/4.2% in g/r, outer r sign discrepancy persists. Finite stellar growth feasibility on 88 F9f measurements favors circular Moffat over Gaussian, empirical nearest-eight held-out growth prediction better than either. Checkpoint section 74. No additional aperture or sky tuning; next bounded task is pixel-integrated native per-exposure PSF validation and frozen forward comparison. No new driver ready; physical PSF and science gates remain HOLD, BK5N active.
