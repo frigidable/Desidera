@@ -834,3 +834,99 @@ def fit_conditional_growth_curve_gls(flux, covariance, response, *,
                     total_color_sd=float(np.sqrt(max(0.,color@Cm@color))))
     info.update(metadata)
     return info
+
+
+def recovery_flux_color_score(estimate, truth, *, band_order, max_abs_mag,
+                              max_abs_color):
+    """RECOVERY-13 paired two-band truth score in explicit band order.
+
+    Signed estimates are preserved. Magnitudes and color are undefined if
+    either estimated band flux is nonpositive. Both magnitude gates and
+    the ordered first-minus-second color gate must pass. Thresholds must
+    be fixed by the caller before inspecting truth scores. A passing case
+    is not evidence of independent validation or calibrated uncertainty.
+    """
+    bands=tuple(band_order)
+    est,true=np.asarray(estimate,float),np.asarray(truth,float)
+    if (isinstance(band_order,str) or len(bands)!=2 or len(set(bands))!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or est.shape!=(2,) or true.shape!=(2,)
+            or not np.isfinite(est).all() or not np.isfinite(true).all()
+            or np.any(true<=0) or not np.isfinite(max_abs_mag)
+            or not np.isfinite(max_abs_color) or max_abs_mag<=0 or max_abs_color<=0):
+        raise ValueError("Invalid paired recovery score inputs or thresholds")
+    ratio=est/true
+    if not np.isfinite(ratio).all():
+        raise ValueError("Nonfinite relative recovery error")
+    dm=-2.5*np.log10(ratio) if np.all(est>0) else None
+    if dm is not None and not np.isfinite(dm).all():
+        raise ValueError("Nonfinite recovery magnitude error")
+    color=float(dm[0]-dm[1]) if dm is not None else None
+    return dict(status=STATUS,science_adopted=False,independent_validation=False,
+                band_order=bands,max_abs_mag=float(max_abs_mag),
+                max_abs_color=float(max_abs_color),estimate_nMgy=est.copy(),
+                truth_nMgy=true.copy(),relative_error=ratio-1.,delta_mag=dm,
+                delta_color_gr=color,
+                flux_color_pass=bool(dm is not None and np.all(abs(dm)<=max_abs_mag)
+                                     and abs(color)<=max_abs_color))
+
+
+def recovery_error_decomposition(weights, fallback_masks, keep, truth, model,
+                                 background, sky, compact_residual,
+                                 true_cumulative, restored_cumulative, *,
+                                 band_order, grid_id):
+    """Exact fixed-estimator cumulative error partition (RECOVERY-13b).
+
+    All image planes are (y,x,band), nMgy/pixel. Columns of weights follow
+    C-order retained pixels; rows and disjoint-from-keep fallback masks
+    are cumulative aperture operators. Sky is a per-band constant or an
+    explicitly rendered image. Compact residual is true minus subtracted
+    compact light; background is the original signed field before sky
+    subtraction. True cumulative flux covers the full reference aperture,
+    not just retained pixels. Its independence and WCS/model provenance
+    are caller responsibilities. No variance attribution or calibration:
+    the signed error contributions can cancel and be statistically coupled.
+    """
+    bands=tuple(band_order)
+    L=np.asarray(weights,float)
+    F,m=np.asarray(fallback_masks),np.asarray(keep)
+    t,g,b,c=map(np.asarray,(truth,model,background,compact_residual))
+    s=np.asarray(sky)
+    true_cum,restored=map(lambda a:np.asarray(a,float),(true_cumulative,restored_cumulative))
+    if (isinstance(band_order,str) or not bands
+            or any(not isinstance(v,str) or not v.strip() for v in bands)
+            or len(set(bands))!=len(bands) or not isinstance(grid_id,str) or not grid_id.strip()
+            or m.ndim!=2 or m.dtype.kind!="b" or not m.size
+            or L.ndim!=2 or not len(L) or L.shape[1]!=int(m.sum())
+            or not np.isfinite(L).all() or np.any(L<0) or np.any(np.diff(L,axis=0)<0)
+            or F.shape!=(len(L),)+m.shape or F.dtype.kind!="b"
+            or np.any(F&m) or np.any(F[:-1]&~F[1:])):
+        raise ValueError("Invalid cumulative retained weights or fallback masks")
+    shape=m.shape+(len(bands),)
+    if (any(v.shape!=shape or v.dtype.kind not in "fiu" for v in (t,g,b,c))
+            or s.shape not in ((len(bands),),shape) or s.dtype.kind not in "fiu"
+            or true_cum.shape!=(len(L),len(bands)) or restored.shape!=true_cum.shape
+            or not np.isfinite(true_cum).all() or not np.isfinite(restored).all()):
+        raise ValueError("Invalid aligned recovery images or cumulative flux")
+    sb=np.broadcast_to(s,shape)
+    if (not all(np.isfinite(v[m]).all() for v in (t,b,c,sb))
+            or not all(np.isfinite(v[F[-1]]).all() for v in (t,g))):
+        raise ValueError("Nonfinite recovery input on contributing pixels")
+    # Keep frozen arithmetic, including native pixel dtype before summation.
+    raw=L@b[m]
+    sky_sub=-L@sb[m]
+    compact=L@c[m]
+    transfer=L@t[m]+np.array([t[a].sum(axis=0) for a in F])-true_cum
+    fallback=np.array([(g[a]-t[a]).sum(axis=0) for a in F])
+    reconstructed=raw+sky_sub+compact+transfer+fallback
+    error=restored-true_cum
+    if not all(np.isfinite(v).all() for v in (raw,sky_sub,compact,transfer,fallback,reconstructed,error)):
+        raise ValueError("Nonfinite recovery error contribution")
+    np.testing.assert_allclose(reconstructed,error,rtol=1e-10,atol=1e-8)
+    return dict(status=STATUS,science_adopted=False,independent_validation=False,
+                covariance_calibrated=False,grid_id=grid_id,band_order=bands,
+                raw_field_nMgy=raw,sky_subtraction_nMgy=sky_sub,
+                residual_field_nMgy=raw+sky_sub,compact_residual_nMgy=compact,
+                truth_donor_transfer_nMgy=transfer,fallback_model_bias_nMgy=fallback,
+                sum_nMgy=reconstructed,error_nMgy=error,
+                closure_max_nMgy=float(np.max(abs(reconstructed-error))))

@@ -499,3 +499,69 @@ def test_native_cumulative_response_vetoes_padding_and_grid():
         native_cumulative_aperture_response(r,r,[0,4,8],k,**dict(kw,model_grid_id="other"))
     with pytest.raises(ValueError,match="Empty geometric ring"):
         native_cumulative_aperture_response(r,r,[0,.1,.2,8],k,**kw)
+
+
+def _frozen_recovery13_metrics():
+    import ast
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_robust_scale.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    names={"recovery13_score","recovery13b_decompose"}
+    funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+    assert {n.name for n in funcs}==names
+    ns=dict(np=np)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    return ns
+
+
+@pytest.mark.parametrize("estimate,passed",[
+    ([100.,200.],True),
+    ([105.,190.],False),  # Both magnitudes pass, color fails.
+    ([-1.,200.],False),
+    ([0.,200.],False),
+])
+def test_recovery_flux_color_score_frozen_and_signed_gate(estimate,passed):
+    from lsbpipe.photometry.radial_models import recovery_flux_color_score
+    ref=_frozen_recovery13_metrics()["recovery13_score"](estimate,[100.,200.])
+    kw=dict(band_order=("g","r"),max_abs_mag=.10,max_abs_color=.05)
+    got=recovery_flux_color_score(estimate,[100.,200.],**kw)
+    for k,v in ref.items():
+        np.testing.assert_array_equal(got[k],v,err_msg=k)
+    assert got["flux_color_pass"] is passed
+    assert not got["science_adopted"] and not got["independent_validation"]
+    if min(estimate)<=0:
+        assert got["delta_mag"] is None and got["delta_color_gr"] is None
+    with pytest.raises(ValueError,match="Invalid paired"):
+        recovery_flux_color_score(estimate,[0.,200.],**kw)
+
+
+def test_recovery_error_decomposition_frozen_and_pixel_oracle():
+    from lsbpipe.photometry.radial_models import recovery_error_decomposition
+    keep=np.array([[True,False],[True,False]])
+    truth=np.array([[[1.,2.],[3.,5.]],[[7.,11.],[13.,17.]]])
+    model=truth+2.
+    background=np.ones_like(truth)*3.
+    sky=np.array([2.,4.])
+    compact=np.ones_like(truth)*.5
+    L=np.array([[2.,0.],[2.,1.]])
+    F=[np.zeros_like(keep),np.array([[False,False],[False,True]])]
+    true_cum=np.array([truth[0].sum(axis=0),truth.sum(axis=(0,1))])
+    restored=L@(truth+background-sky+compact)[keep]+np.array([model[m].sum(axis=0) for m in F])
+    args=(L,F,keep,truth,model,background,sky,compact,true_cum,restored)
+    ref=_frozen_recovery13_metrics()["recovery13b_decompose"](*args)
+    kw=dict(band_order=("g","r"),grid_id="synthetic")
+    got=recovery_error_decomposition(*args,**kw)
+    for k,v in ref.items():
+        np.testing.assert_array_equal(got[k],v,err_msg=k)
+    np.testing.assert_array_equal(got["truth_donor_transfer_nMgy"],[[-2.,-3.],[-2.,-3.]])
+    np.testing.assert_array_equal(got["fallback_model_bias_nMgy"],[[0.,0.],[2.,2.]])
+    np.testing.assert_array_equal(got["residual_field_nMgy"],[[2.,-2.],[3.,-3.]])
+    np.testing.assert_array_equal(got["compact_residual_nMgy"],[[1.,1.],[1.5,1.5]])
+    np.testing.assert_array_equal(got["sum_nMgy"],restored-true_cum)
+    assert not got["covariance_calibrated"] and not got["independent_validation"]
+    with pytest.raises(AssertionError):
+        recovery_error_decomposition(*args[:-1],restored+1.,**kw)
+    bad=list(F)
+    bad[1]=bad[1]|keep
+    with pytest.raises(ValueError,match="fallback"):
+        recovery_error_decomposition(L,bad,*args[2:],**kw)
