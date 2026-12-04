@@ -146,3 +146,29 @@ def test_native_total10c_upstream_audit_keeps_discrete_and_numeric_gates():
         module.audit_upstream({**new,"counts":[1.,3]},old,old)
     with pytest.raises(AssertionError):
         module.audit_upstream({**new,"compact_response":[1.,2]},old,old)
+
+
+def test_native_total10d_historical_audit_preserves_numeric_and_discrete_gates():
+    import sys
+    path = Path(__file__).resolve().parents[1]/"scripts"/"replay_total10d_native_core.py"
+    spec = importlib.util.spec_from_file_location("total10d_native_test",path)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    stats = dict(float_values=0,discrete_values=0,violations=0)
+    fields = {}
+    ref = dict(parameters=[1.,2.],status="DIAGNOSTIC_NOT_ADOPTED",count=2)
+    got = dict(parameters=np.array([1.+1e-12,2.+1e-6]),status=ref["status"],count=2)
+    module.audit_history(got,ref,"test",stats,fields)
+    assert stats==dict(float_values=2,discrete_values=2,violations=1)
+    assert fields["parameters"]["violations"]==1
+    assert fields["parameters"]["worst_path"]=="test/parameters/1"
+    with pytest.raises(AssertionError):
+        module.audit_history(dict(got,count=3),ref,"test",stats,fields)
+    with pytest.raises(ValueError):
+        module.audit_history(dict(got,parameters=[np.nan,2.]),ref,"test",stats,fields)
+    with pytest.raises(ValueError):
+        module.audit_history(dict(got,parameters=[1.]),ref,"test",stats,fields)
