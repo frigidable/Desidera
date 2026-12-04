@@ -190,3 +190,58 @@ def test_conditional_restoration_no_donors_and_bad_indices():
         conditional_mask_restoration(bad,keep,orig,corrected,model,**kw)
     with pytest.raises(ValueError,match="support"):
         conditional_mask_restoration(geo,keep.astype(int),orig,corrected,model,**kw)
+
+
+def test_native_restoration_geometry_frozen_parity_distinct_ellipses():
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.radial_models import native_restoration_geometry
+    scripts = Path(__file__).resolve().parents[1]/"scripts"
+    ns = dict(np=np,TOTAL_EDGES=np.array([0.,5.,10.,15.]),
+              RESTORATION_BIN_ARCSEC=2.5,NS=8)
+    for filename,name in (("benchmark_kdg61_annular.py","ellipse"),
+                          ("benchmark_bk5n_joint_scene.py","restoration_geometry")):
+        tree = ast.parse((scripts/filename).read_text(encoding="utf-8"))
+        funcs = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==name]
+        assert len(funcs)==1
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),filename,"exec"),ns)
+    y,x = np.indices((51,53),dtype=float)
+    e,n = x-26.,y-25.
+    # Mild non-affine chart and displaced elliptical donor center.
+    e = e+.0003*n*n
+    radius = np.hypot(e,n/.8)
+    node = EllipseNode(.37,-.29,.63,27.)
+    edges = ns["TOTAL_EDGES"]
+    old = ns["restoration_geometry"](radius,e,n,np.array([
+        node.east_arcsec,node.north_arcsec,node.q,node.pa_deg]),1.)
+    got = native_restoration_geometry(radius,e,n,node,edges,
+        pixel_area_arcsec2=1.,bin_width_arcsec=2.5,
+        reflection_max_pixel_fraction=.8,grid_id="synthetic")
+    for key in old:
+        np.testing.assert_array_equal(got[key],old[key],err_msg=key)
+    # Independent brute-force nearest-neighbor oracle on a small subset.
+    ids = np.flatnonzero(got["geom"])
+    xy = np.column_stack((e.ravel()[ids],n.ravel()[ids]))
+    center = np.array([node.east_arcsec,node.north_arcsec])
+    for i in ids[::23]:
+        dist = np.linalg.norm(xy-(2*center-[e.ravel()[i],n.ravel()[i]]),axis=1)
+        expected = ids[np.argmin(dist)] if dist.min()<=.8 else -1
+        assert got["reflection"].ravel()[i]==expected
+
+
+def test_native_restoration_geometry_vetoes_and_missing_reflections():
+    from lsbpipe.photometry.radial_models import native_restoration_geometry
+    y,x = np.indices((21,21),dtype=float)
+    e,n = x-10.,y-10.
+    r = np.hypot(e,n)
+    node = EllipseNode(.25,.25,1.,0.)
+    kw = dict(pixel_area_arcsec2=1.,bin_width_arcsec=2.5,
+              reflection_max_pixel_fraction=.1,grid_id="synthetic")
+    got = native_restoration_geometry(r,e,n,node,[0,4,8],**kw)
+    assert np.all(got["reflection"]==-1)
+    with pytest.raises(ValueError,match="boundary"):
+        native_restoration_geometry(r,e,n,node,[0,4,12],**kw)
+    with pytest.raises(ValueError,match="Duplicate"):
+        native_restoration_geometry(r,np.zeros_like(e),np.zeros_like(n),node,[0,4,8],**kw)
+    with pytest.raises(ValueError,match="EllipseNode"):
+        native_restoration_geometry(r,e,n,[0,0,1,0],[0,4,8],**kw)

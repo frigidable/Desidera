@@ -415,3 +415,70 @@ def conditional_mask_restoration(geometry, keep, original_use, corrected, model,
                     geometric_count=n_geom,donor_count=n_donor,donor_octant_count=(oc>0).sum(axis=1),
                     coverage=coverage,passed=good,donor_mean_nMgy_pix=means),
                 methods=result)
+
+
+def native_restoration_geometry(radius, east, north, node, edges_arcsec, *,
+                                pixel_area_arcsec2, bin_width_arcsec,
+                                reflection_max_pixel_fraction, grid_id):
+    """Fixed reference aperture and model-specific donor geometry (TOTAL-10c).
+
+    Radius defines the reference aperture, while node defines the constant
+    elliptical donor isophotes and reflection center. They need not describe
+    the same ellipse. East/north are pixel-center coordinates in a common
+    reviewed tangent plane (arcsec). The caller establishes the WCS identity
+    and complete aperture footprint; the grid label is not a WCS proof.
+
+    Reflection candidates are nearest pixel centers within the reference
+    aperture, subject to the supplied distance threshold times sqrt(area).
+    This is not interpolation, a one-to-one assignment, or a guarantee of
+    valid observed donors. Mask eligibility is evaluated separately.
+    """
+    from scipy.spatial import cKDTree
+
+    rad,e,n = (np.asarray(a,float) for a in (radius,east,north))
+    edges = np.asarray(edges_arcsec,float)
+    if not isinstance(node,EllipseNode):
+        raise ValueError("Explicit constant EllipseNode required")
+    area,width,fraction = map(float,(pixel_area_arcsec2,bin_width_arcsec,
+                                   reflection_max_pixel_fraction))
+    if (rad.ndim!=2 or min(rad.shape)<3 or e.shape!=rad.shape or n.shape!=rad.shape
+            or not all(np.isfinite(a).all() for a in (rad,e,n))
+            or np.any(rad<0) or edges.ndim!=1 or len(edges)<2
+            or not np.isfinite(edges).all() or edges[0]!=0 or np.any(np.diff(edges)<=0)
+            or not all(math.isfinite(a) and a>0 for a in (area,width,fraction))
+            or not isinstance(grid_id,str) or not grid_id.strip()):
+        raise ValueError("Invalid native restoration geometry or settings")
+    geom = rad<edges[-1]
+    if (not geom.any() or np.any(geom[0]) or np.any(geom[-1])
+            or np.any(geom[:,0]) or np.any(geom[:,-1])):
+        raise ValueError("Restoration aperture touches crop boundary or is empty")
+    x,y = e-node.east_arcsec,n-node.north_arcsec
+    p = np.deg2rad(node.pa_deg)
+    major = x*np.sin(p)+y*np.cos(p)
+    minor = (x*np.cos(p)-y*np.sin(p))/node.q
+    donor_radius = np.hypot(major,minor)
+    phi = np.mod(np.arctan2(y,x),2*np.pi)
+    octant = np.minimum(7,np.floor(phi/(np.pi/4.)).astype(int))
+    ix = np.flatnonzero(geom)
+    xy = np.column_stack((e.ravel()[ix],n.ravel()[ix]))
+    if len(np.unique(xy,axis=0))!=len(xy):
+        raise ValueError("Duplicate geometric pixel-center coordinates")
+    center = np.array([node.east_arcsec,node.north_arcsec])
+    threshold = fraction*np.sqrt(area)
+    if not math.isfinite(threshold):
+        raise ValueError("Invalid reflection threshold")
+    dist,nearest = cKDTree(xy).query(2*center-xy,k=1)
+    reflection = np.full(rad.size,-1,int)
+    ok = dist<=threshold
+    reflection[ix[ok]] = ix[nearest[ok]]
+    bin_float = np.floor(donor_radius/width)
+    if (not np.isfinite(bin_float).all()
+            or np.any(bin_float>=np.iinfo(np.intp).max)
+            or np.any(bin_float[geom]>=geom.size)):
+        raise ValueError("Unrepresentable donor bin census")
+    bins = bin_float.astype(int)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,edges_arcsec=edges.copy(),pixel_area_arcsec2=area,
+                bin_width_arcsec=width,reflection_max_pixel_fraction=fraction,
+                geom=geom,ring=np.searchsorted(edges,rad,side="right")-1,
+                bins=bins,octant=octant,reflection=reflection.reshape(rad.shape))
