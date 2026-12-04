@@ -974,8 +974,272 @@ def f9f_main():
     return 0
 
 
+F9F_SHA="18bdb749438312b4402f9e2b3664137bb09165fba287684093cbcf828ce35ccb"
+F9G_TOTAL_SHA="82e303ff375228c8e91a6bde8de4f5e17a6f17a9cb681ac8070b8b76ab50cd41"
+F9G_SCENE_SHA="425c258cb6ffb25b4260d56678d3e65260f274269bb36acf91b09a4bf6df5396"
+F9G_EDGES=(0.,5.,10.,20.,30.,40.,50.,60.,75.)
+
+
+def f9g_sky(image,area,keep,e,n):
+    import numpy as np
+    from scipy.optimize import least_squares
+    keys=np.column_stack((np.floor(e[keep]/20.),np.floor(n[keep]/20.))).astype(int)
+    if not len(keys):return dict(status="HOLD_SKY_COVERAGE",blocks=[],models={})
+    k,j=np.unique(keys,axis=0,return_inverse=True)
+    A=np.bincount(j,weights=area[keep])
+    y=np.bincount(j,weights=image[keep])/A
+    E=np.bincount(j,weights=e[keep]*area[keep])/A
+    N=np.bincount(j,weights=n[keep]*area[keep])/A
+    C=np.bincount(j);ok=A>=200.
+    k,A,y,E,N,C=[a[ok] for a in (k,A,y,E,N,C)]
+    q=(k[:,0]>=0).astype(int)+2*(k[:,1]>=0).astype(int)
+    counts=[int(np.count_nonzero(q==i)) for i in range(4)]
+    blocks=[dict(cell=a.tolist(),area_arcsec2=float(b),count=int(c),mean_SB=float(d),
+                 east=float(x),north=float(z),quadrant=int(v)) for a,b,c,d,x,z,v in zip(k,A,C,y,E,N,q)]
+    if len(y)<12 or min(counts)<2:
+        return dict(status="HOLD_SKY_COVERAGE",blocks=blocks,quadrant_counts=counts,models={})
+    models={}
+    for fold in ("full","0","1","2","3"):
+        train=np.ones(len(y),bool) if fold=="full" else q!=int(fold)
+        test=~train
+        for fam,m in (("constant",1),("plane",3)):
+            X=np.column_stack((np.ones(len(y)),E/100.,N/100.))[:,:m]
+            tag=fold+":"+fam
+            if train.sum()<8 or np.linalg.matrix_rank(X[train])!=m:
+                models[tag]=dict(status="HOLD_SKY_RANK");continue
+            med=float(np.median(y[train]));sd=max(1e-10,float(1.4826*np.median(abs(y[train]-med))))
+            f=least_squares(lambda p:X[train]@p-(y[train]-med)/sd,np.zeros(m),loss="soft_l1",f_scale=2.)
+            coef=f.x*sd;coef[0]+=med;r=y-X@coef
+            models[tag]=dict(status="CONDITIONAL_SKY" if f.success else "HOLD_SKY_FIT",
+                coefficients_SB=coef.tolist(),scale_SB=sd,n_train=int(train.sum()),n_test=int(test.sum()),
+                train_mae_SB=float(np.mean(abs(r[train]))),
+                test_mae_SB=float(np.mean(abs(r[test]))) if test.any() else None,
+                test_signed_mean_SB=float(np.mean(r[test])) if test.any() else None)
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED",blocks=blocks,quadrant_counts=counts,models=models)
+
+
+def f9g_ring(W,area,image,ivar,keep,bg):
+    import numpy as np
+    R=W[:,keep];A=R@area[keep]
+    F=R@(image[keep]-bg[keep]*area[keep]);C=(R/ivar[keep])@R.T
+    return dict(signed_ring_flux_nMgy=F.tolist(),retained_ring_area_arcsec2=A.tolist(),
+        mean_ring_SB_nMgy_arcsec2=[float(f/a) if a>0 else None for f,a in zip(F,A)],
+        white_ring_covariance_nMgy2=C.tolist(),signed_cumulative_flux_nMgy=np.cumsum(F).tolist())
+
+
+def f9g_self_test():
+    import numpy as np
+    p=f9g_ring(np.array([[1.,.5,0.],[0.,.5,1.]]),np.array([1.,2.,1.]),
+        np.array([1.,5.,999.]),np.array([4.,1.,0.]),np.array([True,True,False]),np.full(3,2.))
+    np.testing.assert_allclose(p["signed_ring_flux_nMgy"],[-.5,.5])
+    np.testing.assert_allclose(p["retained_ring_area_arcsec2"],[2.,1.])
+    np.testing.assert_allclose(p["white_ring_covariance_nMgy2"],[[.5,.25],[.25,.25]])
+    e,n=np.meshgrid(np.arange(-190.,191.),np.arange(-190.,191.))
+    y=4.+.02*e/100.-.03*n/100.;area=np.ones_like(y)
+    sky=f9g_sky(y,area,np.ones_like(y,bool),e,n)
+    for k,v in sky["models"].items():
+        if k.endswith(":plane"):np.testing.assert_allclose(v["coefficients_SB"],[4.,.02,-.03],atol=1e-8)
+    return True
+
+
+def f9g_window(w,shape,target):
+    import numpy as np
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    p=SkyCoord(*target,unit="deg")
+    r=p.directional_offset_by(np.arange(720)*u.deg/2,210*u.arcsec)
+    x,y=w.world_to_pixel(r);tx,ty=w.world_to_pixel(p)
+    if not np.isfinite([x,y]).all() or not np.isfinite([tx,ty]).all():raise ValueError("Nonfinite crop")
+    ny,nx=shape
+    return (max(0,int(np.floor(min(x.min(),tx)))-8),max(0,int(np.floor(min(y.min(),ty)))-8),
+            min(nx,int(np.ceil(max(x.max(),tx)))+9),min(ny,int(np.ceil(max(y.max(),ty)))+9))
+
+
+def f9g_grid(w,win,shape,target,node,image,ivar,valid,cat,scale):
+    import numpy as np
+    from lsbpipe.geometry import sky_fractional_aperture_weights
+    x0,y0,x1,y1=win;yy,xx=np.mgrid[y0:y1,x0:x1]
+    ra0,dec0=target
+    def offsets(x,y):
+        a,b=w.all_pix2world(x,y,0)
+        return ((a-ra0+180.)%360.-180.)*np.cos(np.deg2rad(dec0))*3600.,(b-dec0)*3600.
+    e,n=offsets(xx,yy);rho=np.hypot(e,n)
+    for edge,physical in ((rho[0],y0==0),(rho[-1],y1==shape[0]),(rho[:,0],x0==0),(rho[:,-1],x1==shape[1])):
+        if not physical and edge.min()<210.:raise ValueError("Artificial crop clips sky")
+    cy,cx=np.mgrid[y0:y1+1,x0:x1+1];ce,cn=offsets(cx-.5,cy-.5)
+    a,b,c,d=[(ce[s],cn[s]) for s in (np.s_[:-1,:-1],np.s_[:-1,1:],np.s_[1:,1:],np.s_[1:,:-1])]
+    def cross(u,v):return u[0]*v[1]-u[1]*v[0]
+    def delta(u,v):return u[0]-v[0],u[1]-v[1]
+    area=.5*abs(cross(delta(b,a),delta(c,a))+cross(delta(c,a),delta(d,a)))
+    if not np.isfinite(area).all() or np.any(area<=0):raise ValueError("Invalid area")
+    geo=sky_fractional_aperture_weights(xx,yy,e,n,node,F9G_EDGES,offsets,subpixels=(8,))
+    ids=geo["flat_indices"];W=np.diff(geo["weights"]["8"],axis=0,prepend=0.)
+    np.testing.assert_allclose(area.ravel()[ids],geo["pixel_area_arcsec2"],rtol=1e-8,atol=1e-10)
+    p=np.deg2rad(node[3]);de=e-node[0];dn=n-node[1]
+    rad=np.hypot(de*np.sin(p)+dn*np.cos(p),(de*np.cos(p)-dn*np.sin(p))/node[2])
+    if not (image.shape==ivar.shape==valid.shape==area.shape):raise ValueError("Grid shape differs")
+    valid=valid&np.isfinite(image)&np.isfinite(ivar)&(ivar>0)
+    geom=np.pi*node[2]*np.diff(np.array(F9G_EDGES)**2)
+    result=dict(window=list(win),pixel_area_range_arcsec2=[float(area.min()),float(area.max())],
+        geometric_ring_area_arcsec2=geom.tolist(),imaged_ring_area_arcsec2=(W@area.ravel()[ids]).tolist(),cases={})
+    paired={}
+    for guard in (4.5,9.):
+        veto=np.zeros(e.shape,bool);sky_veto=veto.copy()
+        for s in cat:
+            x=((s["ra_deg"]-ra0+180)%360-180)*np.cos(np.deg2rad(dec0))*3600.
+            y=(s["dec_deg"]-dec0)*3600.
+            r=max(guard,3.*max(0.,float(s["shape_r_arcsec"] or 0.)))
+            if np.hypot(x,y)>210.+r+1.:continue
+            m=(e-x)**2+(n-y)**2<r*r;sky_veto|=m
+            if not (s["source_brick"]=="1508p682" and int(s["objid"])==3540):veto|=m
+        keep=valid&~veto;v=keep.ravel()[ids]
+        for inner in (120.,150.):
+            key=str(guard)+":"+str(inner)
+            sk=valid&~sky_veto&(rho>=inner)&(rho<=210.)
+            fit=f9g_sky(image,area,sk,e,n);row=dict(sky_pixels=int(sk.sum()),sky=fit,profiles={})
+            result["cases"][key]=row
+            for tag,m in fit["models"].items():
+                if m["status"]!="CONDITIONAL_SKY":continue
+                c=m["coefficients_SB"];bg=np.full(e.shape,c[0])
+                if len(c)==3:bg+=c[1]*e/100.+c[2]*n/100.
+                p=f9g_ring(W,area.ravel()[ids],image.ravel()[ids],ivar.ravel()[ids],v,bg.ravel()[ids])
+                p["retained_fraction_of_geometric_ring"]=(np.array(p["retained_ring_area_arcsec2"])/geom).tolist()
+                p["hypothetical_scale"]=scale
+                p["scaled_signed_ring_flux_nMgy"]=(np.array(p["signed_ring_flux_nMgy"])*scale).tolist()
+                row["profiles"][tag]=p
+                if tag.startswith("full:"):paired[key+":"+tag]=(keep,(image-bg*area)/area)
+    return dict(w=w,win=win,rho=rho,rad=rad,profiles=result,paired=paired)
+
+
+def f9g_pair(a,b,sa,sb):
+    import numpy as np
+    from benchmark_bk5n_ccd_matched import pair_geometry
+    try:yy,xx,iy,ix,dist=pair_geometry(a["w"],b["w"],a["win"],b["win"],a["rho"],b["rho"])
+    except ValueError as exc:return dict(status="HOLD_PAIR_GEOMETRY",reason=str(exc),cases={})
+    out={}
+    for tag in sorted(set(a["paired"])&set(b["paired"])):
+        ma,fa=a["paired"][tag];mb,fb=b["paired"][tag]
+        good=ma[iy,ix]&mb[yy,xx];ra=a["rad"][iy,ix];rb=b["rad"][yy,xx]
+        va=fa[iy,ix];vb=fb[yy,xx];rings=[]
+        for lo,hi in zip(F9G_EDGES[:-1],F9G_EDGES[1:]):
+            m=good&(ra>=lo)&(ra<hi)&(rb>=lo)&(rb<hi)
+            n=int(m.sum());row=dict(lo_arcsec=lo,hi_arcsec=hi,pairs=n)
+            if n:
+                A=float(va[m].mean());B=float(vb[m].mean())
+                row.update(first_mean_SB=A,second_mean_SB=B,second_minus_first_SB=B-A,
+                           scaled_second_minus_first_SB=sb*B-sa*A,max_separation_arcsec=float(dist[m].max()))
+            rings.append(row)
+        out[tag]=rings
+    return dict(status="DIAGNOSTIC_NOT_ADOPTED" if out else "HOLD_NO_COMMON_SKY_CASE",cases=out)
+
+
+def f9g_main():
+    import io,zipfile
+    import numpy as np
+    from contextlib import ExitStack
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from benchmark_bk5n_ccd_lineage import TARGET,REGION
+    from lsbpipe.photometry.native_fits import load_native_legacy_quartet
+    p=argparse.ArgumentParser(description="CCD-F9g signed native and coadd galaxy annuli")
+    for name in ("directory","ccd-f9f-report","ccd-f9e-report","ccd-f9d-report",
+                 "download-report","scene-report","asymptotic-report"):
+        p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args();root=a.directory.resolve(strict=True);repo=Path(__file__).resolve().parent.parent
+    def git(*args):return subprocess.check_output(["git","-C",str(repo),*args],text=True).strip()
+    if git("status","--porcelain"):raise ValueError("Require clean checkout")
+    commit=git("rev-parse","HEAD")
+    parents={"ccd_f9f":(a.ccd_f9f_report,F9F_SHA),"ccd_f9e":(a.ccd_f9e_report,F9E_SHA),
+             "ccd_f9d":(a.ccd_f9d_report,F9D_SHA),"download":(a.download_report,DOWNLOAD_SHA),
+             "scene":(a.scene_report,F9G_SCENE_SHA),"asymptotic":(a.asymptotic_report,F9G_TOTAL_SHA)}
+    data={k:frozen(pth,sha) for k,(pth,sha) in parents.items() if k not in ("scene","asymptotic")}
+    def read_zip(key,member):
+        pth,sha=parents[key];raw=pth.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=sha:raise ValueError("Frozen "+key+" differs")
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:return json.loads(z.read(member))
+    scene=read_zip("scene","scene-sky-report.json");total=read_zip("asymptotic","joint-scene.json")
+    old=data["ccd_f9f"];d=data["ccd_f9d"];pre={r["expnum"]:r for r in data["ccd_f9e"]["rows"]}
+    if (old["git_commit"]!="d9bb043f3d132a5d7add27b3b5344b538db624b9"
+        or old["git_dirty"] or old["science_adopted"] or old["calibration_adopted"]
+        or not old["self_test_pass"] or not old["originals_unchanged"]
+        or old["parent_sha256"]!={"ccd_f9e":F9E_SHA,"ccd_f9d":F9D_SHA,"download":DOWNLOAD_SHA}
+        or not d["all_archive_bytes_verified"] or total["science_adopted"] or total["git_dirty"]
+        or not total["originals_unchanged"] or total["parent_sha256"]["scene"]!=F9G_SCENE_SHA
+        or total["parent_sha256"]["download"]!=DOWNLOAD_SHA or tuple(total["target"])!=TARGET):
+        raise ValueError("Unexpected frozen receipt")
+    node=total["total10f_fits"]["elliptical_dev:outer_profile:constant"]["geometry_node"]
+    if total["brick"]!="1508p682" or tuple(scene["target"])!=TARGET:raise ValueError("Field differs")
+    rr={(r["expnum"],r["role"]):r for r in d["results"]}
+    originals={v["relative_path"]:v for v in data["download"]["results"]}
+    if len(rr)!=12 or set(pre)!=set(F9C_PILOT) or len(originals)!=22:raise ValueError("Input census")
+    def verify():
+        for rel,v in originals.items():
+            f=root/rel
+            if f.is_symlink() or v["state"]!="DOWNLOADED" or f.stat().st_size!=v["size_bytes"] or digest(f)!=v["sha256"]:raise ValueError("Original differs: "+rel)
+        for v in rr.values():
+            path=root/v["relative_path"]
+            if path.is_symlink() or not v["md5_verified"] or digest(path)!=v["sha256"] or digest(path,"md5")!=v["expected_md5"]:raise ValueError("Pilot bytes differ")
+    verify();assert f9g_self_test()
+    scales={};paired_scales={}
+    for band in ("g","r"):
+        pair=old["pairs"][band]
+        if pair["status"]!="CONDITIONAL_PAIR_DIAGNOSTIC" or len(pair["stars"])<5:raise ValueError("Missing stellar pair diagnostic")
+        med=float(np.median([s["delta_mag_second_minus_first"][-1] for s in pair["stars"]]))
+        np.testing.assert_allclose(med,pair["statistics"][-1]["median"],atol=1e-12)
+        scales[pair["first"]]=1.;scales[pair["second"]]=10.**(.4*med)
+        paired_scales[band]=dict(first=pair["first"],second=pair["second"],median_delta_mag8=med,
+                                hypothetical_second_scale=scales[pair["second"]],common_stars=len(pair["stars"]))
+    result={}
+    for band in ("g","r"):
+        cat=scene["bands"][band]["near_or_large_sources"];candidate=total["candidate_source"]
+        if not any(s["source_brick"]==candidate["source_brick"] and int(s["objid"])==int(candidate["objid"]) for s in cat):cat=cat+[candidate]
+        grids={}
+        for exp,(b,ccd,hdu) in F9C_PILOT.items():
+            if b!=band:continue
+            with ExitStack() as stack:
+                arrays=[];headers=[];ws=[]
+                for role in ("ooi","oow","ood"):
+                    item=rr[exp,role];hdul=stack.enter_context(fits.open(root/item["relative_path"],mode="readonly",memmap=True))
+                    hdul.verify("exception");h=hdul[hdu];bok_header_identity(hdul[0].header,h.header,item)
+                    if tuple(h.shape)!=(4096,4032):raise ValueError("Pilot shape differs")
+                    w=WCS(h.header,relax=True).celestial;ws.append(w);headers.append(dict(w.to_header(relax=True)))
+                    if not arrays:win=f9g_window(w,h.shape,TARGET)
+                    x0,y0,x1,y1=win;arrays.append(np.array(h.section[y0:y1,x0:x1],copy=True))
+                if any(h!=headers[0] for h in headers[1:]):raise ValueError("Triplet WCS differs")
+            im,iv,v,_=bok_provisional_nanomaggies(*arrays,pre[exp]["ccdzpt"]);del arrays
+            grids[exp]=f9g_grid(ws[0],win,(4096,4032),TARGET,node,im,iv,v,cat,scales[exp])
+            print("CCD-F9g",exp,band,flush=True)
+        frame=load_native_legacy_quartet(root,release="dr11",region=REGION,brick=total["brick"],band=band)
+        cw=frame.wcs;cwin=f9g_window(cw,frame.shape,TARGET);x0,y0,x1,y1=cwin
+        sl=np.s_[y0:y1,x0:x1];cshape=frame.shape
+        ci=frame.image_nMgy[sl].copy();cv=frame.valid[sl].copy();ciw=frame.invvar_nMgy2[sl].copy();del frame
+        grids["coadd"]=f9g_grid(cw,cwin,cshape,TARGET,node,ci,ciw,cv,cat,1.)
+        first,second=paired_scales[band]["first"],paired_scales[band]["second"]
+        pairs={A+":"+B:f9g_pair(grids[A],grids[B],scales.get(A,1.),scales.get(B,1.))
+               for A,B in ((first,second),(first,"coadd"),(second,"coadd"))}
+        result[band]=dict(profiles={k:v["profiles"] for k,v in grids.items()},paired=pairs,catalogue_source_count=len(cat))
+        del grids,ci,cv,ciw
+        print("CCD-F9g",band,"comparison complete",flush=True)
+    verify()
+    for name,(pth,sha) in parents.items():
+        if digest(pth)!=sha:raise RuntimeError("Parent changed: "+name)
+    if git("status","--porcelain") or git("rev-parse","HEAD")!=commit:raise RuntimeError("Checkout changed")
+    out=dict(stage="CCD-F9g",git_commit=commit,git_dirty=False,science_adopted=False,
+        originals_unchanged=True,calibration_adopted=False,psf_adopted=False,independent_validation=False,
+        psf_matched=False,restoration_applied=False,sky_adopted=False,uncertainty_calibrated=False,
+        self_test_pass=True,parent_sha256={k:v[1] for k,v in parents.items()},
+        geometry_node=node,edges_major_axis_arcsec=F9G_EDGES,stellar_scale_sensitivity=paired_scales,bands=result,
+        policy="Fixed TOTAL-10f reference geometry; signed observed support, 8x8 fractional apertures, projected WCS corner areas. Same angular catalogue veto 4.5/9 arcsec minimum and 3 shape radii; inherited target-only exception 1508p682 objid3540; compact candidate vetoed. 20 arcsec angular sky cells >=200 arcsec2 in 120/150-210 annuli, >=12 and >=2/quadrant; robust constant/plane and quadrant omissions. Fixed-sky white covariance only. Reciprocal native centers same ring membership, not exact common footprints, PSF matching or independent photons. Original CCDZPT and hypothetical second-exposure stellar scaling separately. No infill, compact subtraction, galaxy fit, total flux adoption, z or new acquisition.")
+    dest=root/("ccd-f9g-90prime-galaxy-profiles-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    with dest.open("x",encoding="utf-8") as f:json.dump(out,f,indent=2,allow_nan=False)
+    print("Report:",dest,flush=True)
+    return 0
+
+
 def main():
     import sys
+    if "--ccd-f9f-report" in sys.argv[1:]:
+        return f9g_main()
     if "--ccd-f9e-report" in sys.argv[1:]:
         return f9f_main()
     if "--ccd-f9d-report" in sys.argv[1:]:
