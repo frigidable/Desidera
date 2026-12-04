@@ -18,7 +18,7 @@ only, not all other historical experiments on a galaxy.
 | ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
 |---|---|---:|---:|---|---|---|---|
 | DB01 | KDG 61 | 149.261250 | 68.591667 | development | M81 | regular | [COMPLETE_WITH_LIMITATIONS / SCIENCE HOLD](DB01_KDG61_FINAL_REPORT.md) |
-| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–f AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / CCD-F9g READY / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
+| DB02 | BK5N | 151.167917 | 68.255556 | development | M81 | regular | [ACTIVE / RECOVERY-13a–j, APERTURE-F6a/b, PSF-F3a, CCD-F9a–g AND BENCHMARK-F11a COMPLETE_WITH_LIMITATIONS / CCD-F9h READY / F11b PARTIAL / ACCURACY NOT PASSED / UNCERTAINTY, PHYSICAL PSF, z AND SCIENCE HOLD](DEVELOPMENT_CHECKPOINT_20261201.md) |
 | DB03 | DDO 44 | 113.547083 | 66.886111 | development | NGC2403 | tidal_stress | DEFERRED / NOT RUN |
 | DB04 | KDG 90 | 183.741250 | 36.218889 | development | NGC4214_region | regular | DEFERRED / NOT RUN |
 | DB05 | DDO 125 | 186.924583 | 43.499444 | development | CVn_field | outer_component | NOT RUN |
@@ -172,3 +172,6 @@ CCD-F9e executed: four native pilot exposures, all in-detector pixel centers wit
 
 
 CCD-F9f executed: 88 accepted stellar measurements, 14 g and 12 r paired stars, median 8 arcsec offsets +.0380/+.0696 mag. CCD-F9g masked signed native/coadd galaxy profiles and external sky sensitivity ready, checkpoint section 71. No PSF/calibration/sky or scientific adoption; no next-object transfer.
+
+
+CCD-F9g executed: six native/coadd grids, 20/24 sky cases, 200 sky fits and profiles; relative stellar scaling fails to improve 46/48 native paired ring cases at 10–75 arcsec. External differential sky F9h ready, checkpoint section 72. No adopted photometric calibration, PSF, sky, outer detection or total flux; BK5N remains active.
