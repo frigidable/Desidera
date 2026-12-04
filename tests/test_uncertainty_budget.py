@@ -32,3 +32,57 @@ def test_envelope_explicit_eligibility_and_signed_offsets():
         scenario_envelope([1], 1, [False])
     with pytest.raises(ValueError):
         scenario_envelope([1], 1, [1])
+
+
+def test_aperture_correction_covariance_total10b_oracle():
+    from lsbpipe.photometry.uncertainty_budget import conditional_aperture_correction_covariance
+    # Independent pixel-space oracle from the frozen TOTAL-10b self-test:
+    # overlapping cumulative apertures and disjoint fitted group means.
+    L = np.array([[1., 0., 0., 0.], [1., 1., 1., 0.]])
+    D = np.array([[.5, .5, 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]])
+    var = np.array([.5, .8, 1.2, .3])
+    V = (L * var) @ L.T
+    W = (L * var) @ D.T
+    v = np.diag((D * var) @ D.T)
+    A = np.array([[.4, .1, .5]])
+    B = np.array([[1.], [3.]])
+    M = np.array([[1., 0., 0.], [2., 1., 0.]])
+    K = np.array([[1., .2, .1], [.2, 1., .3], [.1, .3, 1.]])
+    got = conditional_aperture_correction_covariance(
+        V, W, v, A, B, M, coherent_hypotheses={"stress": K, "zero": np.zeros_like(K)})
+    exact = L - B @ A @ D
+    np.testing.assert_allclose(got["corrected_white"], (exact * var) @ exact.T, atol=1e-12)
+    np.testing.assert_allclose(got["coherent_hypotheses"]["stress"],
+        got["corrected_white"] + (M - B @ A) @ K @ (M - B @ A).T, atol=1e-12)
+    np.testing.assert_allclose(got["coherent_hypotheses"]["zero"], got["corrected_white"])
+    assert got["status"] == "DIAGNOSTIC_NOT_ADOPTED"
+    assert got["covariance_calibrated"] is False
+
+
+def test_aperture_correction_covariance_blocks_inconsistent_noise():
+    from lsbpipe.photometry.uncertainty_budget import conditional_aperture_correction_covariance
+    I = np.eye(2)
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        conditional_aperture_correction_covariance(I, 2 * I, np.ones(2), I, I, I)
+    with pytest.raises(ValueError, match="operands"):
+        conditional_aperture_correction_covariance(I, I, [-1., 1.], I, I, I)
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        conditional_aperture_correction_covariance(I, I, np.ones(2), I, I, I,
+            coherent_hypotheses={"invalid": [[1., 2.], [2., 1.]]})
+    got = conditional_aperture_correction_covariance(I, I, np.ones(2), I, I, I)
+    np.testing.assert_array_equal(got["corrected_white"], np.zeros((2, 2)))
+
+
+def test_aperture_correction_covariance_zero_variance_and_many_groups():
+    from lsbpipe.photometry.uncertainty_budget import conditional_aperture_correction_covariance
+    g = 20000
+    v = np.ones(g)
+    v[0] = 0.
+    w = np.zeros((2, g))
+    a = np.zeros((1, g))
+    b = np.ones((2, 1))
+    got = conditional_aperture_correction_covariance(np.eye(2), w, v, a, b, w)
+    np.testing.assert_array_equal(got["corrected_white"], np.eye(2))
+    w[0, 0] = .1
+    with pytest.raises(ValueError, match="zero-variance"):
+        conditional_aperture_correction_covariance(np.eye(2), w, v, a, b, w)
