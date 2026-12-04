@@ -1,4 +1,4 @@
-"""Native RECOVERY-13f/h score and 13i donor replay at immutable archived optima.
+"""Native RECOVERY-13f/h score, 13i donor and 13j local stress replay.
 
 Run one frozen mode at a time; original driver verifies native data and
 lineage. Compare extracted score operators exactly to frozen same-run
@@ -16,7 +16,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from lsbpipe.photometry.spatial_inference import conditional_profiled_score_response
+from lsbpipe.photometry.spatial_inference import (
+    conditional_profiled_score_response,conditional_profiled_local_refit)
 from lsbpipe.photometry.annular_inference import conditional_gls_score_response
 from lsbpipe.photometry.radial_models import (
     EllipseNode,native_restoration_geometry,native_restoration_weights,
@@ -47,7 +48,10 @@ CONFIG={
              statuses={"CONDITIONAL_GLS_RESPONSE":195}),
     "i":dict(archive="RECOVERY13I_SHA",parent="recovery13h-report",
              parent_key="recovery13h",record="restoration_covariance_stress",calls=600,
-             statuses={"DIAGNOSTIC_NOT_ADOPTED":600})
+             statuses={"DIAGNOSTIC_NOT_ADOPTED":600}),
+    "j":dict(archive="RECOVERY13J_SHA",parent="recovery13i-report",
+             parent_key="recovery13i",record="active_set_stress",calls=52,
+             statuses={"LOCAL_SOLVER_SUCCESS":52})
 }
 
 
@@ -87,7 +91,7 @@ def memoized_prediction(fn):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory",type=Path,required=True)
-    p.add_argument("--stage",choices=("f","h","i"),required=True)
+    p.add_argument("--stage",choices=("f","h","i","j"),required=True)
     p.add_argument("--receipt",type=Path,required=True)
     p.add_argument("--preflight-only",action="store_true")
     args=p.parse_args()
@@ -106,8 +110,10 @@ def main():
     stage=args.stage
     cfg=CONFIG[stage]
     required=COMMON if stage=="f" else {**COMMON,**EXTRA}
-    if stage=="i":
+    if stage in ("i","j"):
         required={**required,"recovery13h-report":"RECOVERY13H_SHA"}
+    if stage=="j":
+        required={**required,"recovery13i-report":"RECOVERY13I_SHA"}
     digests={k:getattr(driver,v) for k,v in required.items()}
     parents=resolve_parents(root,digests)
     digest=getattr(driver,cfg["archive"])
@@ -117,7 +123,7 @@ def main():
                     cfg["parent_key"]:digests[cfg["parent"]]}
             or not historical["recovery13"+stage+"_self_test_pass"]
             or historical["recovery13"+stage+"_attempts"]!=26
-            or historical["nonlinear_refits_performed"]):
+            or bool(historical["nonlinear_refits_performed"])!=(stage=="j")):
         raise ValueError("Historical response lineage or census mismatch")
     old_sites=site_index(parent)
     hist_sites=site_index(historical)
@@ -140,6 +146,8 @@ def main():
     old_h=driver.recovery13h_gls_response
     old_i=driver.recovery13i_switch
     old_scene=driver.recovery13i_scene
+    old_j=driver.recovery13j_refit
+    stress_counts=dict(scenes=0,trials=0,admitted=0,linear_comparisons=0)
     donor_counts=dict(geometry=0,weights=0,methods=0,perturbations=0,joint_cases=0,blocked_parent=0)
 
     def compare_score(got,ref):
@@ -227,9 +235,22 @@ def main():
                 donor_counts["joint_cases"]+=1
         return out
 
+    def refit_j(predict,z,y,sig,profile,lo,hi):
+        fn=memoized_prediction(predict)
+        operands=(fn,z,y,sig,profile,lo,hi)
+        ref=old_j(*operands)
+        got=conditional_profiled_local_refit(*operands,band_order=tuple(driver.FIT_BANDS))
+        for key in ref:
+            compare_tree(got[key],ref[key],"local_refit/"+str(counts["score_calls"])+"/"+key,
+                         same,exact=True)
+        status="LOCAL_SOLVER_SUCCESS" if got.success else "LOCAL_SOLVER_FAILED"
+        statuses[status]=statuses.get(status,0)+1
+        counts["score_calls"]+=1
+        return got
+
     def trials(*a,**kw):
         previous=kw.get("replay")
-        if previous is None or not kw.get("fit_cov") or bool(kw.get("geometry_gls"))!=(stage in ("h","i")) or bool(kw.get("restoration_cov"))!=(stage=="i"):
+        if previous is None or not kw.get("fit_cov") or bool(kw.get("geometry_gls"))!=(stage in ("h","i","j")) or bool(kw.get("restoration_cov"))!=(stage in ("i","j")) or bool(kw.get("active_stress"))!=(stage=="j"):
             raise RuntimeError("Unexpected native replay mode")
         sig=site_signature(previous)
         if sig not in old_sites or sig in seen:
@@ -246,8 +267,8 @@ def main():
                             np.any(fit["active_or_near_bounds"]) or fit["outer_re_arcsec"] is not None):
                             raise RuntimeError("Historical GLS is not an interior single-profile solution")
         # Patch only native scene calls, not the driver's synthetic tests.
-        attr={"f":"recovery13f_score_response","h":"recovery13h_gls_response","i":"recovery13i_scene"}[stage]
-        fn={"f":score_f,"h":score_h,"i":scene_i}[stage]
+        attr={"f":"recovery13f_score_response","h":"recovery13h_gls_response","i":"recovery13i_scene","j":"recovery13j_refit"}[stage]
+        fn={"f":score_f,"h":score_h,"i":scene_i,"j":refit_j}[stage]
         with patch.object(driver,attr,fn):
             result=old_trials(*a,**kw)
         if site_signature(result)!=sig:
@@ -259,6 +280,14 @@ def main():
                 counts["blocked_scene"]+=1
                 continue
             counts["eligible"]+=1
+            if stage=="j":
+                rec=row["active_set_stress"]
+                if rec["status"]!="CONDITIONAL_ACTIVE_SET_STRESS":
+                    raise RuntimeError("Historical local stress eligibility changed")
+                stress_counts["scenes"]+=1
+                stress_counts["trials"]+=len(rec["trials"])
+                stress_counts["admitted"]+=sum(v["status"]=="DIAGNOSTIC_NOT_ADOPTED" for v in rec["trials"])
+                stress_counts["linear_comparisons"]+=sum("linear_parameter_delta" in v for v in rec["trials"])
             path="/".join(map(str,(*site,label,cfg["record"])))
             # Historical discrete/schema differences are distinct HOLDs,
             # never passed off as complete numeric comparison.
@@ -281,6 +310,8 @@ def main():
     if stage=="i" and donor_counts!=dict(geometry=225,weights=675,methods=75,
                 perturbations=200,joint_cases=300,blocked_parent=1):
         raise RuntimeError("Incomplete donor operator census: "+str(donor_counts))
+    if stage=="j" and stress_counts!=dict(scenes=26,trials=52,admitted=52,linear_comparisons=50):
+        raise RuntimeError("Incomplete local stress census: "+str(stress_counts))
     for name,path in parents.items():
         if file_sha(path)!=digests[name]:
             raise RuntimeError("Parent changed: "+name)
@@ -291,12 +322,13 @@ def main():
         incomplete.append(dict(path="score_status_census",error="Historical response gate census differs"))
     hold=bool(incomplete or archive["violations"])
     print("RECOVERY13"+stage.upper()+"_CURRENT_SCORE_PARITY_PASS",
-          json.dumps(dict(counts=counts,statuses=statuses,same_run=same,donor_counts=donor_counts),allow_nan=False),flush=True)
+          json.dumps(dict(counts=counts,statuses=statuses,same_run=same,donor_counts=donor_counts,stress_counts=stress_counts),allow_nan=False),flush=True)
     print("RECOVERY13"+stage.upper()+("_SCORE_PARITY_HISTORICAL_HOLD" if hold else "_NATIVE_SCORE_PARITY_PASS"),
-          json.dumps(dict(counts=counts,statuses=statuses,archive=archive,fields=fields,donor_counts=donor_counts,
+          json.dumps(dict(counts=counts,statuses=statuses,archive=archive,fields=fields,donor_counts=donor_counts,stress_counts=stress_counts,
               historical_status="HOLD_INCOMPLETE" if incomplete else "HOLD_NUMERIC" if hold else "PASS",
               incomplete=incomplete,historical_sha256=digest,archived_optima_used=True,
-              science_refits_performed=False,science_adopted=False,covariance_calibrated=False,
+              science_refits_performed=False,local_stress_refits_performed=stage=="j",
+              science_adopted=False,covariance_calibrated=False,
               independent_validation=False),allow_nan=False),flush=True)
     return 2 if hold else 0
 

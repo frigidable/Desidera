@@ -411,3 +411,68 @@ def test_recovery_score_replay_cache_and_site_signature():
     assert mod.site_signature(cases)==mod.site_signature(dict(reversed(list(cases.items()))))
     assert mod.CONFIG["f"]["calls"]==26 and mod.CONFIG["h"]["calls"]==195
     assert len(mod.COMMON)==16 and len(mod.EXTRA)==2
+
+
+def _frozen_active_refit():
+    import sys
+    from types import ModuleType
+    from unittest.mock import patch
+    root=Path(__file__).resolve().parents[1]/"scripts"
+    ns=dict(np=np,least_squares=least_squares)
+    for file,names in (("benchmark_kdg61_spatial_injection.py",{"joint_transform"}),
+                      ("benchmark_bk5n_robust_scale.py",{"transformed","recovery13j_objective","recovery13j_refit"})):
+        tree=ast.parse((root/file).read_text(encoding="utf-8"))
+        funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name in names]
+        assert {v.name for v in funcs}==names
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),file,"exec"),ns)
+    stub=ModuleType("benchmark_kdg61_spatial_injection")
+    stub.joint_transform=ns["joint_transform"]
+    return ns,patch.dict(sys.modules,{"benchmark_kdg61_spatial_injection":stub})
+
+
+@pytest.mark.parametrize("sign",[-1.,1.])
+def test_profiled_local_refit_frozen_and_active_set(sign):
+    from lsbpipe.photometry.spatial_inference import (
+        conditional_profiled_residuals,conditional_profiled_local_refit)
+    pred=lambda z:np.repeat(z[0],4)
+    z=np.zeros(1);sig=np.ones(4);profile=np.array([True])
+    y=np.array([sign,0.,0.,0.])
+    lo=np.array([-5.]);hi=np.array([5.])
+    ns,patcher=_frozen_active_refit()
+    kw=dict(band_order=("g","r"))
+    with patcher:
+        ref=ns["recovery13j_refit"](pred,z,y,sig,profile,lo,hi)
+        np.testing.assert_array_equal(
+            conditional_profiled_residuals(pred(z),y,sig,profile,**kw),
+            ns["recovery13j_objective"](pred(z),y,sig,profile))
+    got=conditional_profiled_local_refit(pred,z,y,sig,profile,lo,hi,**kw)
+    for key in ref:
+        np.testing.assert_array_equal(got[key],ref[key],err_msg=key)
+    assert got.success and not got.science_adopted
+    if sign>0:
+        np.testing.assert_array_equal(got.x,z)
+    else:
+        assert -1.<got.x[0]<0.
+
+
+def test_profiled_residuals_joint_scalar_loss_and_invalid_inputs():
+    from lsbpipe.photometry.spatial_inference import (
+        conditional_profiled_residuals,conditional_profiled_local_refit)
+    y=np.array([4.,-3.,-2.,1.,-5.,2.])
+    sig=np.array([1.,2.,1.,2.,3.,1.])
+    profile=np.array([True,False])
+    mu=np.zeros_like(y)
+    kw=dict(band_order=("g","r"))
+    r=(mu-y)/sig
+    rt=r[:4].reshape(2,2).copy()
+    rt[profile]=np.maximum(rt[profile],0.)
+    expected=8.*(np.sqrt(1.+np.sum(rt**2,axis=1)/4.)-1.).sum()
+    expected+=8.*(np.sqrt(1.+r[4:]**2/4.)-1.).sum()
+    got=conditional_profiled_residuals(mu,y,sig,profile,**kw)
+    np.testing.assert_allclose(got@got,expected,rtol=1e-14)
+    with pytest.raises(ValueError,match="residual operands"):
+        conditional_profiled_residuals(mu,y,sig*0,profile,**kw)
+    with pytest.raises(ValueError,match="residual operands"):
+        conditional_profiled_residuals(mu,y,sig,profile.astype(int),**kw)
+    with pytest.raises(ValueError,match="start or bounds"):
+        conditional_profiled_local_refit(lambda z:mu,[0.],y,sig,profile,[1.],[2.],**kw)

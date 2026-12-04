@@ -487,3 +487,58 @@ def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
     A=np.linalg.solve(H,Q)
     return dict(status="CONDITIONAL_SCORE_RESPONSE",influence=A,hessian=H,score_data_response=Q,
                 parameters_scaled=z,**info)
+
+
+def conditional_profiled_residuals(mu,y,sig,profile,*,band_order):
+    """RECOVERY-13j exact profiled joint soft-L1 residual vector.
+
+    Ordered target pairs followed by scalar external measurements. Positive
+    observed excess in marked target groups is profiled out of the loss,
+    not subtracted as physical flux. Transition scale 2 in standardized
+    units is the frozen diagnostic policy, not a calibrated likelihood.
+    """
+    mu,y,sig=map(lambda a:np.asarray(a,float),(mu,y,sig))
+    profile=np.asarray(profile)
+    bands=tuple(band_order)
+    if (isinstance(band_order,str) or len(bands)!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=2 or y.ndim!=1 or mu.shape!=y.shape
+            or sig.shape!=y.shape or profile.ndim!=1 or not len(profile)
+            or profile.dtype.kind!="b" or 2*len(profile)>len(y)
+            or not all(np.isfinite(v).all() for v in (mu,y,sig)) or np.any(sig<=0)):
+        raise ValueError("Invalid profiled residual operands")
+    nt=2*len(profile)
+    r=(mu-y)/sig
+    rt=r[:nt].reshape(-1,2).copy()
+    rt[profile]=np.maximum(rt[profile],0.)
+    s=np.sum(rt*rt,axis=1)/2.**2
+    joint=rt*np.sqrt(2/(np.sqrt(1+s)+1))[:,None]
+    ext=r[nt:]
+    scalar=(ext/np.ones_like(ext))*np.sqrt(2./(np.hypot(1.,ext/2.)+1.))
+    out=np.concatenate([joint.ravel(),scalar])
+    if not np.isfinite(out).all():
+        raise ValueError("Nonfinite profiled residual")
+    return out
+
+
+def conditional_profiled_local_refit(predict,z,y,sig,profile,lo,hi,*,band_order):
+    """Local warm-start stress refit with frozen RECOVERY-13j solver policy.
+
+    Explicit bounds may include unbounded coordinates. No multistart,
+    model selection, independent validation or calibrated intervals.
+    Returns the SciPy result for diagnostic rank, boundary and objective
+    checks by the caller; success alone is not a scientific acceptance.
+    """
+    z,lo,hi=map(lambda a:np.asarray(a,float),(z,lo,hi))
+    if (z.ndim!=1 or not z.size or lo.shape!=z.shape or hi.shape!=z.shape
+            or not np.isfinite(z).all() or np.isnan(lo).any() or np.isnan(hi).any()
+            or np.any(lo>=hi) or np.any(z<lo) or np.any(z>hi)):
+        raise ValueError("Invalid local refit start or bounds")
+    def residual(t):
+        return conditional_profiled_residuals(predict(t),y,sig,profile,band_order=band_order)
+    result=least_squares(residual,z,bounds=(lo,hi),x_scale="jac",max_nfev=300,
+                        ftol=1e-8,xtol=1e-8,gtol=1e-8)
+    result["science_adopted"]=False
+    result["covariance_calibrated"]=False
+    result["independent_validation"]=False
+    return result
