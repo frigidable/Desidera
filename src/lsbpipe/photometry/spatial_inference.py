@@ -542,3 +542,164 @@ def conditional_profiled_local_refit(predict,z,y,sig,profile,lo,hi,*,band_order)
     result["covariance_calibrated"]=False
     result["independent_validation"]=False
     return result
+
+
+def native_hybrid_scene_groups(support, fine, catalogue, *, origin,
+                               fine_tile_size, coarse_tile_size, grid_id):
+    """Disjoint P7a native groups, with fine core and outer catalogue strata.
+
+    Each supported pixel appears exactly once. Fine groups ignore catalogue
+    membership for grouping only; the original catalogue mask is not changed.
+    Keys are (coarse flag, parent tile y, parent tile x, catalogue stratum).
+    All three Boolean masks must refer to the caller-reviewed native WCS.
+    Origin is the integer parent (x,y) of crop pixel (0,0). Neither a
+    catalogue flag nor a fine group establishes physical source membership.
+    No data-based support selection or mask adoption.
+    """
+    use,fine,union=map(np.asarray,(support,fine,catalogue))
+    integer=lambda v:isinstance(v,(int,np.integer)) and not isinstance(v,(bool,np.bool_))
+    if (use.ndim!=2 or not use.any() or any(v.shape!=use.shape or v.dtype.kind!="b"
+                                         for v in (use,fine,union))
+            or len(origin)!=2 or not all(integer(v) for v in origin)
+            or not integer(fine_tile_size) or not integer(coarse_tile_size)
+            or not 1<=fine_tile_size<=coarse_tile_size
+            or not isinstance(grid_id,str) or not grid_id.strip()):
+        raise ValueError("Invalid hybrid scene grouping metadata or masks")
+    x0,y0=map(int,origin)
+    yy,xx=np.indices(use.shape)
+    keys=np.column_stack(((~fine[use]).astype(int),
+        np.where(fine[use],(yy[use]+y0)//fine_tile_size,(yy[use]+y0)//coarse_tile_size),
+        np.where(fine[use],(xx[use]+x0)//fine_tile_size,(xx[use]+x0)//coarse_tile_size),
+        np.where(fine[use],0,union[use].astype(int))))
+    uniq,idx=np.unique(keys,axis=0,return_inverse=True)
+    groups=np.full(use.shape,-1,int)
+    groups[use]=idx
+    counts=np.bincount(idx,minlength=len(uniq))
+    if counts.sum()!=use.sum() or np.any(counts<=0):
+        raise ValueError("Hybrid group support census mismatch")
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,origin=(x0,y0),fine_tile_size=int(fine_tile_size),
+                coarse_tile_size=int(coarse_tile_size),group_keys=uniq,groups=groups,
+                counts=counts,core=uniq[:,0]==0,
+                outer_profile_candidates=(uniq[:,0]==1)&(uniq[:,3]==1))
+
+
+def _hybrid_group_census(grouping, grid_id):
+    if (not isinstance(grouping,Mapping) or not isinstance(grid_id,str) or not grid_id.strip()
+            or grouping.get("grid_id")!=grid_id or grouping.get("status")!=STATUS
+            or grouping.get("science_adopted") is not False
+            or grouping.get("covariance_calibrated") is not False):
+        raise ValueError("Expected compatible diagnostic native grouping")
+    groups,counts=np.asarray(grouping["groups"]),np.asarray(grouping["counts"])
+    if (groups.ndim!=2 or not groups.size or groups.dtype.kind!="i"
+            or counts.ndim!=1 or not counts.size or counts.dtype.kind not in "iu"
+            or np.any(counts<=0) or np.any(groups< -1) or np.any(groups>=len(counts))):
+        raise ValueError("Invalid hybrid group census")
+    keep=groups>=0
+    if not np.array_equal(np.bincount(groups[keep],minlength=len(counts)),counts):
+        raise ValueError("Hybrid group count mismatch")
+    return groups,counts,keep
+
+
+def native_hybrid_group_means(grouping, images, *, band_order, grid_id, ivars=None):
+    """Aggregate signed native images and optional independent-pixel IVAR.
+
+    Means use the exact same group order as native_hybrid_scene_groups.
+    No access to unsupported pixels for flux sums or reciprocal IVAR.
+    Formal variance preserves frozen P7a reciprocal arithmetic, including
+    native input precision. It does not include fitted corrections, sky
+    correlations, or an extra variance for missing pixels.
+    """
+    groups,counts,keep=_hybrid_group_census(grouping,grid_id)
+    bands=tuple(band_order)
+    if (isinstance(band_order,str) or not bands
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=len(bands) or not isinstance(images,Mapping)
+            or set(images)!=set(bands) or (ivars is not None and
+            (not isinstance(ivars,Mapping) or set(ivars)!=set(bands)))):
+        raise ValueError("Explicit hybrid group band mappings required")
+    ids=groups[keep]
+    means=[]
+    formal=[]
+    for b in bands:
+        a=np.asarray(images[b])
+        if (a.shape!=groups.shape or a.dtype.kind not in "fiu"
+                or not np.isfinite(a[keep]).all()):
+            raise ValueError("Invalid supported native image")
+        means.append(np.bincount(ids,weights=a[keep],minlength=len(counts))/counts)
+        if ivars is not None:
+            iv=np.asarray(ivars[b])
+            if (iv.shape!=groups.shape or iv.dtype.kind not in "fiu"
+                    or not np.isfinite(iv[keep]).all() or np.any(iv[keep]<=0)):
+                raise ValueError("Invalid supported native IVAR")
+            var=np.divide(1.,iv[keep],out=np.zeros(int(keep.sum()),dtype=float))
+            formal.append(np.bincount(ids,weights=var,minlength=len(counts))/counts/counts)
+    data=np.column_stack(means)
+    variance=None if ivars is None else np.column_stack(formal)
+    if not np.isfinite(data).all() or (variance is not None and
+            (not np.isfinite(variance).all() or np.any(variance<=0))):
+        raise ValueError("Invalid hybrid group statistics")
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                band_order=bands,grid_id=grid_id,counts=counts.copy(),
+                mean=data,formal_mean_variance=variance)
+
+
+def native_hybrid_radial_response(grouping, radius, nodes, kernels, *,
+                                  band_order, grid_id):
+    """P7a radial mean-response matrices on a reviewed native grid.
+
+    Local exact finite-PSF adjoint and linear radial interpolation.
+    The same full model radius map is used in each band; no interpolation
+    of data, renormalization on retained support or inferred PSF wings.
+    """
+    from scipy.ndimage import find_objects
+    groups,counts,keep=_hybrid_group_census(grouping,grid_id)
+    rad,x=np.asarray(radius,float),np.asarray(nodes,float)
+    bands=tuple(band_order)
+    if (isinstance(band_order,str) or not bands
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=len(bands) or not isinstance(kernels,Mapping)
+            or set(kernels)!=set(bands) or rad.shape!=groups.shape
+            or not np.isfinite(rad).all() or np.any(rad<0)
+            or x.ndim!=1 or len(x)<2 or not np.isfinite(x).all()
+            or x[0]!=0 or np.any(np.diff(x)<=0) or x[-1]<=rad.max()):
+        raise ValueError("Invalid hybrid radial response inputs")
+    step=x[1]-x[0]
+    if not np.allclose(np.diff(x),step,rtol=1e-10,atol=1e-12*step):
+        raise ValueError("Uniform radial interpolation nodes required")
+    ny,nx=rad.shape
+    yy,xx=np.nonzero(keep)
+    slices=find_objects(groups+1,max_label=len(counts))
+    responses=[]
+    for b in bands:
+        kernel=np.asarray(kernels[b])
+        if (kernel.ndim!=2 or not kernel.size or kernel.dtype.kind not in "fiu"
+                or any(v%2!=1 for v in kernel.shape) or not np.isfinite(kernel).all()
+                or np.any(kernel<0) or not np.isclose(kernel.sum(),1.,rtol=1e-10,atol=1e-10)):
+            raise ValueError("Invalid normalized native PSF")
+        hy,hx=np.array(kernel.shape)//2
+        if yy.min()<hy or xx.min()<hx or yy.max()+hy>=ny or xx.max()+hx>=nx:
+            raise ValueError("Hybrid support lacks finite PSF crop padding")
+        rows=[]
+        for j,sl in enumerate(slices):
+            if sl is None:
+                raise ValueError("Empty group")
+            sy,sx=sl;ya,yb=sy.start,sy.stop;xa,xb=sx.start,sx.stop
+            ly,ry=max(0,ya-hy),min(ny,yb+hy);lx,rx=max(0,xa-hx),min(nx,xb+hx)
+            mask=np.zeros((ry-ly,rx-lx))
+            mask[ya-ly:yb-ly,xa-lx:xb-lx]=(groups[sl]==j)
+            adj=fftconvolve(mask,kernel[::-1,::-1],mode="same")
+            if adj.min()<-1e-10:
+                raise ValueError("Negative adjoint mass")
+            adj=np.maximum(adj,0)/counts[j]
+            rr=rad[ly:ry,lx:rx]/step;lo=np.floor(rr).astype(int);alpha=rr-lo
+            if lo.max()+1>=len(x):
+                raise ValueError("Radial interpolation outside nodes")
+            h=np.bincount(lo.ravel(),weights=(adj*(1-alpha)).ravel(),minlength=len(x))
+            h+=np.bincount((lo+1).ravel(),weights=(adj*alpha).ravel(),minlength=len(x))
+            np.testing.assert_allclose(h.sum(),1.,rtol=1e-10,atol=1e-10)
+            rows.append(h)
+        responses.append(np.asarray(rows))
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,band_order=bands,counts=counts.copy(),
+                radial_nodes_arcsec=x.copy(),response=np.asarray(responses))

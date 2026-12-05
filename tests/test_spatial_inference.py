@@ -476,3 +476,88 @@ def test_profiled_residuals_joint_scalar_loss_and_invalid_inputs():
         conditional_profiled_residuals(mu,y,sig,profile.astype(int),**kw)
     with pytest.raises(ValueError,match="start or bounds"):
         conditional_profiled_local_refit(lambda z:mu,[0.],y,sig,profile,[1.],[2.],**kw)
+
+
+def _frozen_hybrid_scene():
+    from scipy.signal import fftconvolve
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    names={"make_groups","group_mean","response_matrix"}
+    funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name in names]
+    assert {v.name for v in funcs}==names
+    ns=dict(np=np,fftconvolve=fftconvolve,TILE=64)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    return ns
+
+
+@pytest.mark.parametrize("dtype",[np.float32,np.float64])
+def test_native_hybrid_scene_frozen_and_direct_psf_oracle(dtype):
+    from scipy.signal import fftconvolve
+    from lsbpipe.photometry.spatial_inference import (
+        native_hybrid_scene_groups,native_hybrid_group_means,native_hybrid_radial_response)
+    ns=_frozen_hybrid_scene()
+    y,x=np.indices((45,47))
+    rad=np.hypot(x-23.,y-22.)
+    use=(rad<14)&((x+y)%7!=0)
+    fine=rad<8
+    union=x%3==0
+    origin=(59,61)
+    bands=("r","g")
+    grid="synthetic-native"
+    grp=native_hybrid_scene_groups(use,fine,union,origin=origin,
+                fine_tile_size=4,coarse_tile_size=64,grid_id=grid)
+    keys,g,n=ns["make_groups"](use,fine,union,origin)
+    for k,ref in (("group_keys",keys),("groups",g),("counts",n)):
+        np.testing.assert_array_equal(grp[k],ref)
+    np.testing.assert_array_equal(grp["core"],keys[:,0]==0)
+    np.testing.assert_array_equal(grp["outer_profile_candidates"],(~grp["core"])&(keys[:,3]==1))
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    kernels={"r":k,"g":k.T.copy()}
+    profile=np.exp(-nodes/4)-.05
+    images={b:fftconvolve(np.interp(rad,nodes,profile),kernels[b],mode="same").astype(dtype)
+            for b in bands}
+    ivars={b:(1.3+x*.7+y*.2).astype(dtype) for b in bands}
+    for b in bands:
+        images[b][~use]=np.nan
+        ivars[b][~use]=0.
+    kw=dict(band_order=bands,grid_id=grid)
+    stats=native_hybrid_group_means(grp,images,ivars=ivars,**kw)
+    R=native_hybrid_radial_response(grp,rad,nodes,kernels,**kw)["response"]
+    for j,b in enumerate(bands):
+        mu=ns["group_mean"](images[b],g,n)
+        var=np.divide(1.,ivars[b],out=np.zeros_like(ivars[b],dtype=float),where=ivars[b]>0)
+        np.testing.assert_array_equal(stats["mean"][:,j],mu)
+        np.testing.assert_array_equal(stats["formal_mean_variance"][:,j],ns["group_mean"](var,g,n)/n)
+        np.testing.assert_array_equal(R[j],ns["response_matrix"](rad,nodes,g,n,kernels[b]))
+        direct=fftconvolve(np.interp(rad,nodes,profile),kernels[b],mode="same")
+        np.testing.assert_allclose(R[j]@profile,ns["group_mean"](direct,g,n),rtol=1e-10,atol=1e-12)
+        np.testing.assert_allclose(n@mu,images[b][use].astype(float).sum(),atol=1e-12)
+    assert np.any(stats["mean"]<0)
+    assert not grp["science_adopted"] and not stats["covariance_calibrated"]
+
+
+def test_native_hybrid_group_vetoes_and_no_ivar_template():
+    from lsbpipe.photometry.spatial_inference import (
+        native_hybrid_scene_groups,native_hybrid_group_means,native_hybrid_radial_response)
+    y,x=np.indices((13,13))
+    rad=np.hypot(x-6.,y-6.)
+    use=rad<4
+    kw=dict(origin=(0,0),fine_tile_size=4,coarse_tile_size=64,grid_id="synthetic")
+    g=native_hybrid_scene_groups(use,rad<2,x%2==0,**kw)
+    band=dict(band_order=("g",),grid_id="synthetic")
+    out=native_hybrid_group_means(g,{"g":np.ones_like(rad)},**band)
+    np.testing.assert_array_equal(out["mean"],np.ones((len(g["counts"]),1)))
+    assert out["formal_mean_variance"] is None
+    with pytest.raises(ValueError,match="grouping metadata"):
+        native_hybrid_scene_groups(use.astype(int),rad<2,x%2==0,**kw)
+    with pytest.raises(ValueError,match="count mismatch"):
+        native_hybrid_group_means(dict(g,counts=g["counts"]+1),{"g":rad},**band)
+    with pytest.raises(ValueError,match="IVAR"):
+        native_hybrid_group_means(g,{"g":rad},ivars={"g":rad*0},**band)
+    with pytest.raises(ValueError,match="compatible"):
+        native_hybrid_group_means(g,{"g":rad},**dict(band,grid_id="wrong"))
+    edge=native_hybrid_scene_groups(rad<7,rad<2,x%2==0,**kw)
+    with pytest.raises(ValueError,match="crop padding"):
+        native_hybrid_radial_response(edge,rad,np.arange(0.,11.,.25),
+                                      {"g":np.ones((3,3))/9},**band)
