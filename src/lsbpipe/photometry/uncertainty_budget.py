@@ -286,7 +286,8 @@ def conditional_joint_aperture_parameter_covariance(
         cases[name]=dict(aperture_covariance=C,flux_parameter_cross=cross,
                          selected_parameter_covariance=G,joint_covariance=joint)
     return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
-                parameter_indices=ix.copy(),net_group_operator=N,cases=cases)
+                parameter_indices=ix.copy(),net_group_operator=N,cases=cases,
+                covariance_components=base)
 
 
 def conditional_joint_gls_covariance(flux_influence, geometry_influence,
@@ -327,3 +328,66 @@ def conditional_joint_gls_covariance(flux_influence, geometry_influence,
                 fixed_geometry_covariance=fixed,geometry_term=geom,
                 flux_geometry_cross_term=co,parameter_covariance=cov,
                 total_mag_covariance=mag,total_mag_sd=sd,total_color_sd=cs)
+
+def conditional_restoration_geometry_covariance(
+        raw_white, raw_group_cross_white, group_variance, parameter_response,
+        net_subtraction_jacobian, raw_group_response, *, relative_step_change,
+        parameter_indices, cumulative_error, band_order, coherent_hypotheses):
+    """RECOVERY-13i fixed-donor flux/geometry covariance and truth diagnostics.
+
+    Inputs are ordered native overlap operands and a previously checked
+    net subtraction derivative B-H, including free geometry. The caller
+    supplies the relative Frobenius difference between the two integrated
+    fallback derivative stencils (coarse minus fine, divided by fine norm).
+    The historical .02 derivative gate is retained. Donor assignments,
+    support, fit influence, noise hypotheses and covariance weights are
+    held fixed. No variance for discrete switches or extra pixel noise.
+
+    cumulative_error is signed estimate minus truth in (aperture,band)
+    order, for diagnostics only; never used to construct covariance.
+    No calibrated coverage or independent validation is implied.
+    """
+    bands=tuple(band_order)
+    err=np.asarray(cumulative_error,float)
+    change=float(relative_step_change)
+    V=np.asarray(raw_white,float)
+    if (isinstance(band_order,str) or len(bands)!=2 or len(set(bands))!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or err.ndim!=2 or err.shape[1]!=2 or not err.size
+            or V.shape!=(err.size,err.size) or not np.isfinite(err).all()
+            or not np.isfinite(change) or change<0):
+        raise ValueError("Invalid restoration covariance diagnostic operands")
+    meta=dict(science_adopted=False,covariance_calibrated=False,
+              independent_validation=False,band_order=bands)
+    if change>.02:
+        return dict(status="BLOCKED_FALLBACK_DERIVATIVE",relative_step_change=change,**meta)
+    got=conditional_joint_aperture_parameter_covariance(
+        V,raw_group_cross_white,group_variance,parameter_response,
+        net_subtraction_jacobian,raw_group_response,
+        parameter_indices=parameter_indices,coherent_hypotheses=coherent_hypotheses)
+    base=got["covariance_components"]
+    components={k:base[k] for k in ("raw_white","fitted_correction_white",
+                                   "raw_correction_cross_white","corrected_white")}
+    components.update(base["coherent_hypotheses"])
+    cases={}
+    for name,row in got["cases"].items():
+        C=row["aperture_covariance"]
+        CJ=row["joint_covariance"]
+        scale=np.sqrt(np.maximum(np.diag(CJ),0.))
+        if np.any(scale<=0):
+            cases[name]=dict(status="BLOCKED_JOINT_COVARIANCE")
+            continue
+        eigen=np.linalg.eigvalsh(CJ/scale[:,None]/scale[None,:])
+        if eigen[0]<-1e-8:
+            cases[name]=dict(status="BLOCKED_JOINT_COVARIANCE",
+                             minimum_scaled_eigenvalue=float(eigen[0]))
+            continue
+        sd=np.sqrt(np.diag(C)).reshape(err.shape)
+        cases[name]=dict(status="CONDITIONAL_APERTURE_COVARIANCE",flux_covariance=C,
+            flux_geometry_cross=row["flux_parameter_cross"],
+            geometry_covariance=row["selected_parameter_covariance"],
+            minimum_scaled_eigenvalue=float(eigen[0]),aperture_sigma_nMgy=sd,
+            aperture_inside_sigma=abs(err)<=sd)
+    return dict(status="CONDITIONAL_FIXED_DONOR_RESPONSE",relative_step_change=change,
+                net_group_operator=got["net_group_operator"],
+                covariance_components=components,cases=cases,**meta)

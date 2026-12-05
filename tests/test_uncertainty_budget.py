@@ -217,3 +217,39 @@ def test_group_offset_hypotheses_frozen_and_explicit_parameters():
         conditional_group_offset_hypotheses(pos,band+.1,noise,**kw)
     with pytest.raises(ValueError,match="coherent group"):
         conditional_group_offset_hypotheses(pos,band,noise,**dict(kw,cross_band_rho=1.1))
+
+
+def test_restoration_geometry_covariance_reused_donor_pixel_oracle():
+    from lsbpipe.photometry.uncertainty_budget import conditional_restoration_geometry_covariance
+    # Pixel 0 is reused as a donor; aperture and fitted group share pixels.
+    L=np.array([[2.,0.,0.,0.],[2.,1.,1.,0.],[0.,0.,1.,0.],[0.,0.,1.,1.]])
+    Q=np.array([[.5,.5,0.,0.],[0.,0.,.5,.5]])
+    G=np.array([[1.,0.],[1.,0.],[0.,1.],[0.,1.]])
+    v=np.array([.5,.8,1.2,.3])
+    A=np.array([[.05,.02],[.01,-.03]])
+    B=np.array([[.3,.1],[.2,.1],[-.2,.05],[.4,-.1]])
+    K=np.array([[.2,.03],[.03,.1]])
+    err=np.array([[0.,2.],[-1.,0.]])
+    args=((L*v)@L.T,(L*v)@Q.T,np.diag((Q*v)@Q.T),A,B,L@G)
+    kw=dict(relative_step_change=.001,parameter_indices=[1,0],
+            cumulative_error=err,band_order=("g","r"),coherent_hypotheses={"stress":K})
+    got=conditional_restoration_geometry_covariance(*args,**kw)
+    R=np.vstack((L-B@A@Q,A[[1,0]]@Q))
+    for name,k in (("corrected_white",np.zeros_like(K)),("stress",K)):
+        C=R@(np.diag(v)+G@k@G.T)@R.T
+        row=got["cases"][name]
+        np.testing.assert_allclose(row["flux_covariance"],C[:4,:4],atol=1e-12)
+        np.testing.assert_allclose(row["flux_geometry_cross"],C[:4,4:],atol=1e-12)
+        np.testing.assert_allclose(row["geometry_covariance"],C[4:,4:],atol=1e-12)
+        sd=np.sqrt(np.diag(C)[:4]).reshape(2,2)
+        np.testing.assert_allclose(row["aperture_sigma_nMgy"],sd,atol=1e-12)
+        np.testing.assert_array_equal(row["aperture_inside_sigma"],abs(err)<=sd)
+    alt=conditional_restoration_geometry_covariance(*args,**dict(kw,cumulative_error=err+100.))
+    for name in got["cases"]:
+        np.testing.assert_array_equal(got["cases"][name]["flux_covariance"],
+                                      alt["cases"][name]["flux_covariance"])
+    assert not got["covariance_calibrated"]
+    blocked=conditional_restoration_geometry_covariance(*args,**dict(kw,relative_step_change=.021))
+    assert blocked["status"]=="BLOCKED_FALLBACK_DERIVATIVE" and "cases" not in blocked
+    with pytest.raises(ValueError,match="diagnostic operands"):
+        conditional_restoration_geometry_covariance(*args,**dict(kw,cumulative_error=err[:1]))
