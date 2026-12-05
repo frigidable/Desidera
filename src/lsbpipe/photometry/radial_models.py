@@ -987,3 +987,115 @@ def conditional_donor_switch_response(L,F,L1,F1,retained,model0,model1,*,
                 total_delta_nMgy=total,
                 changed_weight_counts=np.count_nonzero(abs(L1-L)>1e-12,axis=1),
                 fallback_xor_counts=np.array([np.count_nonzero(a^b) for a,b in zip(F,F1)]))
+
+def native_finite_elliptical_template(shape,cx,cy,jac,source,n,kernels,*,
+                                      band_order,grid_id):
+    """Finite 12Re Sersic hypothesis; integrate native pixels then convolve.
+
+    jac maps local native dx,dy into east,north arcsec. Catalogue shape
+    is a hypothesis, not a reconstruction of the Tractor renderer.
+    Normalize the intrinsic finite template, not the observed footprint.
+    The local WCS Jacobian and PSFs must refer to the same reviewed native
+    grid, in explicit band order. A grid label is not a WCS proof.
+    The full finite 12 Re profile and every PSF convolution must fit in
+    the supplied crop. A coefficient multiplying the returned unit-flux
+    template is finite-component flux, not an infinite-profile total.
+    No source membership, catalogue model adoption, or calibrated PSF
+    uncertainty is inferred. Preserve the frozen SCENE-06e quadrature.
+    """
+    from collections.abc import Mapping
+    from scipy.signal import fftconvolve
+
+    bands=tuple(band_order)
+    shape=tuple(shape)
+    if (isinstance(band_order,str) or not bands
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=len(bands)
+            or not isinstance(grid_id,str) or not grid_id.strip()
+            or len(shape)!=2 or any(not isinstance(v,(int,np.integer))
+                                    or isinstance(v,(bool,np.bool_)) or v<3 for v in shape)
+            or not isinstance(source,Mapping)
+            or not {"shape_r_arcsec","shape_e1","shape_e2"}<=set(source)
+            or not isinstance(kernels,Mapping) or set(kernels)!=set(bands)):
+        raise ValueError("Invalid native compact template metadata")
+    cx,cy=float(cx),float(cy)
+    if not np.isfinite([cx,cy]).all() or not (0<=cx<shape[1] and 0<=cy<shape[0]):
+        raise ValueError("Compact center outside native crop")
+    kernels={b:np.asarray(kernels[b]) for b in bands}
+    for k in kernels.values():
+        if (k.ndim!=2 or not k.size or any(v%2!=1 for v in k.shape)
+                or k.dtype.kind not in "fiu" or not np.isfinite(k).all()
+                or np.any(k<0) or not np.isclose(k.sum(),1.,rtol=0,atol=1e-12)):
+            raise ValueError("Invalid unit-sum finite PSF")
+    meta=dict(science_adopted=False,covariance_calibrated=False,
+              independent_validation=False,band_order=bands,grid_id=grid_id,
+              amplitude_kind="FINITE_INTRINSIC_COMPONENT_FLUX")
+    jac=np.asarray(jac,float)
+    re=float(source["shape_r_arcsec"])
+    e1,e2=float(source["shape_e1"]),float(source["shape_e2"])
+    e=np.hypot(e1,e2)
+    if jac.shape!=(2,2) or not np.isfinite(jac).all() or not (np.isfinite(re) and re>0 and 0<=e<.95) or n not in (1.,4.):
+        raise ValueError("Invalid catalogue morphology")
+    minscale=np.linalg.svd(jac,compute_uv=False)[-1]
+    if minscale<=0:
+        raise ValueError("Singular local WCS")
+    q=(1-e)/(1+e);pa=-.5*np.arctan2(e2,e1)
+    extent=12*re/minscale
+    if not np.isfinite(extent) or extent>=max(shape):
+        raise ValueError("Finite template outside analytic crop")
+    h=int(np.ceil(extent))+2
+    x0=int(np.floor(cx))-h;y0=int(np.floor(cy))-h
+    # Reject an incomplete footprint before allocating the fine quadrature.
+    for k in kernels.values():
+        hy,hx=np.array(k.shape)//2
+        if (min(x0-hx,y0-hy)<0 or y0+2*h+3+hy>shape[0]
+                or x0+2*h+3+hx>shape[1]):
+            raise ValueError("Finite template outside analytic crop")
+    yy,xx=np.mgrid[y0:y0+2*h+3,x0:x0+2*h+3]
+    bn=gammaincinv(2*n,.5)
+    def integrate(samples):
+        v=np.zeros(xx.shape)
+        offsets=(np.arange(samples)+.5)/samples-.5
+        for dy in offsets:
+            for dx in offsets:
+                x=xx+dx-cx;y=yy+dy-cy
+                east=jac[0,0]*x+jac[0,1]*y
+                north=jac[1,0]*x+jac[1,1]*y
+                major=east*np.sin(pa)+north*np.cos(pa)
+                minor=east*np.cos(pa)-north*np.sin(pa)
+                radius=np.hypot(major,minor/q)/re
+                v+=np.where(radius<=12.,np.exp(-bn*radius**(1/n)),0.)
+        return v/samples**2
+    prev=integrate(8)
+    if not np.isfinite(prev).all() or prev.sum()<=0:
+        raise ValueError("Empty finite profile")
+    checks=[]
+    for samples in (16,32,64):
+        a=integrate(samples)
+        if a.sum()<=0 or not np.isfinite(a).all():
+            raise ValueError("Empty finite profile")
+        l1=float(np.abs(a/a.sum()-prev/prev.sum()).sum())
+        integral_change=float(abs(a.sum()/prev.sum()-1))
+        checks.append(dict(samples=samples,normalized_l1=l1,relative_integral_change=integral_change))
+        if max(l1,integral_change)<=.005:
+            break
+        prev=a
+    if max(l1,integral_change)>.005:
+        return dict(status="BLOCKED_QUADRATURE",checks=checks,**meta),None
+    a/=a.sum()
+    result=[]
+    for b in bands:
+        k=kernels[b];hy,hx=np.array(k.shape)//2
+        v=fftconvolve(a,k,mode="full")
+        if v.min()<-1e-12:
+            raise ValueError("Negative finite morphology response")
+        v=np.maximum(v,0.)
+        np.testing.assert_allclose(v.sum(),1.,rtol=0,atol=1e-12)
+        y,x=y0-hy,x0-hx
+        if min(x,y)<0 or y+v.shape[0]>shape[0] or x+v.shape[1]>shape[1]:
+            raise ValueError("Finite template outside analytic crop")
+        im=np.zeros(shape);im[y:y+v.shape[0],x:x+v.shape[1]]=v
+        result.append(im)
+    return dict(status="FINITE_CATALOGUE_HYPOTHESIS",index=n,re_arcsec=re,q=q,pa_deg=np.rad2deg(pa),
+                local_jacobian_arcsec_pix=jac,cutoff_re=12.,analytic_intrinsic_fraction=float(gammainc(2*n,bn*12**(1/n))),
+                quadrature_checks=checks,**meta),result

@@ -615,3 +615,60 @@ def test_conditional_donor_switch_invalid_area_and_mask():
     bad[1,0]=np.nan
     with pytest.raises(ValueError,match="Nonfinite contributing"):
         conditional_donor_switch_response(L,F,L,F,data,m,bad,**kw)
+
+
+@pytest.mark.parametrize("index",[1.,4.])
+def test_native_finite_elliptical_template_frozen_and_psf_oracle(index):
+    import ast
+    from pathlib import Path
+    from scipy.signal import fftconvolve
+    from scipy.special import gammainc,gammaincinv
+    from lsbpipe.photometry.radial_models import native_finite_elliptical_template
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef)
+           and v.name=="finite_elliptical_template"]
+    assert len(funcs)==1
+    bands=("r","g")
+    ns=dict(np=np,gammainc=gammainc,gammaincinv=gammaincinv,
+            fftconvolve=fftconvolve,FIT_BANDS=bands)
+    exec(compile(ast.Module(body=funcs,type_ignores=[]),str(path),"exec"),ns)
+    kernel=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    kernels={"r":np.ones((1,1)),"g":kernel}
+    args=((160,160),80.3,79.8,np.diag([-.262,.262]),
+          dict(shape_r_arcsec=1.05,shape_e1=.23,shape_e2=.17),index,kernels)
+    qa,images=native_finite_elliptical_template(*args,band_order=bands,grid_id="synthetic")
+    ref,expected=ns["finite_elliptical_template"](*args)
+    assert qa["status"]==ref["status"]=="FINITE_CATALOGUE_HYPOTHESIS"
+    for key in ref:
+        if key=="quadrature_checks":
+            assert qa[key]==ref[key]
+        else:
+            np.testing.assert_array_equal(qa[key],ref[key],err_msg=key)
+    for im,old in zip(images,expected):
+        np.testing.assert_array_equal(im,old)
+        np.testing.assert_allclose(im.sum(),1.,rtol=0,atol=1e-12)
+    np.testing.assert_allclose(images[1],fftconvolve(images[0],kernel,mode="same"),
+                               atol=1e-14,rtol=1e-12)
+    assert 0<qa["analytic_intrinsic_fraction"]<1
+    assert qa["band_order"]==bands and not qa["science_adopted"]
+    assert qa["amplitude_kind"]=="FINITE_INTRINSIC_COMPONENT_FLUX"
+
+
+def test_native_finite_elliptical_template_vetoes_crop_kernel_and_grid():
+    from lsbpipe.photometry.radial_models import native_finite_elliptical_template
+    source=dict(shape_r_arcsec=1.05,shape_e1=.23,shape_e2=.17)
+    jac=np.diag([-.262,.262])
+    kernels={"g":np.ones((1,1)),"r":np.ones((1,1))}
+    kw=dict(band_order=("g","r"),grid_id="synthetic")
+    with pytest.raises(ValueError,match="analytic crop"):
+        native_finite_elliptical_template((160,160),3.,80.,jac,source,4.,kernels,**kw)
+    with pytest.raises(ValueError,match="finite PSF"):
+        native_finite_elliptical_template((160,160),80.,80.,jac,source,1.,
+                                          dict(kernels,g=np.ones((3,3))),**kw)
+    with pytest.raises(ValueError,match="metadata"):
+        native_finite_elliptical_template((160,160),80.,80.,jac,source,1.,kernels,
+                                          **dict(kw,grid_id=""))
+    with pytest.raises(ValueError,match="Singular"):
+        native_finite_elliptical_template((160,160),80.,80.,np.zeros((2,2)),source,
+                                          1.,kernels,**kw)
