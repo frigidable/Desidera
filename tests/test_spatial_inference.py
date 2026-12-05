@@ -812,3 +812,108 @@ def test_native_external_sky_empty_and_invalid_support():
     bad=x.astype(float);bad[0,0]=np.nan
     with pytest.raises(ValueError,match="external sky operands"):
         native_external_sky_groups(bad,safe,x,y,**kw)
+
+def _frozen_geometry_ops():
+    from scipy.special import gammaincinv,gammaln
+    from scipy.signal import fftconvolve
+    root=Path(__file__).resolve().parents[1]/"scripts"
+    ns=dict(np=np,least_squares=least_squares,sersic_intensity=sersic_intensity,
+            fftconvolve=fftconvolve,gammaincinv=gammaincinv,gammaln=gammaln)
+    for file,names in (("benchmark_kdg61_spatial_injection.py",{"total","joint_transform"}),
+                       ("benchmark_bk5n_joint_scene.py",{"native_geometry_adjoint",
+                           "variable_geometry_prediction","fit_variable_geometry"})):
+        tree=ast.parse((root/file).read_text(encoding="utf-8"))
+        funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name in names]
+        assert {v.name for v in funcs}==names
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),file,"exec"),ns)
+    return ns
+
+
+def _geometry_fixture():
+    from lsbpipe.photometry.spatial_inference import (
+        native_hybrid_scene_groups,build_native_geometry_adjoint)
+    y,x=np.indices((61,63),dtype=float)
+    e=(x-31)*.8;n=(y-30)*.8
+    use=(np.hypot(e,n)<17)&((x+y)%7!=0)
+    grp=native_hybrid_scene_groups(use,use,np.zeros_like(use),origin=(0,0),
+                            fine_tile_size=4,coarse_tile_size=64,grid_id="synthetic")
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    op=build_native_geometry_adjoint(grp,k,e,n,grid_id="synthetic")
+    return grp,k,e,n,op
+
+
+def test_native_geometry_adjoint_exact_frozen_and_direct_oracle():
+    from scipy.signal import fftconvolve
+    from lsbpipe.photometry.spatial_inference import native_variable_geometry_prediction
+    grp,k,e,n,op=_geometry_fixture()
+    frozen=_frozen_geometry_ops()
+    A,ee,nn=frozen["native_geometry_adjoint"](grp["groups"],grp["counts"],k,e,n)
+    for a,b in ((op["matrix"].data,A.data),(op["matrix"].indices,A.indices),
+                (op["matrix"].indptr,A.indptr),(op["east_arcsec"],ee),(op["north_arcsec"],nn)):
+        np.testing.assert_array_equal(a,b)
+    node=np.array([1.3,-.9,.61,33.])
+    p=np.array([.018,12.,.7])
+    actual=native_variable_geometry_prediction(op,p,node,grid_id="synthetic")
+    np.testing.assert_array_equal(actual,frozen["variable_geometry_prediction"]((A,ee,nn),p,node))
+    x=e-node[0];y=n-node[1];pa=np.deg2rad(node[3])
+    rad=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/node[2])
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    direct=fftconvolve(np.interp(rad,nodes,sersic_intensity(nodes,*p)),k,mode="same")
+    keep=grp["groups"]>=0
+    expected=np.bincount(grp["groups"][keep],weights=direct[keep])/grp["counts"]
+    np.testing.assert_allclose(actual,expected,rtol=1e-10,atol=1e-12)
+
+
+@pytest.mark.parametrize("free",[False,True])
+def test_conditional_geometry_exact_frozen_and_recovery(free):
+    from scipy.signal import fftconvolve
+    from lsbpipe.photometry.spatial_inference import (
+        native_variable_geometry_prediction,fit_conditional_variable_geometry)
+    grp,k,e,n,op=_geometry_fixture()
+    counts=grp["counts"];keep=grp["groups"]>=0
+    p=np.array([[.018,12.,.7],[.032,12.,.7]])
+    node=np.array([1.3,-.9,.61,33.])
+    refnode=np.array([0.,0.,.7,20.]) if free else node.copy()
+    im=np.zeros_like(e);im[30,32]=1.
+    t=np.bincount(grp["groups"][keep],weights=fftconvolve(im,k,mode="same")[keep])/counts
+    template=np.column_stack((t,t));amp=np.array([.02,.04])
+    data=np.column_stack([native_variable_geometry_prediction(op,v,node,grid_id="synthetic")
+                          for v in p])+template*amp
+    sigma=np.full_like(data,.0005);start=np.r_[p.ravel(),amp]
+    profile=np.zeros(len(counts),bool)
+    args=(data,sigma,template,start,refnode,counts)
+    old=(op["matrix"],op["east_arcsec"],op["north_arcsec"])
+    ref=_frozen_geometry_ops()["fit_variable_geometry"](*args[:2],[old,old],
+                                    *args[2:],profile,.8**2,free)
+    got=fit_conditional_variable_geometry(*args[:2],{"g":op,"r":op},*args[2:],
+                         grp["core"],profile,band_order=("g","r"),grid_id="synthetic",
+                         pixel_area_arcsec2=.8**2,free=free)
+    for key,val in ref.items():
+        np.testing.assert_equal(got[key],val,err_msg=key)
+    assert got["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(got["geometry_node"],node,rtol=1e-4,atol=1e-4)
+    np.testing.assert_allclose(got["parameters"],p,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(got["compact_flux_nMgy"],amp,rtol=1e-4,atol=1e-7)
+    assert not got["geometry_adopted"] and got["conditional_covariance"] is None
+
+
+def test_native_geometry_vetoes():
+    from lsbpipe.photometry.spatial_inference import (
+        native_hybrid_scene_groups,build_native_geometry_adjoint,native_variable_geometry_prediction,
+        fit_conditional_variable_geometry)
+    grp,k,e,n,op=_geometry_fixture()
+    with pytest.raises(ValueError,match="coordinates or PSF"):
+        build_native_geometry_adjoint(grp,k*2,e,n,grid_id="synthetic")
+    edge=native_hybrid_scene_groups(np.ones_like(e,bool),np.ones_like(e,bool),np.zeros_like(e,bool),
+                           origin=(0,0),fine_tile_size=4,coarse_tile_size=64,grid_id="synthetic")
+    with pytest.raises(ValueError,match="crop padding"):
+        build_native_geometry_adjoint(edge,k,e,n,grid_id="synthetic")
+    with pytest.raises(ValueError,match="compatible"):
+        native_variable_geometry_prediction(op,[.02,12.,.7],[0.,0.,.7,20.],grid_id="other")
+    with pytest.raises(ValueError,match="geometry model"):
+        native_variable_geometry_prediction(op,[.02,12.,.7],[0.,0.,0.,20.],grid_id="synthetic")
+    counts=grp["counts"];data=np.ones((len(counts),2))*.01
+    with pytest.raises(ValueError,match="geometry fit operands"):
+        fit_conditional_variable_geometry(data,data,{"g":op,"r":op},None,
+             [.02,12.,.7]*2,[0.,0.,.7,20.],counts,grp["core"],grp["core"],
+             band_order=("g","r"),grid_id="synthetic",pixel_area_arcsec2=.64,free=True)

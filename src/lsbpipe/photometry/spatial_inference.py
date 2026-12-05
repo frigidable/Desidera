@@ -1048,3 +1048,202 @@ def native_external_sky_groups(image,safe,east,north,*,brick,tile_size,grid_id):
     return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
                 grid_id=grid_id,brick=brick,tile_size=int(tile_size),records=records,
                 groups=groups,counts=counts)
+
+
+def build_native_geometry_adjoint(grouping,kernel,east,north,*,grid_id):
+    """Geometry-independent exact sparse finite-PSF mean operator.
+
+    The caller reviews WCS, pixel ownership and the fixed disjoint grouping.
+    Analytic coordinate padding is allowed; observed pixels are never added.
+    The kernel is a finite normalized native PSF, not a wing calibration.
+    """
+    from scipy.ndimage import find_objects
+    from scipy.sparse import csr_matrix
+    groups,counts,keep=_hybrid_group_census(grouping,grid_id)
+    east,north=map(np.asarray,(east,north))
+    kernel=np.asarray(kernel)
+    if (east.shape!=groups.shape or north.shape!=groups.shape
+            or any(v.dtype.kind not in "fiu" or not np.isfinite(v).all() for v in (east,north))
+            or kernel.ndim!=2 or not kernel.size or kernel.dtype.kind not in "fiu"
+            or any(v%2!=1 for v in kernel.shape) or not np.isfinite(kernel).all()
+            or np.any(kernel<0) or not np.isclose(kernel.sum(),1.,rtol=1e-10,atol=1e-10)):
+        raise ValueError("Invalid native geometry coordinates or PSF")
+    hy,hx=np.array(kernel.shape)//2
+    yy,xx=np.nonzero(keep)
+    if yy.min()<hy or xx.min()<hx or yy.max()+hy>=groups.shape[0] or xx.max()+hx>=groups.shape[1]:
+        raise ValueError("Native geometry support lacks finite PSF crop padding")
+    ny,nx=groups.shape;hy,hx=np.array(kernel.shape)//2
+    indices=[];values=[];ptr=[0]
+    for j,sl in enumerate(find_objects(groups+1,max_label=len(counts))):
+        if sl is None:
+            raise ValueError("Empty group")
+        sy,sx=sl;ya,yb=sy.start,sy.stop;xa,xb=sx.start,sx.stop
+        ly,ry=max(0,ya-hy),min(ny,yb+hy);lx,rx=max(0,xa-hx),min(nx,xb+hx)
+        a=np.zeros((ry-ly,rx-lx))
+        a[ya-ly:yb-ly,xa-lx:xb-lx]=groups[sl]==j
+        adj=fftconvolve(a,kernel[::-1,::-1],mode="same")
+        if adj.min()<-1e-10:
+            raise ValueError("Negative native adjoint")
+        adj=np.maximum(adj,0.)/counts[j]
+        np.testing.assert_allclose(adj.sum(),1.,rtol=1e-10,atol=1e-10)
+        y,x=np.nonzero(adj>0)
+        indices.append((y+ly)*nx+x+lx)
+        values.append(adj[y,x]);ptr.append(ptr[-1]+len(x))
+    pix,inv=np.unique(np.concatenate(indices),return_inverse=True)
+    A=csr_matrix((np.concatenate(values),inv,np.asarray(ptr)),shape=(len(counts),len(pix)))
+    np.testing.assert_allclose(np.asarray(A.sum(axis=1)).ravel(),1.,rtol=1e-10,atol=1e-10)
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,counts=counts.copy(),matrix=A,
+                east_arcsec=east.ravel()[pix],north_arcsec=north.ravel()[pix],
+                model_pixel_indices=pix,shape=groups.shape)
+
+
+def _geometry_adjoint_operands(operator,grid_id,counts=None):
+    from scipy.sparse import isspmatrix_csr
+    if (not isinstance(operator,Mapping) or not isinstance(grid_id,str) or not grid_id.strip()
+            or operator.get("grid_id")!=grid_id or operator.get("status")!=STATUS
+            or operator.get("science_adopted") is not False
+            or operator.get("covariance_calibrated") is not False):
+        raise ValueError("Expected compatible diagnostic geometry operator")
+    A=operator["matrix"]
+    e,n,ng,pix=map(np.asarray,(operator["east_arcsec"],operator["north_arcsec"],
+                                operator["counts"],operator["model_pixel_indices"]))
+    shape=operator["shape"]
+    if (not isspmatrix_csr(A) or ng.ndim!=1 or ng.dtype.kind not in "iu" or np.any(ng<=0)
+            or not len(ng) or e.ndim!=1 or not e.size or n.shape!=e.shape
+            or pix.shape!=e.shape or pix.dtype.kind not in "iu" or np.any(pix<0)
+            or np.any(np.diff(pix)<=0) or len(shape)!=2 or np.any(pix>=np.prod(shape))
+            or A.shape!=(len(ng),len(e)) or not A.has_canonical_format
+            or not all(np.isfinite(v).all() for v in (A.data,e,n))
+            or np.any(A.data<0) or not np.allclose(np.asarray(A.sum(axis=1)).ravel(),1.,rtol=1e-10,atol=1e-10)
+            or (counts is not None and not np.array_equal(ng,counts))):
+        raise ValueError("Invalid native geometry operator or group census")
+    return A,e,n
+
+
+def _variable_geometry_prediction(operator,pars,node):
+    A,east,north=operator
+    x=east-node[0];y=north-node[1];pa=np.deg2rad(node[3])
+    rad=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/node[2])
+    # Exactly the frozen 0.25 arcsec sampled radial interpolation, but
+    # recomputed at every geometry. The model grid, not the data, changes.
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    return A@np.interp(rad,nodes,sersic_intensity(nodes,*pars))
+
+
+def native_variable_geometry_prediction(operator,pars,node,*,grid_id):
+    """Native group prediction at (east,north,q,PA), sampled every .25 arcsec."""
+    p,g=map(lambda v:np.asarray(v,float),(pars,node))
+    if (p.shape!=(3,) or g.shape!=(4,) or not np.isfinite(p).all()
+            or not np.isfinite(g).all() or np.any(p<=0) or not 0<g[2]<=1):
+        raise ValueError("Invalid native geometry model")
+    return _variable_geometry_prediction(_geometry_adjoint_operands(operator,grid_id),p,g)
+
+
+def fit_conditional_variable_geometry(data,sigma,operators,template,start,node,counts,core,profile,*,
+                                      band_order,grid_id,pixel_area_arcsec2,free):
+    """GEOM-08a target-only fixed or shared-free two-band scene fit.
+
+    Caller subtracts an explicit fixed sky model before fitting. The same
+    fixed observed groups and finite compact templates are used throughout.
+    Initial vector is six physical diffuse parameters, then two compact
+    fluxes if present. Centroid offsets +/-15 arcsec, q .25-.95 and relative
+    PA +/-90 degrees; original three starts and joint soft-L1 retained.
+    Flux extrapolation uses fitted q. No joint sky fit, remasking, PSF
+    changes, calibrated covariance, or adopted geometry/photometry.
+    """
+    from scipy.special import gammaincinv,gammaln
+    data,sigma,node,start=map(lambda v:np.asarray(v,float),(data,sigma,node,start))
+    counts,core,profile=map(np.asarray,(counts,core,profile))
+    bands=tuple(band_order)
+    area=float(pixel_area_arcsec2)
+    has=template is not None
+    base=8 if has else 6
+    if (isinstance(band_order,str) or len(bands)!=2 or len(set(bands))!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or not isinstance(operators,Mapping) or set(operators)!=set(bands)
+            or data.ndim!=2 or data.shape[1]!=2 or len(data)<4
+            or sigma.shape!=data.shape or counts.shape!=(len(data),)
+            or counts.dtype.kind not in "iu" or np.any(counts<=0)
+            or core.shape!=(len(data),) or core.dtype.kind!="b"
+            or profile.shape!=(len(data),) or profile.dtype.kind!="b" or np.any(profile&core)
+            or node.shape!=(4,) or start.shape!=(base,)
+            or not all(np.isfinite(v).all() for v in (data,sigma,node,start))
+            or np.any(sigma<=0) or not .25<node[2]<.95
+            or np.any(start[:6]<np.array([.0001,5.,.35]*2))
+            or np.any(start[:6]>np.array([2.,120.,4.]*2))
+            or (has and (np.any(start[6:]<0) or np.any(start[6:]>100)))
+            or not np.isfinite(area) or area<=0
+            or not isinstance(free,(bool,np.bool_))):
+        raise ValueError("Invalid conditional geometry fit operands")
+    if has:
+        template=np.asarray(template,float)
+        if (template.shape!=data.shape or not np.isfinite(template).all()
+                or np.any(template< -1e-12) or np.any(counts@template>1.+1e-10)):
+            raise ValueError("Invalid finite compact mean response")
+    ops=[_geometry_adjoint_operands(operators[b],grid_id,counts) for b in bands]
+    def total(i0,re,n,q,area):
+        bn=gammaincinv(2*n,.5)
+        return 2*np.pi*q*i0/area*n*re**2*np.exp(gammaln(2*n)-2*n*np.log(bn))
+    def joint_transform(z,f_scale=2.):
+        s=np.sum(z*z,axis=1)/f_scale**2
+        return z*np.sqrt(2/(np.sqrt(1+s)+1))[:,None]
+    # Optimize centroid offsets relative to the frozen node, in arcsec.
+    # PA is a relative angle with one complete 180-degree interval.
+    # q and centroid bounds are diagnostic, not population priors.
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if has else [],[-15.,-15.,.25,-90.] if free else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.,100.] if has else [],[15.,15.,.95,90.] if free else []]
+    def parts(z):
+        p=np.exp(z[:6].reshape(2,3))
+        g=np.array([node[0]+z[base],node[1]+z[base+1],z[base+2],node[3]+z[base+3]]) if free else node
+        gal=np.column_stack([_variable_geometry_prediction(ops[j],p[j],g) for j in range(2)])
+        comp=template*z[6:8] if has else np.zeros_like(gal)
+        residual=data-gal-comp
+        nuisance=np.zeros_like(residual);nuisance[profile]=np.maximum(residual[profile],0.)
+        return p,g,gal,comp,nuisance,residual-nuisance
+    def objective(z):
+        *_,r=parts(z)
+        return joint_transform(-r/sigma).ravel()
+    initial=np.r_[np.log(start[:6]),start[6:8] if has else []]
+    starts=([0.,0.,node[2],0.],[4.,-4.,max(.3,node[2]-.1),15.],
+            [-4.,4.,min(.9,node[2]+.1),-15.]) if free else ([],)
+    candidates=[]
+    for shift in starts:
+        z=np.r_[initial,shift]
+        z=np.minimum(np.maximum(z,lo+1e-8),hi-1e-8)
+        f=least_squares(objective,z,bounds=(lo,hi),x_scale="jac",max_nfev=250,
+                        ftol=1e-8,xtol=1e-8,gtol=1e-8)
+        candidates.append(f)
+    f=min(candidates,key=lambda v:v.cost)
+    p,g,gal,comp,nuisance,r=parts(f.x)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    close=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
+    # Zero compact amplitude is permitted; upper bound is not.
+    # PA at either seam is flagged rather than interpreted as physical bound.
+    boundary=bool(close[:6].any() or (has and np.any(100-f.x[6:8]<1e-5)) or (free and close[base:].any()))
+    flux=np.array([total(*v,g[2],area) for v in p])
+    obs=counts@data
+    sums=[counts@v for v in (gal,comp,nuisance,r)]
+    np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
+    result=dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,active_or_near_bounds=close,
+                jacobian_rank=rank,n_parameters=len(f.x),nfev=f.nfev,
+                scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                scaled_singular_values=singular,geometry_node=g,
+                geometry_delta=[g[0]-node[0],g[1]-node[1],g[2]-node[2],(g[3]-node[3]+90)%180-90],
+                parameters=p,compact_flux_nMgy=f.x[6:8] if has else [0.,0.],galaxy_total_nMgy=flux,
+                galaxy_AB=22.5-2.5*np.log10(flux),objective=float(2*f.cost),
+                all_start_objectives=[float(2*v.cost) for v in candidates],
+                all_start_success=[bool(v.success) for v in candidates],
+                observed_support_nMgy=obs,galaxy_support_nMgy=sums[0],compact_support_nMgy=sums[1],
+                nuisance_support_nMgy=sums[2],residual_signed_nMgy=sums[3],
+                galaxy_mean_nMgy_pix=gal,compact_mean_nMgy_pix=comp,
+                nuisance_mean_nMgy_pix=nuisance,residual_nMgy_pix=r)
+    result.update(band_order=bands,grid_id=grid_id,science_adopted=False,
+                  geometry_adopted=False,covariance_calibrated=False,independent_validation=False,
+                  conditional_covariance=None,galaxy_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
+                  compact_flux_kind="FINITE_COMPONENT_FLUX" if has else "NO_COMPACT_COMPONENT")
+    return result
