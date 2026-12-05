@@ -514,7 +514,8 @@ def test_native_hybrid_scene_frozen_and_direct_psf_oracle(dtype):
     nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
     k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
     kernels={"r":k,"g":k.T.copy()}
-    profile=np.exp(-nodes/4)-.05
+    # Ensure negative outer GROUP means, not merely negative individual pixels.
+    profile=np.exp(-nodes/4)-.10
     images={b:fftconvolve(np.interp(rad,nodes,profile),kernels[b],mode="same").astype(dtype)
             for b in bands}
     ivars={b:(1.3+x*.7+y*.2).astype(dtype) for b in bands}
@@ -533,7 +534,9 @@ def test_native_hybrid_scene_frozen_and_direct_psf_oracle(dtype):
         direct=fftconvolve(np.interp(rad,nodes,profile),kernels[b],mode="same")
         np.testing.assert_allclose(R[j]@profile,ns["group_mean"](direct,g,n),rtol=1e-10,atol=1e-12)
         np.testing.assert_allclose(n@mu,images[b][use].astype(float).sum(),atol=1e-12)
-    assert np.any(stats["mean"]<0)
+    # Require both signs independently in each band after aggregation.
+    assert np.all(np.any(stats["mean"]<0,axis=0))
+    assert np.all(np.any(stats["mean"]>0,axis=0))
     assert not grp["science_adopted"] and not stats["covariance_calibrated"]
 
 
