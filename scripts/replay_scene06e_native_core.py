@@ -78,10 +78,14 @@ def main():
     parser.add_argument("--directory",type=Path,required=True)
     parser.add_argument("--receipt",type=Path,required=True)
     parser.add_argument("--preflight-only",action="store_true")
-    parser.add_argument("--sky07",action="store_true",help="Replay frozen SKY-07a instead of SCENE-06e")
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--sky07",action="store_true",help="Replay frozen SKY-07a instead of SCENE-06e")
+    mode.add_argument("--geom08a",action="store_true",help="Replay frozen GEOM-08a instead of SCENE-06e")
     args=parser.parse_args()
     if args.sky07:
         return replay_sky07(args)
+    if args.geom08a:
+        return replay_geom08a(args)
     root=args.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parents[1]
     def git(*a):
@@ -474,6 +478,169 @@ def replay_sky07(args):
           json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
                           historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
                           historical_sha256=SKY_ARCHIVE_SHA,science_adopted=False,
+                          covariance_calibrated=False,independent_validation=False),
+                     allow_nan=False),flush=True)
+    return 2 if hold else 0
+
+
+GEOM08A_ARCHIVE_SHA="b6c1fef87188d3095c743cf5f4a2d6635d3cdc6a27e3b88dad072160c1ff23c8"
+GEOM08A_PARENT_NAMES=SKY_PARENT_NAMES+("joint-sky-report","sky-recovery-report")
+GEOM08A_HISTORY_FIELDS=("parent_sha256","support_sha256","observed_pixels","candidate_source",
+                         "group_keys","counts","formal_mean_variance","raw_mean_nMgy_pix",
+                         "compact_response","scales","skies","geom08_self_test_pass",
+                         "geom08_status","geom08_baseline_response_pass","geom08_max_forward_error",
+                         "geom08_reference_node","geom08_adjoint","geom08_fits","n_geom08_attempts")
+
+
+def compare_geometry_adjoint(got,ref):
+    """Compare sparse storage without materializing dense matrices."""
+    A,e,n=ref
+    B=got["matrix"]
+    if A.shape!=B.shape:
+        raise ValueError("Geometry adjoint shape mismatch")
+    for a,b in ((B.data,A.data),(B.indices,A.indices),(B.indptr,A.indptr),
+                (got["east_arcsec"],e),(got["north_arcsec"],n)):
+        np.testing.assert_array_equal(a,b)
+    return dict(n_active_model_pixels=int(B.shape[1]),nnz=int(B.nnz))
+
+
+def replay_geom08a(args):
+    """Pair target-only fixed/free geometry fits, using original sky parents."""
+    from lsbpipe.photometry.spatial_inference import (
+        build_native_geometry_adjoint,native_variable_geometry_prediction,
+        fit_conditional_variable_geometry)
+    from lsbpipe.photometry.uncertainty_budget import STATUS
+    import benchmark_bk5n_joint_scene as driver
+    root=args.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parents[1]
+    def git(*a):
+        return subprocess.check_output(["git","-C",str(repo),*a],text=True).strip()
+    head=git("rev-parse","HEAD")
+    if (git("status","--porcelain") or
+            git("rev-parse","HEAD:scripts/benchmark_bk5n_joint_scene.py")!=DRIVER_BLOB):
+        raise ValueError("Clean checkout and frozen driver required")
+    if file_sha(args.receipt)!=GEOM08A_ARCHIVE_SHA:
+        raise ValueError("Unexpected immutable GEOM-08a receipt")
+    hist=read_zip(args.receipt,"joint-scene.json")
+    digests={k:getattr(driver,PARENTS[k]) for k in GEOM08A_PARENT_NAMES}
+    parents=resolve_parents(root,digests)
+    lineage={k:digests[k+"-report"] for k in ("download","scene","aperture",
+                  "moffat","geometry","target","injection","central")}
+    lineage.update(joint_scene=digests["scene-baseline-report"],
+                   scene_morphology=digests["scene-morphology-report"],
+                   target_scene=digests["target-scene-report"],
+                   joint_sky=digests["joint-sky-report"],
+                   sky_recovery=digests["sky-recovery-report"])
+    if (hist["parent_sha256"]!=lineage or hist["git_dirty"] or not hist["originals_unchanged"]
+            or hist["git_commit"]!="a6e393f8e6634cc40e27e454d25e3b9df2dc3958"
+            or hist["science_adopted"] or hist["covariance_calibrated"]
+            or hist["geometry_adopted"] or hist["masked_flux_reconstructed"]
+            or hist["independent_validation"] or not hist["geom08_self_test_pass"]
+            or not hist["geom08_baseline_response_pass"] or hist["geom08_status"]!="DIAGNOSTIC_NOT_ADOPTED"
+            or hist["n_geom08_attempts"]!=16 or hist["observed_pixels"]!=171884
+            or tuple(hist["target"])!=driver.TARGET
+            or (hist["release"],hist["region"],hist["brick"])!=(driver.RELEASE,driver.REGION,driver.BRICK)):
+        raise ValueError("Inadmissible historical GEOM-08a")
+    if len(hist["geom08_fits"])!=8 or any(
+            rows[mode]["status"]!="DIAGNOSTIC_NOT_ADOPTED"
+            for rows in hist["geom08_fits"].values() for mode in ("fixed","free")):
+        raise ValueError("Historical geometry fit census differs")
+    bands=tuple(driver.FIT_BANDS)
+    if bands!=("g","r"):
+        raise ValueError("Unexpected band order")
+    grid=read_zip(parents["aperture-report"],"aperture-report.json")["native_grid"]
+    print("GEOM08A_PREFLIGHT_PASS",json.dumps(dict(parents={k:str(v) for k,v in parents.items()},
+             fits=16,git_commit=head)),flush=True)
+    if args.preflight_only:
+        return 0
+    same=dict(float_values=0,discrete_values=0,max_abs=0.)
+    archive=dict(float_values=0,discrete_values=0,violations=0)
+    fields,issues={},[]
+    counts=dict(adjoints=0,reference_predictions=0,fits=0,fixed_fits=0,free_fits=0)
+    matrices=[]
+    operators={}
+    old_adj,old_predict,old_fit=driver.native_geometry_adjoint,driver.variable_geometry_prediction,driver.fit_variable_geometry
+    old_run,old_test=driver.run_geom08,driver.geom08_self_test
+
+    def run(out,previous,scene,groups,n,core,nodes,response,data,formal,scales,node,area,east,north,kernels):
+        grouping=dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                      grid_id=grid,groups=groups,counts=n)
+
+        def adj(g,ng,k,e,nn):
+            np.testing.assert_array_equal(g,groups)
+            np.testing.assert_array_equal(ng,n)
+            j=counts["adjoints"]
+            if j>=2:
+                raise RuntimeError("Unexpected geometry adjoint call")
+            ref=old_adj(g,ng,k,e,nn)
+            got=build_native_geometry_adjoint(grouping,k,e,nn,grid_id=grid)
+            matrices.append(compare_geometry_adjoint(got,ref))
+            counts["adjoints"]+=1
+            tup=(got["matrix"],got["east_arcsec"],got["north_arcsec"])
+            operators[id(tup[0])]=got
+            return tup
+
+        def predict(op,p,g):
+            ref=old_predict(op,p,g)
+            got=native_variable_geometry_prediction(operators[id(op[0])],p,g,grid_id=grid)
+            np.testing.assert_array_equal(got,ref)
+            counts["reference_predictions"]+=1
+            return got
+
+        def fit(d,s,ops,t,start,g,ng,profile,pixel_area,free,**kw):
+            if kw:
+                raise RuntimeError("Unexpected target geometry fit mode")
+            # Avoid patching the inner frozen predictor: both optimizers
+            # evaluate their own implementations on the same sparse inputs.
+            with patch.object(driver,"variable_geometry_prediction",old_predict):
+                ref=old_fit(d,s,ops,t,start,g,ng,profile,pixel_area,free)
+            got=fit_conditional_variable_geometry(d,s,{b:operators[id(op[0])]
+                    for b,op in zip(bands,ops)},t,start,g,ng,core,profile,
+                    band_order=bands,grid_id=grid,pixel_area_arcsec2=pixel_area,free=free)
+            val={k:got[k] for k in ref}
+            compare_tree(val,ref,"fit/"+str(counts["fits"]),same,exact=True)
+            if val["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                raise RuntimeError("Historical geometry fit eligibility changed")
+            counts["fits"]+=1
+            counts["free_fits" if free else "fixed_fits"]+=1
+            return val
+
+        def self_test():
+            with patch.object(driver,"native_geometry_adjoint",old_adj), \
+                 patch.object(driver,"variable_geometry_prediction",old_predict), \
+                 patch.object(driver,"fit_variable_geometry",old_fit):
+                return old_test()
+
+        with patch.object(driver,"native_geometry_adjoint",adj), \
+             patch.object(driver,"variable_geometry_prediction",predict), \
+             patch.object(driver,"fit_variable_geometry",fit), \
+             patch.object(driver,"geom08_self_test",self_test):
+            old_run(out,previous,scene,groups,n,core,nodes,response,data,formal,scales,node,area,east,north,kernels)
+        expected=dict(adjoints=2,reference_predictions=16,fits=16,fixed_fits=8,free_fits=8)
+        if counts!=expected or out["n_geom08_attempts"]!=16 or matrices!=out["geom08_adjoint"]:
+            raise RuntimeError("Incomplete GEOM-08a native replay: "+str(counts))
+        for key in GEOM08A_HISTORY_FIELDS:
+            audit_complete(out[key],hist[key],key,archive,fields,issues)
+
+    argv=[str(repo/"scripts"/"benchmark_bk5n_joint_scene.py"),"--directory",str(root)]
+    for name,path in parents.items():
+        argv.extend(["--"+name,str(path)])
+    with patch.object(driver,"run_geom08",run),patch.object(sys,"argv",argv):
+        code=driver.main()
+    if code!=0 or counts["fits"]!=16:
+        raise RuntimeError("Incomplete frozen GEOM-08a driver")
+    for k,path in parents.items():
+        if file_sha(path)!=digests[k]:
+            raise RuntimeError("Parent changed: "+k)
+    if file_sha(args.receipt)!=GEOM08A_ARCHIVE_SHA or git("status","--porcelain") or git("rev-parse","HEAD")!=head:
+        raise RuntimeError("Historical archive or checkout changed")
+    print("GEOM08A_CURRENT_CORE_PARITY_PASS",json.dumps(dict(counts=counts,adjoint=matrices,
+                      same_run=same),allow_nan=False),flush=True)
+    hold=bool(archive["violations"] or issues)
+    print("GEOM08A_HISTORICAL_HOLD" if hold else "GEOM08A_NATIVE_CORE_PARITY_PASS",
+          json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
+                          historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
+                          historical_sha256=GEOM08A_ARCHIVE_SHA,science_adopted=False,
                           covariance_calibrated=False,independent_validation=False),
                      allow_nan=False),flush=True)
     return 2 if hold else 0

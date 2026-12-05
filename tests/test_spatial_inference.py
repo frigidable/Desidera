@@ -917,3 +917,24 @@ def test_native_geometry_vetoes():
         fit_conditional_variable_geometry(data,data,{"g":op,"r":op},None,
              [.02,12.,.7]*2,[0.,0.,.7,20.],counts,grp["core"],grp["core"],
              band_order=("g","r"),grid_id="synthetic",pixel_area_arcsec2=.64,free=True)
+
+def test_geom08a_sparse_replay_contract():
+    import importlib.util
+    import sys
+    path=Path(__file__).resolve().parents[1]/"scripts"/"replay_scene06e_native_core.py"
+    spec=importlib.util.spec_from_file_location("geom08a_replay_test",path)
+    mod=importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
+    assert len(mod.GEOM08A_PARENT_NAMES)==13
+    assert set(mod.GEOM08A_PARENT_NAMES)<=set(mod.PARENTS)
+    _,_,_,_,op=_geometry_fixture()
+    A=op["matrix"]
+    ref=(A.copy(),op["east_arcsec"].copy(),op["north_arcsec"].copy())
+    assert mod.compare_geometry_adjoint(op,ref)==dict(n_active_model_pixels=A.shape[1],nnz=A.nnz)
+    ref[0].data[0]+=1e-12
+    with pytest.raises(AssertionError):
+        mod.compare_geometry_adjoint(op,ref)
