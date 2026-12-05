@@ -637,3 +637,24 @@ def test_fixed_scene_vetoes_and_unidentifiable_compact_component():
         fit_conditional_fixed_scene(*bad,**kw)
     with pytest.raises(ValueError,match="fixed scene operands"):
         fit_conditional_fixed_scene(*args,**dict(kw,axis_ratio=0.))
+
+
+def test_scene06e_replay_history_audits_after_discrete_mismatch():
+    import importlib.util
+    import sys
+    path=Path(__file__).resolve().parents[1]/"scripts"/"replay_scene06e_native_core.py"
+    spec=importlib.util.spec_from_file_location("scene06e_replay_test",path)
+    mod=importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
+    stats=dict(float_values=0,discrete_values=0,violations=0)
+    fields,issues={},[]
+    mod.audit_complete(dict(nfev=3,flux=np.array([1.,2.001]),ok=True),
+                       dict(nfev=4,flux=[1.,2.],ok=True),"fit",stats,fields,issues)
+    assert stats==dict(float_values=2,discrete_values=1,violations=1)
+    assert len(issues)==1 and issues[0]["path"]=="fit/nfev"
+    assert fields["flux"]["violations"]==1
+    assert len(mod.PARENT_NAMES)==10 and set(mod.PARENT_NAMES)<=set(mod.PARENTS)
