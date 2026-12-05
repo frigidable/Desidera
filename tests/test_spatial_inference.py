@@ -750,3 +750,65 @@ def test_joint_sky_holdout_is_prediction_only_and_vetoes():
     b=list(a);b[9]={"g":dict(a[9]["g"],variance=np.zeros(64)),"r":a[9]["r"]}
     with pytest.raises(ValueError,match="external sky operands"):
         fit_conditional_joint_sky(*b,**kw)
+
+def test_native_external_sky_groups_frozen_and_padded_psf():
+    from lsbpipe.photometry.spatial_inference import (
+        native_external_sky_groups,native_hybrid_group_means,native_hybrid_radial_response)
+    from lsbpipe.photometry.residual_sky_diagnostic import features
+    from scipy.signal import fftconvolve
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_scene_sky.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    ns=dict(np=np,TILE=4,features=features)
+    exec(compile(ast.Module(body=[v for v in tree.body if isinstance(v,ast.FunctionDef)
+                                 and v.name=="blocks"],type_ignores=[]),str(path),"exec"),ns)
+    y,x=np.indices((13,13))
+    e=x-6.5;n=y-4.
+    data=(x*.03-y*.04).astype(np.float32)
+    safe=np.ones_like(x,bool)
+    safe[0:4,0:4]=False
+    safe[0:2,0:4]=True
+    safe[8:12,8:12]=False
+    data[~safe]=np.nan
+    got=native_external_sky_groups(data,safe,e,n,brick="test",tile_size=4,grid_id="synthetic")
+    assert got["records"]==ns["blocks"](data,safe,e,n,"test")
+    assert len(got["records"])==5
+    assert np.all(got["groups"][12,:]==-1) and np.all(got["groups"][:,12]==-1)
+    assert np.all(got["groups"][:,4:8]==-1)
+    assert np.all(got["groups"][8:12,8:12]==-1)
+    ivar=(2.+x*.1+y*.2).astype(np.float32)
+    ivar[~safe]=0
+    stats=native_hybrid_group_means(got,{"g":data},ivars={"g":ivar},
+                                  band_order=("g",),grid_id="synthetic")
+    keep=got["groups"]>=0
+    idx=got["groups"][keep];counts=got["counts"]
+    var=np.divide(1.,ivar,out=np.zeros_like(ivar,dtype=float),where=ivar>0)
+    np.testing.assert_array_equal(stats["formal_mean_variance"][:,0],
+                   np.bincount(idx,weights=var[keep])/counts/counts)
+    padded=dict(got,groups=np.pad(got["groups"],2,constant_values=-1))
+    yy,xx=np.indices(padded["groups"].shape)
+    rad=np.hypot(xx-8.,yy-8.)
+    nodes=np.arange(0.,rad.max()+2.,.25)
+    k=np.array([[0.,0.,0.],[.1,.6,.2],[0.,.1,0.]])
+    R=native_hybrid_radial_response(padded,rad,nodes,{"g":k},
+                          band_order=("g",),grid_id="synthetic")["response"][0]
+    v=np.exp(-nodes/3.)
+    direct=fftconvolve(np.interp(rad,nodes,v),k,mode="same")
+    keep=padded["groups"]>=0
+    expected=np.bincount(padded["groups"][keep],weights=direct[keep])/counts
+    np.testing.assert_allclose(R@v,expected,rtol=1e-10,atol=1e-12)
+
+
+def test_native_external_sky_empty_and_invalid_support():
+    from lsbpipe.photometry.spatial_inference import native_external_sky_groups
+    y,x=np.indices((8,8))
+    safe=np.zeros_like(x,bool)
+    kw=dict(brick="test",tile_size=4,grid_id="synthetic")
+    got=native_external_sky_groups(x,safe,x,y,**kw)
+    assert not got["records"] and not got["counts"].size
+    assert np.all(got["groups"]==-1)
+    with pytest.raises(ValueError,match="external sky operands"):
+        native_external_sky_groups(x,safe.astype(int),x,y,**kw)
+    safe[:4,:4]=True
+    bad=x.astype(float);bad[0,0]=np.nan
+    with pytest.raises(ValueError,match="external sky operands"):
+        native_external_sky_groups(bad,safe,x,y,**kw)

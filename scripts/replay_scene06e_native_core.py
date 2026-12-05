@@ -78,7 +78,10 @@ def main():
     parser.add_argument("--directory",type=Path,required=True)
     parser.add_argument("--receipt",type=Path,required=True)
     parser.add_argument("--preflight-only",action="store_true")
+    parser.add_argument("--sky07",action="store_true",help="Replay frozen SKY-07a instead of SCENE-06e")
     args=parser.parse_args()
+    if args.sky07:
+        return replay_sky07(args)
     root=args.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parents[1]
     def git(*a):
@@ -266,6 +269,211 @@ def main():
           json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
                           historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
                           historical_sha256=ARCHIVE_SHA,science_adopted=False,
+                          covariance_calibrated=False,independent_validation=False),
+                     allow_nan=False),flush=True)
+    return 2 if hold else 0
+
+
+SKY_ARCHIVE_SHA="29961788bdc3cf7f4bcb7b698a7914bf56e16e4b1b95ec57e31ad4c1e606dd0a"
+SKY_PARENT_NAMES=PARENT_NAMES+("target-scene-report",)
+SKY_HISTORY_FIELDS=("parent_sha256","support_sha256","observed_pixels","candidate_source",
+                    "group_keys","counts","formal_mean_variance","raw_mean_nMgy_pix",
+                    "compact_response","scales","skies","sky07_external","sky07_target_design",
+                    "sky07_fits","sky07_self_test_pass","sky07_external_replay_pass",
+                    "sky07_status","n_sky07_attempts")
+
+
+def replay_sky07(args):
+    """Reconstruct external native support and pair only SKY-07a fits."""
+    from lsbpipe.photometry.spatial_inference import (
+        native_external_sky_groups,fit_conditional_joint_sky)
+    import benchmark_bk5n_joint_scene as driver
+    import benchmark_bk5n_scene_sky as screening
+    root=args.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parents[1]
+    def git(*a):
+        return subprocess.check_output(["git","-C",str(repo),*a],text=True).strip()
+    head=git("rev-parse","HEAD")
+    if (git("status","--porcelain") or
+            git("rev-parse","HEAD:scripts/benchmark_bk5n_joint_scene.py")!=DRIVER_BLOB or
+            git("rev-parse","HEAD:scripts/benchmark_bk5n_scene_sky.py")!="630848079afb694f834e47ba7bf36266b0ed804f"):
+        raise ValueError("Clean checkout and frozen drivers required")
+    if file_sha(args.receipt)!=SKY_ARCHIVE_SHA:
+        raise ValueError("Unexpected immutable SKY-07a receipt")
+    hist=read_zip(args.receipt,"joint-scene.json")
+    digests={k:getattr(driver,PARENTS[k]) for k in SKY_PARENT_NAMES}
+    parents=resolve_parents(root,digests)
+    lineage={k:digests[k+"-report"] for k in ("download","scene","aperture",
+               "moffat","geometry","target","injection","central","target-scene")
+               if k!="target-scene"}
+    lineage.update(joint_scene=digests["scene-baseline-report"],
+                   scene_morphology=digests["scene-morphology-report"],
+                   target_scene=digests["target-scene-report"])
+    if (hist["parent_sha256"]!=lineage or hist["git_dirty"] or not hist["originals_unchanged"]
+            or hist["git_commit"]!="f0133d647a4668eea061ba090aff5465e2fa486f"
+            or hist["science_adopted"] or hist["covariance_calibrated"]
+            or hist["geometry_adopted"] or hist["masked_flux_reconstructed"]
+            or hist["independent_validation"] or not hist["sky07_self_test_pass"]
+            or not hist["sky07_external_replay_pass"] or hist["sky07_status"]!="DIAGNOSTIC_NOT_ADOPTED"
+            or hist["n_sky07_attempts"]!=40 or hist["observed_pixels"]!=171884
+            or tuple(hist["target"])!=driver.TARGET
+            or (hist["release"],hist["region"],hist["brick"])!=(driver.RELEASE,driver.REGION,driver.BRICK)):
+        raise ValueError("Inadmissible historical SKY-07a")
+    bands=tuple(driver.FIT_BANDS)
+    if bands!=("g","r") or tuple(screening.BRICKS)!=("1508p682","1515p682"):
+        raise ValueError("Unexpected band or brick order")
+    grid=read_zip(parents["aperture-report"],"aperture-report.json")["native_grid"]
+    print("SKY07A_PREFLIGHT_PASS",json.dumps(dict(parents={k:str(v) for k,v in parents.items()},
+             joint_fits=40,git_commit=head)),flush=True)
+    if args.preflight_only:
+        return 0
+    same=dict(float_values=0,discrete_values=0,max_abs=0.)
+    archive=dict(float_values=0,discrete_values=0,violations=0)
+    fields,issues={},[]
+    counts=dict(external_crops=0,nonempty_crops=0,external_responses=0,
+                external_statistics=0,external_blocks=0,external_pixels=0,
+                fits=0,full_fits=0,holdout_fits=0)
+    seen=set()
+    last={}
+    pieces={b:[] for b in bands}
+    old_sky,old_fit,old_run=driver.sky_native_blocks,driver.joint_sky_fit,driver.run_sky07
+    old_test,old_load,old_response=driver.sky07_self_test,driver.load_native_legacy_quartet,driver.response_matrix
+    old_blocks=screening.blocks
+
+    def external(root,sc,kernels,node,entries,**kw):
+        if kw:
+            raise RuntimeError("Unexpected free-geometry sky mode")
+
+        def load(*a,**k):
+            frame=old_load(*a,**k)
+            last.clear()
+            last.update(frame=frame,band=k["band"],brick=k["brick"])
+            return frame
+
+        def blocks(data,safe,east,north,brick):
+            frame,b=last["frame"],last["band"]
+            if last["brick"]!=brick or (b,brick) in seen:
+                raise RuntimeError("External crop identity or census mismatch")
+            seen.add((b,brick))
+            br=sc["bands"][b]["bricks"][brick]
+            gid=frame.native_grid_fingerprint
+            if gid!=br["native_grid"]:
+                raise RuntimeError("External grid mismatch")
+            x0,y0,x1,y1=br["window_xyxy"]
+            got=native_external_sky_groups(data,safe,east,north,brick=brick,
+                                            tile_size=screening.TILE,grid_id=gid)
+            ref=old_blocks(data,safe,east,north,brick)
+            compare_tree(got["records"],ref,"blocks/"+b+"/"+brick,same,exact=True)
+            counts["external_crops"]+=1
+            counts["external_blocks"]+=len(ref)
+            counts["external_pixels"]+=int(got["counts"].sum())
+            last["grouping"]=got
+            if ref:
+                st=native_hybrid_group_means(got,{b:data},
+                    ivars={b:frame.invvar_nMgy2[y0:y1,x0:x1]},band_order=(b,),grid_id=gid)
+                counts["nonempty_crops"]+=1
+                counts["external_statistics"]+=1
+                pieces[b].append(dict(mean=st["mean"][:,0],variance=st["formal_mean_variance"][:,0],
+                                      records=got["records"]))
+            return got["records"]
+
+        def response(rad,nodes,groups,n,kernel):
+            got=last.pop("grouping")
+            dy,dx=np.asarray(groups.shape)-np.asarray(got["groups"].shape)
+            if dy<0 or dx<0 or dy%2 or dx%2:
+                raise RuntimeError("Unexpected analytic padding")
+            padded=np.pad(got["groups"],((dy//2,dy//2),(dx//2,dx//2)),constant_values=-1)
+            np.testing.assert_array_equal(padded,groups)
+            np.testing.assert_array_equal(got["counts"],n)
+            b=last["band"]
+            native=native_hybrid_radial_response(dict(got,groups=padded),rad,nodes,{b:kernel},
+                                    band_order=(b,),grid_id=got["grid_id"])["response"][0]
+            ref=old_response(rad,nodes,groups,n,kernel)
+            np.testing.assert_array_equal(native,ref)
+            pieces[b][-1].update(nodes=nodes,response=native)
+            counts["external_responses"]+=1
+            return native
+
+        with patch.object(screening,"blocks",blocks),patch.object(driver,"load_native_legacy_quartet",load), \
+             patch.object(driver,"response_matrix",response):
+            result=old_sky(root,sc,kernels,node,entries)
+        last.clear()
+        if seen!={(b,brick) for b in bands for brick in screening.BRICKS}:
+            raise RuntimeError("Incomplete external brick/band coverage")
+        for b,t in result.items():
+            pp=pieces[b]
+            expected=np.concatenate([p["variance"] for p in pp])
+            np.testing.assert_array_equal(expected,t["variance"])
+            # Native record mean uses NumPy mean in original pixel precision;
+            # the group-mean cross-check uses double accumulation, as P2.0.
+            np.testing.assert_allclose(np.concatenate([p["mean"] for p in pp]),t["data"],
+                                       rtol=1e-10,atol=1e-12)
+            nodes=max((p["nodes"] for p in pp),key=len)
+            for p in pp:
+                np.testing.assert_array_equal(nodes[:len(p["nodes"])],p["nodes"])
+            np.testing.assert_array_equal(nodes,t["nodes"])
+            merged=np.concatenate([np.pad(p["response"],((0,0),(0,len(nodes)-len(p["nodes"])))) for p in pp])
+            np.testing.assert_array_equal(merged,t["response"])
+        return result
+
+    def fit(data,sigma,response,nodes,template,start,n,core,node,area,X,sky,noise,degree,profile,omit=None,**kw):
+        if kw:
+            raise RuntimeError("Unexpected SKY-07a fit mode")
+        ref=old_fit(data,sigma,response,nodes,template,start,n,core,node,area,
+                    X,sky,noise,degree,profile,omit=omit)
+        got=fit_conditional_joint_sky(data,sigma,response,nodes,template,start,n,core,
+                    X,sky,noise,degree,profile,band_order=bands,grid_id=grid,
+                    axis_ratio=node[2],pixel_area_arcsec2=area,omit=omit)
+        val={k:got[k] for k in ref}
+        compare_tree(val,ref,"fit/"+str(counts["fits"]),same,exact=True)
+        if val["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+            raise RuntimeError("Historical joint sky fit eligibility changed")
+        counts["fits"]+=1
+        counts["full_fits" if omit is None else "holdout_fits"]+=1
+        return val
+
+    def self_test():
+        with patch.object(driver,"joint_sky_fit",old_fit):
+            return old_test()
+
+    def run(out,*a,**kw):
+        with patch.object(driver,"sky_native_blocks",external),patch.object(driver,"joint_sky_fit",fit), \
+             patch.object(driver,"sky07_self_test",self_test):
+            old_run(out,*a,**kw)
+        if (counts["external_crops"]!=4 or counts["external_responses"]!=counts["nonempty_crops"]
+                or counts["external_statistics"]!=counts["nonempty_crops"]
+                or counts["external_blocks"]!=492 or counts["external_pixels"]!=1542077
+                or counts["fits"]!=40 or counts["full_fits"]!=8 or counts["holdout_fits"]!=32
+                or out["n_sky07_attempts"]!=40):
+            raise RuntimeError("Incomplete SKY-07a native replay: "+str(counts))
+        for b,nb,npix,qc in (("g",226,681275,[48,63,55,60]),("r",266,860802,[60,73,65,68])):
+            t=out["sky07_external"][b]
+            if (len(t["records"])!=nb or sum(v["n"] for v in t["records"])!=npix
+                    or not t["full_target_hull"]
+                    or np.bincount(t["quadrant"],minlength=4).tolist()!=qc):
+                raise RuntimeError("Historical external support census changed: "+b)
+        for key in SKY_HISTORY_FIELDS:
+            audit_complete(out[key],hist[key],key,archive,fields,issues)
+
+    argv=[str(repo/"scripts"/"benchmark_bk5n_joint_scene.py"),"--directory",str(root)]
+    for name,path in parents.items():
+        argv.extend(["--"+name,str(path)])
+    with patch.object(driver,"run_sky07",run),patch.object(sys,"argv",argv):
+        code=driver.main()
+    if code!=0 or counts["fits"]!=40:
+        raise RuntimeError("Incomplete frozen SKY-07a driver")
+    for k,path in parents.items():
+        if file_sha(path)!=digests[k]:
+            raise RuntimeError("Parent changed: "+k)
+    if file_sha(args.receipt)!=SKY_ARCHIVE_SHA or git("status","--porcelain") or git("rev-parse","HEAD")!=head:
+        raise RuntimeError("Historical archive or checkout changed")
+    print("SKY07A_CURRENT_CORE_PARITY_PASS",json.dumps(dict(counts=counts,same_run=same),
+                                                       allow_nan=False),flush=True)
+    hold=bool(archive["violations"] or issues)
+    print("SKY07A_HISTORICAL_HOLD" if hold else "SKY07A_NATIVE_CORE_PARITY_PASS",
+          json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
+                          historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
+                          historical_sha256=SKY_ARCHIVE_SHA,science_adopted=False,
                           covariance_calibrated=False,independent_validation=False),
                      allow_nan=False),flush=True)
     return 2 if hold else 0

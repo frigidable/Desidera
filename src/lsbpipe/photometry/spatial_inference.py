@@ -1001,3 +1001,50 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
                 target_nuisance_mean_nMgy_pix=nuisance,target_residual_nMgy_pix=res,external=ext_rows)
     result.update(metadata)
     return result
+
+def native_external_sky_groups(image,safe,east,north,*,brick,tile_size,grid_id):
+    """P2.0/SKY-07a complete crop-local tiles, at least half safe area.
+
+    Preserve ordered observed block records, including signed native means,
+    medians and six averaged tangent-plane features, with coordinates in
+    arcsec. Reject tiles crossing either quadrant axis. Caller supplies
+    the immutable reviewed owned safe mask; no mask construction, WCS
+    interpolation, source classification or background adoption here.
+    The returned labels can be padded with -1 for analytic PSF response;
+    measurements must remain on the original crop. Empty crops are
+    represented by empty records and zero counts, not fabricated blocks.
+    """
+    from .residual_sky_diagnostic import features
+    data,use,e,n=map(np.asarray,(image,safe,east,north))
+    if (data.ndim!=2 or use.shape!=data.shape or use.dtype.kind!="b"
+            or e.shape!=data.shape or n.shape!=data.shape
+            or any(v.dtype.kind not in "fiu" or not np.isfinite(v[use]).all()
+                   for v in (data,e,n))
+            or not isinstance(brick,str) or not brick.strip()
+            or not isinstance(grid_id,str) or not grid_id.strip()
+            or isinstance(tile_size,(bool,np.bool_))
+            or not isinstance(tile_size,(int,np.integer)) or tile_size<1):
+        raise ValueError("Invalid native external sky operands")
+    records=[]
+    groups=np.full(data.shape,-1,int)
+    ny,nx=data.shape
+    for y in range(0,ny-tile_size+1,tile_size):
+        for x in range(0,nx-tile_size+1,tile_size):
+            sl=np.s_[y:y+tile_size,x:x+tile_size]
+            m=use[sl]
+            if m.sum()<tile_size*tile_size/2: continue
+            ee,nn=e[sl][m],n[sl][m]
+            if (ee.min()<0<=ee.max()) or (nn.min()<0<=nn.max()): continue
+            v=data[sl][m]
+            groups[sl][m]=len(records)
+            records.append(dict(brick=brick,tile_x_pix=x,tile_y_pix=y,
+                x_pix=float(ee.mean()),y_pix=float(nn.mean()),
+                quadrant=int(ee.mean()>=0)+2*int(nn.mean()>=0),
+                n=int(m.sum()),mean_nMgy_pix=float(v.mean()),
+                median_nMgy_pix=float(np.median(v)),design=features(ee,nn).mean(axis=0).tolist()))
+    counts=np.asarray([r["n"] for r in records],int)
+    if not np.array_equal(np.bincount(groups[groups>=0],minlength=len(counts)),counts):
+        raise RuntimeError("External sky group census mismatch")
+    return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                grid_id=grid_id,brick=brick,tile_size=int(tile_size),records=records,
+                groups=groups,counts=counts)
