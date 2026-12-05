@@ -658,3 +658,95 @@ def test_scene06e_replay_history_audits_after_discrete_mismatch():
     assert len(issues)==1 and issues[0]["path"]=="fit/nfev"
     assert fields["flux"]["violations"]==1
     assert len(mod.PARENT_NAMES)==10 and set(mod.PARENT_NAMES)<=set(mod.PARENTS)
+
+def _frozen_joint_sky():
+    from scipy.special import gammaincinv,gammaln
+    root=Path(__file__).resolve().parents[1]/"scripts"
+    ns=dict(np=np,least_squares=least_squares,sersic_intensity=sersic_intensity,
+            gammaincinv=gammaincinv,gammaln=gammaln,FIT_BANDS=("g","r"))
+    for file,names in (("benchmark_kdg61_spatial_injection.py",{"total","joint_transform"}),
+                       ("benchmark_bk5n_robust_scale.py",{"transformed"}),
+                       ("benchmark_bk5n_joint_scene.py",{"joint_sky_fit"})):
+        tree=ast.parse((root/file).read_text(encoding="utf-8"))
+        funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name in names]
+        assert {v.name for v in funcs}==names
+        # The frozen solver imports transformed locally; supply the identical
+        # AST-extracted helper without importing the full benchmark driver.
+        for f in funcs:
+            if f.name=="joint_sky_fit":
+                f.body=[v for v in f.body if not (isinstance(v,ast.ImportFrom)
+                         and v.module=="benchmark_bk5n_robust_scale")]
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),file,"exec"),ns)
+    return ns["joint_sky_fit"]
+
+
+def _joint_sky_fixture(degree,compact,profiled):
+    nodes=np.arange(0.,201.)
+    p=np.array([[.018,26.,.7],[.032,30.,.9]])
+    R=np.eye(len(nodes))
+    X=np.column_stack((np.ones(100),np.linspace(-.8,.8,100),np.sin(np.arange(100))))
+    c=np.array([[.0002,.00003,-.00004],[-.0001,.00004,.00005]])
+    if degree=="constant":
+        c[:,1:]=0.
+    k=np.exp(-nodes[:100]**2/8.)
+    k/=k.sum()
+    template=np.column_stack((k,k)) if compact else None
+    flux=np.array([.3,.5]) if compact else np.zeros(2)
+    core=nodes[:100]<15.
+    profile=(~core)&(np.arange(100)%3==0) if profiled else np.zeros(100,bool)
+    d=np.column_stack([R[:100]@sersic_intensity(nodes,*v) for v in p])+X@c.T
+    if compact:
+        d+=template*flux
+    d+=profile[:,None]*np.array([.001,.002])
+    phi=np.arange(64)*2*np.pi/64
+    E=np.column_stack((np.ones(64),1.6*np.cos(phi),1.6*np.sin(phi)))
+    q=(E[:,1]>=0).astype(int)+2*(E[:,2]>=0).astype(int)
+    sky={}
+    for j,b in enumerate(("g","r")):
+        rr=R[120:184]
+        sky[b]=dict(data=rr@sersic_intensity(nodes,*p[j])+E@c[j],
+                    variance=np.full(64,1e-10),design=E,quadrant=q,nodes=nodes,response=rr,full_target_hull=True)
+    args=(d,np.full_like(d,.0005),[R[:100]]*2,nodes,template,p.copy(),
+          np.ones(100,int),core,X,sky,np.full(2,.0005),degree,profile)
+    return args,p,c,flux
+
+
+@pytest.mark.parametrize("degree,compact,profiled,omit",
+                         [("constant",False,False,None),("plane",True,True,0)])
+def test_joint_sky_frozen_parity_and_recovery(degree,compact,profiled,omit):
+    from lsbpipe.photometry.spatial_inference import fit_conditional_joint_sky
+    a,p,c,flux=_joint_sky_fixture(degree,compact,profiled)
+    q,area=.7,.262**2
+    ref=_frozen_joint_sky()(*a[:8],[0.,0.,q,0.],area,*a[8:],omit=omit)
+    got=fit_conditional_joint_sky(*a,band_order=("g","r"),grid_id="synthetic",
+                                  axis_ratio=q,pixel_area_arcsec2=area,omit=omit)
+    for key,val in ref.items():
+        np.testing.assert_equal(got[key],val,err_msg=key)
+    assert got["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(got["parameters"],p,rtol=1e-5,atol=1e-8)
+    np.testing.assert_allclose(got["sky_coefficients_nMgy_pix"],c[:,:1 if degree=="constant" else 3],
+                               rtol=1e-5,atol=1e-9)
+    np.testing.assert_allclose(got["compact_flux_nMgy"],flux,rtol=1e-5,atol=1e-8)
+    assert not got["science_adopted"] and got["conditional_covariance"] is None
+
+
+def test_joint_sky_holdout_is_prediction_only_and_vetoes():
+    from lsbpipe.photometry.spatial_inference import fit_conditional_joint_sky
+    a,_,_,_=_joint_sky_fixture("plane",False,False)
+    kw=dict(band_order=("g","r"),grid_id="synthetic",axis_ratio=.7,pixel_area_arcsec2=.262**2,omit=0)
+    base=fit_conditional_joint_sky(*a,**kw)
+    b=list(a)
+    b[9]={name:dict(t,data=t["data"]+(t["quadrant"]==0)*.05) for name,t in a[9].items()}
+    changed=fit_conditional_joint_sky(*b,**kw)
+    for key in ("parameters","sky_coefficients_nMgy_pix","objective"):
+        np.testing.assert_array_equal(base[key],changed[key])
+    for name in ("g","r"):
+        assert changed["external"][name]["test_mae"]>base["external"][name]["test_mae"]+.049
+    b[9]["g"]["full_target_hull"]=False
+    assert fit_conditional_joint_sky(*b,**kw)["status"]=="BLOCKED_EXTERNAL_SKY_SUPPORT"
+    b=list(a);b[12]=a[7].copy()
+    with pytest.raises(ValueError,match="joint sky operands"):
+        fit_conditional_joint_sky(*b,**kw)
+    b=list(a);b[9]={"g":dict(a[9]["g"],variance=np.zeros(64)),"r":a[9]["r"]}
+    with pytest.raises(ValueError,match="external sky operands"):
+        fit_conditional_joint_sky(*b,**kw)

@@ -833,3 +833,171 @@ def fit_conditional_fixed_scene(data,sigma,response,nodes,template,start,counts,
                   conditional_covariance=None,galaxy_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
                   compact_flux_kind="FINITE_COMPONENT_FLUX" if has else "NO_COMPACT_COMPONENT")
     return result
+
+
+def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,core,X,sky,noise,degree,profile,*,
+                              band_order,grid_id,axis_ratio,pixel_area_arcsec2,omit=None):
+    """Fixed-geometry SKY-07a joint target and external sky fit.
+
+    Target arrays follow fit_conditional_fixed_scene. X and each external
+    design are ordered [1,east/100 arcsec,north/100 arcsec] in one reviewed
+    tangent plane. External data are signed group means in nMgy/pixel;
+    variance is formal mean variance, and noise is the fixed per-band
+    coherent floor. External responses include the diffuse galaxy tail.
+    Caller verifies native grid, ownership, disjoint supports, PSF padding,
+    quadrant labels and full target hull. The historical support gate uses
+    the FULL hull even when a quadrant is omitted; no fold-specific hull
+    or independent-data claim is made. Excluded rows are prediction-only.
+    No free geometry, alternative sky design, calibration or adoption.
+    """
+    from scipy.special import gammaincinv,gammaln
+    data,sigma,response,nodes,start,X,noise=map(lambda a:np.asarray(a,float),
+                                               (data,sigma,response,nodes,start,X,noise))
+    counts,core,profile=map(np.asarray,(counts,core,profile))
+    bands=tuple(band_order)
+    q,area=float(axis_ratio),float(pixel_area_arcsec2)
+    if (isinstance(band_order,str) or len(bands)!=2 or len(set(bands))!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or not isinstance(grid_id,str) or not grid_id.strip()
+            or data.ndim!=2 or data.shape[1]!=2 or len(data)<4
+            or sigma.shape!=data.shape or nodes.ndim!=1 or len(nodes)<2
+            or response.shape!=(2,len(data),len(nodes))
+            or counts.shape!=(len(data),) or counts.dtype.kind not in "iu" or np.any(counts<=0)
+            or core.shape!=(len(data),) or core.dtype.kind!="b"
+            or profile.shape!=(len(data),) or profile.dtype.kind!="b" or np.any(profile&core)
+            or start.shape!=(2,3) or X.shape!=(len(data),3) or noise.shape!=(2,)
+            or not all(np.isfinite(v).all() for v in (data,sigma,response,nodes,start,X,noise))
+            or np.any(sigma<=0) or np.any(noise<0) or nodes[0]<0 or np.any(np.diff(nodes)<=0)
+            or np.any(response<0) or not np.allclose(response.sum(axis=2),1.,rtol=1e-10,atol=1e-10)
+            or np.any(start<=[.0001,5.,.35]) or np.any(start>=[2.,120.,4.])
+            or not np.isfinite(q) or not 0<q<=1 or not np.isfinite(area) or area<=0
+            or not np.array_equal(X[:,0],np.ones(len(data)))
+            or not isinstance(sky,Mapping) or set(sky)!=set(bands)
+            or (omit is not None and (isinstance(omit,(bool,np.bool_)) or
+                 not isinstance(omit,(int,np.integer)) or omit not in (0,1,2,3)))):
+        raise ValueError("Invalid aligned joint sky operands")
+    if template is not None:
+        template=np.asarray(template,float)
+        if (template.shape!=data.shape or not np.isfinite(template).all()
+                or np.any(template< -1e-12) or np.any(counts@template>1.+1e-10)):
+            raise ValueError("Invalid finite compact mean response")
+    external={}
+    for b in bands:
+        raw=sky[b]
+        if not isinstance(raw,Mapping) or not {"data","variance","design","quadrant","nodes",
+                                               "response","full_target_hull"}<=set(raw):
+            raise ValueError("Missing external sky operands")
+        t={key:np.asarray(raw[key],float) for key in ("data","variance","design","nodes","response")}
+        t["quadrant"]=np.asarray(raw["quadrant"])
+        t["full_target_hull"]=raw["full_target_hull"]
+        y,v,E,x,R,quad=(t[key] for key in ("data","variance","design","nodes","response","quadrant"))
+        if (y.ndim!=1 or v.shape!=y.shape or E.shape!=(len(y),3)
+                or x.ndim!=1 or len(x)<2 or R.shape!=(len(y),len(x))
+                or quad.shape!=y.shape or quad.dtype.kind not in "iu"
+                or np.any((quad<0)|(quad>3)) or not isinstance(t["full_target_hull"],(bool,np.bool_))
+                or not all(np.isfinite(a).all() for a in (y,v,E,x,R))
+                or np.any(v<=0) or x[0]<0 or np.any(np.diff(x)<=0)
+                or np.any(R<0) or not np.allclose(R.sum(axis=1),1.,rtol=1e-10,atol=1e-10)
+                or not np.array_equal(E[:,0],np.ones(len(y)))):
+            raise ValueError("Invalid external sky operands")
+        external[b]=t
+    sky=external
+    def total(i0,re,n,q,area):
+        bn=gammaincinv(2*n,.5)
+        return 2*np.pi*q*i0/area*n*re**2*np.exp(gammaln(2*n)-2*n*np.log(bn))
+    def transformed(r,precision_sigma,transition):
+        return (r/precision_sigma)*np.sqrt(2./(np.hypot(1.,r/transition)+1.))
+    def joint_transform(z,f_scale=2.):
+        s=np.sum(z*z,axis=1)/f_scale**2
+        return z*np.sqrt(2/(np.sqrt(1+s)+1))[:,None]
+    metadata=dict(band_order=bands,grid_id=grid_id,science_adopted=False,
+                  covariance_calibrated=False,independent_validation=False,
+                  conditional_covariance=None,galaxy_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
+                  compact_flux_kind="FINITE_COMPONENT_FLUX" if template is not None else "NO_COMPACT_COMPONENT")
+    k=1 if degree=="constant" else 3
+    if degree not in ("constant","plane"):
+        raise ValueError("Invalid sky model")
+    X=X[:,:k]
+    training=[]
+    for j,b in enumerate(bands):
+        t=sky[b];train=np.ones(len(t["data"]),bool) if omit is None else t["quadrant"]!=omit
+        design=t["design"][train,:k]
+        if (train.sum()<max(12,3*k) or np.linalg.matrix_rank(design)!=k or
+                np.linalg.cond(design)>1e5 or not t["full_target_hull"]):
+            return dict(status="BLOCKED_EXTERNAL_SKY_SUPPORT",**metadata)
+        sig=np.sqrt(t["variance"]+noise[j]**2)
+        training.append((t,train,sig))
+    if profile.shape!=(len(data),) or np.any(profile&core):
+        raise ValueError("Invalid sky profile support")
+    # Scale sky coefficients by the fixed target coherent scale.
+    units=np.maximum(noise,1e-8)
+    has=template is not None
+    ncomp=2 if has else 0
+    base=6+ncomp
+    end=base+2*k
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.]*ncomp,[-np.inf]*(2*k)]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.]*ncomp,[np.inf]*(2*k)]
+    coeff=np.zeros((2,k))
+    for j,(t,m,sig) in enumerate(training):
+        coeff[j]=np.linalg.lstsq(t["design"][m,:k],t["data"][m],rcond=None)[0]/units[j]
+    def parts(z):
+        p=np.exp(z[:6].reshape(2,3))
+        c=z[base:end].reshape(2,k)*units[:,None]
+        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        comp=template*z[6:base] if has else np.zeros_like(gal)
+        bg=X@c.T
+        res=data-gal-comp-bg
+        nuisance=np.zeros_like(res);nuisance[profile]=np.maximum(res[profile],0.)
+        ext=[]
+        for j,(t,m,sig) in enumerate(training):
+            g=t["response"]@sersic_intensity(t["nodes"],*p[j])
+            b=t["design"][:,:k]@c[j]
+            ext.append((g,b,t["data"]-g-b))
+        return p,c,gal,comp,bg,nuisance,res-nuisance,ext
+    def objective(z):
+        *_,res,ext=parts(z)
+        v=[joint_transform(-res/sigma).ravel()]
+        for (t,m,sig),(_,_,r) in zip(training,ext):
+            v.append(transformed(-r[m],sig[m],2*sig[m]))
+        return np.concatenate(v)
+    trials=[]
+    for a0 in ((.1,5.,20.) if has else (0.,)):
+        z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel()]
+        trials.append(least_squares(objective,z0,bounds=(lo,hi),max_nfev=300,
+                                    ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    f=min(trials,key=lambda v:v.cost)
+    p,c,gal,comp,bg,nuisance,res,ext=parts(f.x)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J))
+    boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5) or
+                  (has and np.any(100-f.x[6:base]<1e-5)))
+    flux=np.array([total(*v,q,area) for v in p])
+    obs=counts@data
+    sums=[counts@v for v in (gal,comp,bg,nuisance,res)]
+    np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
+    ext_rows={}
+    for j,b in enumerate(bands):
+        t,m,sig=training[j];g,bg_ext,r=ext[j]
+        test=~m
+        ext_rows[b]=dict(n_train=int(m.sum()),n_test=int(test.sum()),
+                         galaxy_mean_nMgy_pix=g,sky_mean_nMgy_pix=bg_ext,residual_nMgy_pix=r,
+                         training_indices=np.flatnonzero(m),test_indices=np.flatnonzero(test),
+                         train_mae=float(np.mean(abs(r[m]))),
+                         test_mae=float(np.mean(abs(r[test]))) if test.any() else None,
+                         test_signed_mean=float(np.mean(r[test])) if test.any() else None,
+                         test_standardized_rms=float(np.sqrt(np.mean((r[test]/sig[test])**2))) if test.any() else None)
+    result=dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,jacobian_rank=rank,n_parameters=len(f.x),
+                scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                scaled_singular_values=singular,parameters=p,sky_coefficients_nMgy_pix=c,
+                compact_flux_nMgy=f.x[6:base] if has else [0.,0.],
+                galaxy_total_nMgy=flux,galaxy_AB=22.5-2.5*np.log10(flux),
+                objective=float(2*f.cost),all_start_objectives=[float(2*v.cost) for v in trials],
+                observed_support_nMgy=obs,galaxy_support_nMgy=sums[0],compact_support_nMgy=sums[1],
+                sky_support_nMgy=sums[2],nuisance_support_nMgy=sums[3],residual_signed_nMgy=sums[4],
+                target_sky_mean_nMgy_pix=bg,target_galaxy_mean_nMgy_pix=gal,target_compact_mean_nMgy_pix=comp,
+                target_nuisance_mean_nMgy_pix=nuisance,target_residual_nMgy_pix=res,external=ext_rows)
+    result.update(metadata)
+    return result
