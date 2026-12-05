@@ -703,3 +703,133 @@ def native_hybrid_radial_response(grouping, radius, nodes, kernels, *,
     return dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
                 grid_id=grid_id,band_order=bands,counts=counts.copy(),
                 radial_nodes_arcsec=x.copy(),response=np.asarray(responses))
+
+def fit_conditional_fixed_scene(data,sigma,response,nodes,template,start,counts,core,*,
+                                band_order,grid_id,axis_ratio,pixel_area_arcsec2,
+                                profile_rows=None):
+    """Fixed-geometry P7a / SCENE-06e joint diffuse and compact scene.
+
+    Signed target group means (after an explicitly supplied sky correction)
+    and conditional scales are in nMgy/pixel. Response has ordered shape
+    (2, n_groups, n_nodes), mapping radial intensity to native group means.
+    The optional template is an ordered (n_groups,2) mean response to a
+    finite unit-flux compact component. Its weighted observed mass can
+    be below one; never renormalize it on the measured support. Permit
+    tiny signed FFT roundoff without clipping. Counts and core labels must
+    correspond to the same reviewed grouping and grid.
+
+    The historical recipe fixes diffuse physical bounds (I0, Re, n),
+    nonnegative compact flux with upper bound 100 nMgy, three compact
+    starts (.1,5,20), joint soft-L1 scale 2 and solver tolerances.
+    Positive observed excess may be profiled ONLY on explicitly supplied
+    outer rows. This nuisance is not an inferred foreground or member
+    flux. No fitting of sky, geometry, PSF, model selection or calibrated
+    covariance. Galaxy total is an untruncated model extrapolation.
+    A zero compact amplitude is a recorded boundary, not a Gaussian
+    uncertainty estimate. A grid label is not a WCS proof.
+    """
+    from scipy.special import gammaincinv,gammaln
+    data,sigma,response,nodes,start=map(lambda a:np.asarray(a,float),
+                                      (data,sigma,response,nodes,start))
+    counts,core=np.asarray(counts),np.asarray(core)
+    bands=tuple(band_order)
+    q,area=float(axis_ratio),float(pixel_area_arcsec2)
+    if (isinstance(band_order,str) or len(bands)!=2
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or len(set(bands))!=2 or not isinstance(grid_id,str) or not grid_id.strip()
+            or data.ndim!=2 or data.shape[1]!=2 or len(data)<4
+            or sigma.shape!=data.shape or nodes.ndim!=1 or len(nodes)<2
+            or response.shape!=(2,len(data),len(nodes))
+            or counts.shape!=(len(data),) or counts.dtype.kind not in "iu"
+            or np.any(counts<=0) or core.shape!=(len(data),) or core.dtype.kind!="b"
+            or start.shape!=(2,3) or not all(np.isfinite(v).all() for v in
+                                            (data,sigma,response,nodes,start))
+            or np.any(sigma<=0) or nodes[0]<0 or np.any(np.diff(nodes)<=0)
+            or np.any(response<0) or not np.allclose(response.sum(axis=2),1.,rtol=1e-10,atol=1e-10)
+            or np.any(start<=[.0001,5.,.35]) or np.any(start>=[2.,120.,4.])
+            or not np.isfinite(q) or not 0<q<=1 or not np.isfinite(area) or area<=0):
+        raise ValueError("Invalid aligned fixed scene operands")
+    has=template is not None
+    if has:
+        template=np.asarray(template,float)
+        if (template.shape!=data.shape or not np.isfinite(template).all()
+                or np.any(template< -1e-12)
+                or np.any(counts@template>1.+1e-10)):
+            raise ValueError("Invalid finite compact mean response")
+    def total(i0,re,n,q,area):
+        bn=gammaincinv(2*n,.5)
+        return 2*np.pi*q*i0/area*n*re**2*np.exp(gammaln(2*n)-2*n*np.log(bn))
+    if profile_rows is not None:
+        profile_rows=np.asarray(profile_rows)
+        if profile_rows.shape!=(len(data),) or profile_rows.dtype.kind!="b" or np.any(profile_rows&core):
+            raise ValueError("Invalid outer profile rows")
+    # Compact flux in nMgy, nonnegative; zero is meaningful boundary.
+    lower=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if has else []]
+    upper=np.r_[np.log([2.,120.,4.]*2),[100.,100.] if has else []]
+    def prediction(z):
+        p=np.exp(z[:6].reshape(2,3))
+        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        comp=template*z[6:] if has else np.zeros_like(gal)
+        return gal,comp
+    def raw(z):
+        gal,comp=prediction(z);r=(gal+comp-data)/sigma
+        if profile_rows is not None:
+            r=np.where(profile_rows[:,None],np.maximum(r,0.),r)
+        return r
+    def objective(z):
+        v=raw(z)
+        s=np.sum(v*v,axis=1)/2.**2
+        return (v*np.sqrt(2/(np.sqrt(1+s)+1))[:,None]).ravel()
+    fits=[]
+    for flux0 in ((.1,5.,20.) if has else (0.,)):
+        initial=np.r_[np.log(start).ravel(),[flux0,flux0] if has else []]
+        fits.append(least_squares(objective,initial,bounds=(lower,upper),max_nfev=250,
+            ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    f=min(fits,key=lambda a:a.cost)
+    p=np.exp(f.x[:6].reshape(2,3));gal,comp=prediction(f.x);res=data-gal-comp
+    nuisance=np.zeros_like(res)
+    if profile_rows is not None:
+        nuisance[profile_rows]=np.maximum(res[profile_rows],0.)
+        res=res-nuisance
+    # Unpenalized standardized forward Jacobian; independent from robust transform.
+    j=np.empty((data.size,len(f.x)))
+    for i in range(len(f.x)):
+        h=1e-5*max(1.,abs(f.x[i]))
+        a=f.x.copy();b=f.x.copy()
+        a[i]=max(lower[i],a[i]-h);b[i]=min(upper[i],b[i]+h)
+        j[:,i]=((raw(b)-raw(a))/(b[i]-a[i])).ravel()
+    norm=np.linalg.norm(j,axis=0)
+    singular=np.linalg.svd(j/np.where(norm>0,norm,1.),compute_uv=False)
+    rank=int(np.linalg.matrix_rank(j));rank_scaled=int(np.linalg.matrix_rank(j/np.where(norm>0,norm,1.)))
+    close=np.minimum(f.x-lower,upper-f.x)<1e-5
+    boundary=close|(f.active_mask!=0)
+    flux=np.array([total(*v,q,area) for v in p])
+    result=dict(status="DIAGNOSTIC_NOT_ADOPTED" if f.success and rank_scaled==len(f.x) and not boundary[:6].any() and not (has and np.any(100-f.x[6:]<1e-5)) else "BLOCKED_FIT",
+        success=bool(f.success),nfev=f.nfev,parameters=p,compact_flux_nMgy=f.x[6:] if has else [0.,0.],
+        galaxy_total_nMgy=flux,galaxy_AB=22.5-2.5*np.log10(flux),
+        objective=float(2*f.cost),all_start_objectives=[float(2*a.cost) for a in fits],
+        active_or_near_bounds=boundary,compact_zero_boundary=bool(has and np.any(f.x[6:]<1e-5)),
+        compact_upper_boundary=bool(has and np.any(100-f.x[6:]<1e-5)),
+        raw_jacobian_rank=rank,scaled_raw_jacobian_rank=rank_scaled,
+        column_scaled_singular_values=singular,scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+        residual_signed_nMgy=(res*counts[:,None]).sum(axis=0),
+        core_residual_signed_nMgy=(res[core]*counts[core,None]).sum(axis=0),
+        outer_residual_signed_nMgy=(res[~core]*counts[~core,None]).sum(axis=0),
+        core_abs_group_flux_residual_nMgy=(abs(res[core])*counts[core,None]).sum(axis=0),
+        outer_abs_group_flux_residual_nMgy=(abs(res[~core])*counts[~core,None]).sum(axis=0),
+        galaxy_support_nMgy=(gal*counts[:,None]).sum(axis=0),
+        compact_support_nMgy=(comp*counts[:,None]).sum(axis=0),
+        observed_support_nMgy=(data*counts[:,None]).sum(axis=0),
+        standardized_residuals=-res/sigma)
+    if profile_rows is not None:
+        result.update(nuisance_support_nMgy=counts@nuisance,unprofiled_standardized_residuals=(gal+comp-data)/sigma,
+                      n_profiled_positive_rows=np.sum(nuisance>0,axis=0))
+    closure=result["galaxy_support_nMgy"]+result["compact_support_nMgy"]+result["residual_signed_nMgy"]
+    if profile_rows is not None:
+        closure+=result["nuisance_support_nMgy"]
+    np.testing.assert_allclose(closure,result["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
+    result.update(band_order=bands,grid_id=grid_id,science_adopted=False,
+                  covariance_calibrated=False,independent_validation=False,
+                  conditional_covariance=None,galaxy_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
+                  compact_flux_kind="FINITE_COMPONENT_FLUX" if has else "NO_COMPACT_COMPONENT")
+    return result

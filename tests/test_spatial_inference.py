@@ -564,3 +564,76 @@ def test_native_hybrid_group_vetoes_and_no_ivar_template():
     with pytest.raises(ValueError,match="crop padding"):
         native_hybrid_radial_response(edge,rad,np.arange(0.,11.,.25),
                                       {"g":np.ones((3,3))/9},**band)
+
+
+def _frozen_fixed_scene():
+    from scipy.special import gammaincinv,gammaln
+    root=Path(__file__).resolve().parents[1]/"scripts"
+    ns=dict(np=np,least_squares=least_squares,sersic_intensity=sersic_intensity,
+            gammaincinv=gammaincinv,gammaln=gammaln)
+    for file,names in (("benchmark_kdg61_spatial_injection.py",{"total","joint_transform"}),
+                      ("benchmark_bk5n_joint_scene.py",{"fit_scene"})):
+        tree=ast.parse((root/file).read_text(encoding="utf-8"))
+        funcs=[v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name in names]
+        assert {v.name for v in funcs}==names
+        exec(compile(ast.Module(body=funcs,type_ignores=[]),file,"exec"),ns)
+    return ns["fit_scene"]
+
+
+def _fixed_scene_fixture(has,profiled):
+    nodes=np.arange(0.,101.)
+    R=np.stack([np.eye(len(nodes))]*2)
+    p=np.array([[.018,26.,.7],[.032,30.,.9]])
+    counts=np.ones(len(nodes),int)
+    core=nodes<15.
+    signal=np.column_stack([R[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+    k=np.exp(-nodes**2/8.)
+    k/=k.sum()
+    template=np.column_stack([k,k]) if has else None
+    flux=np.array([.3,.5]) if has else np.zeros(2)
+    data=signal+(template*flux if has else 0.)
+    profile=(~core)&(np.arange(len(nodes))%3==0) if profiled else None
+    if profile is not None:
+        data=data+profile[:,None]*np.array([.001,.002])
+    return (data,np.full_like(data,.0005),R,nodes,template,p.copy(),counts,core),p,flux,profile
+
+
+@pytest.mark.parametrize("has,profiled",[(False,False),(True,False),(True,True)])
+def test_fixed_scene_frozen_parity_and_flux_closure(has,profiled):
+    from lsbpipe.photometry.spatial_inference import fit_conditional_fixed_scene
+    args,p,flux,profile=_fixed_scene_fixture(has,profiled)
+    q,area=.7,.262**2
+    ref=_frozen_fixed_scene()(*args,[0.,0.,q,0.],area,profile_rows=profile)
+    got=fit_conditional_fixed_scene(*args,band_order=("g","r"),grid_id="synthetic",
+                                  axis_ratio=q,pixel_area_arcsec2=area,profile_rows=profile)
+    for key,val in ref.items():
+        np.testing.assert_array_equal(got[key],val,err_msg=key)
+    assert got["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(got["parameters"],p,rtol=1e-5,atol=1e-8)
+    np.testing.assert_allclose(got["compact_flux_nMgy"],flux,rtol=1e-5,atol=1e-8)
+    assert got["conditional_covariance"] is None and not got["science_adopted"]
+    assert got["galaxy_total_kind"]=="UNTRUNCATED_MODEL_EXTRAPOLATION"
+    if profiled:
+        np.testing.assert_allclose(got["nuisance_support_nMgy"],
+                                   profile.sum()*np.array([.001,.002]),atol=1e-8)
+    np.testing.assert_allclose(got["galaxy_support_nMgy"]+got["compact_support_nMgy"]
+                +got.get("nuisance_support_nMgy",0.)+got["residual_signed_nMgy"],
+                got["observed_support_nMgy"],rtol=1e-12,atol=1e-10)
+
+
+def test_fixed_scene_vetoes_and_unidentifiable_compact_component():
+    from lsbpipe.photometry.spatial_inference import fit_conditional_fixed_scene
+    args,_,_,_=_fixed_scene_fixture(False,False)
+    kw=dict(band_order=("g","r"),grid_id="synthetic",axis_ratio=.7,pixel_area_arcsec2=.262**2)
+    bad=list(args)
+    bad[4]=np.zeros_like(args[0])
+    got=fit_conditional_fixed_scene(*bad,**kw)
+    assert got["status"]=="BLOCKED_FIT"
+    assert got["scaled_raw_jacobian_rank"]<8
+    with pytest.raises(ValueError,match="outer profile"):
+        fit_conditional_fixed_scene(*args,profile_rows=args[-1].copy(),**kw)
+    bad[4]=np.ones_like(args[0])
+    with pytest.raises(ValueError,match="compact mean response"):
+        fit_conditional_fixed_scene(*bad,**kw)
+    with pytest.raises(ValueError,match="fixed scene operands"):
+        fit_conditional_fixed_scene(*args,**dict(kw,axis_ratio=0.))
