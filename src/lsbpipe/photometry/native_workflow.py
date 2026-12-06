@@ -5,9 +5,11 @@ FITS writes, automatic mask restoration or calibrated uncertainties.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, asdict
 from collections.abc import Mapping
 import copy
+from hashlib import sha256
+import json
 import numpy as np
 
 from .contracts import NativeBandFrame, PSFDescription
@@ -18,7 +20,8 @@ from .native_annular_diagnostic import (
     fit_native_covariance_sersic,
 )
 from .geometry_inference import fit_native_geometry_candidates, reviewed_geometry_candidate
-from .radial_models import NestedEllipse
+from .radial_models import EllipseNode, NestedEllipse
+from .sky_masks import native_boolean_mask_sha256
 from .block_covariance import native_scene_block_covariance
 from .annular_export import export_annular_diagnostic
 from .asymptotic_diagnostic import asymptotic_flux_diagnostic
@@ -195,3 +198,148 @@ def run_reviewed_annular_workflow(prepared, *, masks_confirmed, geometry_confirm
     return {"status":STATUS,"stage":"DIAGNOSTIC_COMPLETE","records":records,
             "covariance":covariance,"fit":fit,"manifest":manifest,
             "science_adopted":False,"covariance_calibrated":False}
+
+def _review_json_sha(value):
+    """Canonical JSON identity, including recursively frozen metadata."""
+    def plain(v):
+        if isinstance(v,Mapping):
+            return {k:plain(x) for k,x in v.items()}
+        if isinstance(v,(list,tuple)):
+            return [plain(x) for x in v]
+        return v
+    return sha256(json.dumps(plain(value),sort_keys=True,separators=(",",":"),
+                             allow_nan=False).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True,eq=False)
+class ReviewedJointSceneInputs:
+    """14g.1 explicit, immutable input review for the g/r diagnostic branch.
+
+    One native brick/grid, reviewed SceneState per band, finite PSF per
+    observation, and an explicit Boolean candidate region. Common support
+    is region & native photometry validity & ownership in BOTH bands.
+    Invalid pixels are never restored. The input is raw signed nMgy/pixel
+    (no assumed zero sky, halo subtraction, or calibration correction).
+
+    PSF identities use the existing (native input SHA, WCS fingerprint)
+    contract. The caller is responsible for verifying original FITS and
+    PSF provenance; these identifiers do not certify physical wings,
+    spatial applicability, scientific adoption, or independent QA.
+    Geometry is a reviewed common reference ellipse, not an adopted fit.
+    A review digest binds the content, including sky-only mask changes,
+    PSF kernel/provenance, and source evidence. It is not an authenticated
+    receipt. No fitting, network calls, writes, or GUI side effects.
+    """
+    frames: tuple
+    scenes: tuple
+    psfs: tuple
+    psf_identities: tuple
+    band_order: tuple
+    anchor_icrs: tuple
+    reference_geometry: EllipseNode
+    region: np.ndarray = field(repr=False)
+    region_grid_id: str
+    masks_confirmed: bool
+    geometry_confirmed: bool
+    common_support: np.ndarray = field(init=False,repr=False)
+    review_sha256: str = field(init=False)
+
+    def __post_init__(self):
+        if self.masks_confirmed is not True:
+            raise WorkflowBlocked("MASK_REVIEW","Explicit reviewed scene required")
+        if self.geometry_confirmed is not True or not isinstance(self.reference_geometry,EllipseNode):
+            raise WorkflowBlocked("GEOMETRY_REVIEW","Explicit reviewed reference ellipse required")
+        frames,scenes,psfs,identities,bands=map(tuple,(self.frames,self.scenes,self.psfs,
+                                                    self.psf_identities,self.band_order))
+        # Scope of the first integrated joint solver, not a statement about
+        # validity of other optical filters in existing annular workflows.
+        if (bands!=("g","r") or any(len(v)!=2 for v in (frames,scenes,psfs,identities))
+                or any(not isinstance(f,NativeBandFrame) for f in frames)
+                or tuple(f.band for f in frames)!=bands
+                or any(not isinstance(s,SceneState) for s in scenes)):
+            raise WorkflowBlocked("INPUT","Explicit ordered g/r native frame and scene pair required")
+        if scenes[0].target_id!=scenes[1].target_id:
+            raise WorkflowBlocked("INPUT","Scene target identities differ")
+        first=frames[0];grid=first.native_grid_fingerprint
+        if self.region_grid_id!=grid:
+            raise WorkflowBlocked("INPUT","Region native grid differs")
+        pos=tuple(self.anchor_icrs)
+        if (len(pos)!=2 or any(isinstance(v,(bool,np.bool_,str)) or
+                not isinstance(v,(int,float,np.integer,np.floating)) for v in pos)
+                or not np.isfinite(pos).all() or not 0<=pos[0]<360 or not -90<=pos[1]<=90):
+            raise WorkflowBlocked("INPUT","Invalid reference ICRS anchor")
+        pos=tuple(map(float,pos))
+        region=np.asarray(self.region)
+        if region.shape!=first.shape or region.dtype.kind!="b" or not region.any():
+            raise WorkflowBlocked("INPUT","Nonempty Boolean region on exact native grid required")
+        region=np.frombuffer(region.tobytes(order="C"),dtype=bool).reshape(first.shape)
+        common=_stage("COMMON_SUPPORT",common_native_validity,frames,scenes)
+        support=common & region
+        metadata=[]
+        normalized=[]
+        for f,s,p,identity in zip(frames,scenes,psfs,identities):
+            if (not isinstance(identity,(tuple,list)) or
+                    tuple(identity)!=(f.native_input_sha256,f.native_grid_fingerprint)
+                    or not isinstance(p,PSFDescription) or p.state!="EMPIRICAL_KERNEL"
+                    or not p.provenance or not np.isclose(p.kernel.sum(),1.,rtol=1e-10,atol=1e-10)):
+                raise WorkflowBlocked("PSF_LINEAGE","Explicit matching finite normalized PSF and provenance required")
+            support &= ~f.mask_reasons["NPRIMARY"]
+            normalized.append(tuple(identity))
+            metadata.append(dict(band=f.band,dataset_id=f.dataset_id,
+                    native_input_sha256=f.native_input_sha256,grid_id=f.native_grid_fingerprint,
+                    source_evidence_sha256=_review_json_sha(f.source_evidence),
+                    mask_policy=f.policy.to_dict(),scene_sha256=_review_json_sha(s.to_dict()),
+                    psf_kernel_shape=list(p.kernel.shape),
+                    psf_kernel_sha256=sha256(p.kernel.tobytes(order="C")).hexdigest(),
+                    psf_provenance_sha256=_review_json_sha(p.provenance)))
+        yy,xx=np.nonzero(support)
+        if not yy.size:
+            raise WorkflowBlocked("COMMON_SUPPORT","No common owned valid pixels in requested region")
+        for f,p in zip(frames,psfs):
+            hy,hx=np.asarray(p.kernel.shape)//2
+            if (yy.min()<hy or xx.min()<hx or yy.max()+hy>=f.shape[0] or xx.max()+hx>=f.shape[1]):
+                raise WorkflowBlocked("PSF_SUPPORT","Measured region lacks finite PSF model padding")
+        support=np.frombuffer(support.tobytes(order="C"),dtype=bool).reshape(first.shape)
+        digest=_review_json_sha(dict(schema="desidera.reviewed-joint-scene-inputs/1",
+                    band_order=bands,target_id=scenes[0].target_id,grid_id=grid,
+                    anchor_icrs=pos,reference_geometry=asdict(self.reference_geometry),
+                    region_sha256=native_boolean_mask_sha256(region),
+                    support_sha256=native_boolean_mask_sha256(support),
+                    support_policy="COMMON_NATIVE_PHOTOMETRY_VALIDITY_AND_OWNERSHIP",
+                    bands=metadata))
+        for name,value in (("frames",frames),("scenes",scenes),("psfs",psfs),
+                           ("psf_identities",tuple(normalized)),("band_order",bands),
+                           ("anchor_icrs",pos),("region",region),("common_support",support),
+                           ("review_sha256",digest)):
+            object.__setattr__(self,name,value)
+
+    @property
+    def grid_id(self):
+        return self.region_grid_id
+
+    def require_review(self,expected_sha256):
+        """Reject stale confirmation; caller retains prior reviewed digest."""
+        if expected_sha256!=self.review_sha256:
+            raise WorkflowBlocked("INPUT_REVIEW","Stale joint scene input review")
+        return self
+
+    def evidence(self):
+        """Fresh JSON-safe diagnostic metadata; never science readiness."""
+        return dict(schema="desidera.reviewed-joint-scene-inputs/1",
+                    status="REVIEWED_INPUTS_DIAGNOSTIC_ONLY",
+                    review_sha256=self.review_sha256,target_id=self.scenes[0].target_id,
+                    band_order=list(self.band_order),grid_id=self.grid_id,
+                    datasets=[f.dataset_id for f in self.frames],
+                    native_input_sha256=[f.native_input_sha256 for f in self.frames],
+                    scene_sha256=[_review_json_sha(s.to_dict()) for s in self.scenes],
+                    psf_kernel_sha256=[sha256(p.kernel.tobytes(order="C")).hexdigest() for p in self.psfs],
+                    psf_provenance_sha256=[_review_json_sha(p.provenance) for p in self.psfs],
+                    anchor_icrs=list(self.anchor_icrs),reference_geometry=asdict(self.reference_geometry),
+                    requested_region_sha256=native_boolean_mask_sha256(self.region),
+                    common_support_sha256=native_boolean_mask_sha256(self.common_support),
+                    requested_pixels=int(self.region.sum()),observed_pixels=int(self.common_support.sum()),
+                    masks_explicitly_reviewed=True,geometry_reference_explicitly_reviewed=True,
+                    ownership_required=True,original_fits_reverified=False,
+                    sky_estimated=False,science_adopted=False,geometry_adopted=False,
+                    covariance_calibrated=False,physical_psf_validated=False,
+                    spatial_transfer_validated=False,independent_validation=False)

@@ -267,3 +267,114 @@ def test_full_native_workflow(tmp_path):
         assert np.isfinite(row["ring_flux_bias_nMgy"]).all()
         assert row["fitted_model_total_change_nMgy"]>0
     assert tuple(f.native_input_sha256 for f in frames)==tuple(i[0] for i in identities)
+
+def _reviewed_joint_fixture():
+    from astropy.wcs import WCS
+    from lsbpipe.scene import SceneState,MaskLayer,LayerKind
+    from lsbpipe.photometry.contracts import NativeBandFrame,PSFDescription
+    from lsbpipe.photometry.radial_models import EllipseNode
+    w=WCS(naxis=2)
+    w.wcs.crpix=[11.,11.];w.wcs.crval=[96.,78.]
+    w.wcs.cdelt=[-1/3600,1/3600];w.wcs.ctype=["RA---TAN","DEC--TAN"]
+    shape=(21,21)
+    frames=[];scenes=[];psfs=[];ids=[]
+    kernel=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    for i,b in enumerate(("g","r")):
+        bits=np.zeros(shape,np.uint32);bits[8,8+i]=1  # NPRIMARY
+        image=np.full(shape,-.01+i*.02)
+        iv=np.ones(shape);iv[9,8+i]=0.
+        f=NativeBandFrame(image,iv,np.ones(shape),bits,w,
+                          release="dr9",region="south",brick="0965p780",band=b)
+        grid=f.native_grid_fingerprint
+        mask=np.zeros(shape,bool);mask[10,8+i]=True
+        scene=SceneState("review-fixture",grid,b,shape,()).with_layer(
+            MaskLayer("manual",LayerKind.MANUAL_EXCLUDE,mask,grid,b))
+        frames.append(f);scenes.append(scene)
+        psfs.append(PSFDescription("EMPIRICAL_KERNEL",kernel,{"fixture":b,"nested":{"review":[1,2]}}))
+        ids.append((f.native_input_sha256,grid))
+    region=np.zeros(shape,bool);region[5:16,5:16]=True
+    return dict(frames=frames,scenes=scenes,psfs=psfs,psf_identities=ids,band_order=("g","r"),
+                anchor_icrs=(96.,78.),reference_geometry=EllipseNode(0.,0.,.7,20.),
+                region=region,region_grid_id=grid,masks_confirmed=True,geometry_confirmed=True)
+
+
+def test_reviewed_joint_inputs_support_and_immutability():
+    from lsbpipe.photometry.native_workflow import ReviewedJointSceneInputs
+    a=_reviewed_joint_fixture()
+    v=ReviewedJointSceneInputs(**a)
+    expected=a["region"].copy();expected[8:11,8:10]=False
+    np.testing.assert_array_equal(v.common_support,expected)
+    assert v.evidence()["observed_pixels"]==115
+    assert v.evidence()["requested_pixels"]==121
+    assert v.frames[0].image_nMgy[11,11]==-.01
+    assert len(v.review_sha256)==64
+    assert v.require_review(v.review_sha256) is v
+    assert ReviewedJointSceneInputs(**a).review_sha256==v.review_sha256
+    a["region"][:]=False
+    a["frames"].reverse()
+    np.testing.assert_array_equal(v.common_support,expected)
+    assert tuple(f.band for f in v.frames)==("g","r")
+    for arr in (v.region,v.common_support):
+        with pytest.raises(ValueError):
+            arr.setflags(write=True)
+    evidence=v.evidence()
+    assert not any(evidence[k] for k in ("science_adopted","geometry_adopted","covariance_calibrated",
+                                         "physical_psf_validated","spatial_transfer_validated","independent_validation",
+                                         "sky_estimated","original_fits_reverified"))
+    evidence["band_order"].reverse()
+    assert v.evidence()["band_order"]==["g","r"]
+
+
+def test_reviewed_joint_inputs_invalidate_even_sky_only_mask_and_psf():
+    from lsbpipe.photometry.native_workflow import ReviewedJointSceneInputs
+    from lsbpipe.scene import MaskLayer,LayerKind
+    from lsbpipe.photometry.contracts import PSFDescription
+    from lsbpipe.photometry.radial_models import EllipseNode
+    a=_reviewed_joint_fixture()
+    old=ReviewedJointSceneInputs(**a)
+    s=a["scenes"][0]
+    mask=np.zeros(s.shape,bool);mask[17,17]=True
+    changed=s.with_layer(MaskLayer("sky_veto",LayerKind.BACKGROUND_EXCLUDE,mask,s.grid_id,s.band))
+    p=a["psfs"][0]
+    for kw in (dict(scenes=[changed,a["scenes"][1]]),
+               dict(psfs=[PSFDescription(p.state,p.kernel.T,dict(fixture="g")),a["psfs"][1]]),
+               dict(psfs=[PSFDescription(p.state,p.kernel,dict(fixture="new provenance")),a["psfs"][1]]),
+               dict(reference_geometry=EllipseNode(0.,0.,.71,20.)),
+               dict(anchor_icrs=(96.0001,78.))):
+        new=ReviewedJointSceneInputs(**dict(a,**kw))
+        np.testing.assert_array_equal(new.common_support,old.common_support)
+        assert new.review_sha256!=old.review_sha256
+        with pytest.raises(WorkflowBlocked,match="Stale"):
+            new.require_review(old.review_sha256)
+
+
+@pytest.mark.parametrize("change,stage",[
+    ("masks","MASK_REVIEW"),("geometry","GEOMETRY_REVIEW"),("bands","INPUT"),
+    ("grid","INPUT"),("target","INPUT"),("identity","PSF_LINEAGE"),
+    ("unknown_psf","PSF_LINEAGE"),("empty_provenance","PSF_LINEAGE"),
+    ("empty_region","INPUT"),("integer_region","INPUT"),("empty_support","COMMON_SUPPORT"),
+    ("padding","PSF_SUPPORT"),("anchor","INPUT")])
+def test_reviewed_joint_inputs_vetoes(change,stage):
+    from lsbpipe.photometry.native_workflow import ReviewedJointSceneInputs
+    from lsbpipe.photometry.contracts import PSFDescription
+    from lsbpipe.scene import SceneState
+    a=_reviewed_joint_fixture()
+    if change=="masks": a["masks_confirmed"]=False
+    elif change=="geometry": a["geometry_confirmed"]=False
+    elif change=="bands": a["band_order"]=("r","g")
+    elif change=="grid": a["region_grid_id"]="wrong"
+    elif change=="target":
+        s=a["scenes"][1]
+        a["scenes"][1]=SceneState("other",s.grid_id,s.band,s.shape,s.layers)
+    elif change=="identity": a["psf_identities"][0]=a["psf_identities"][1]
+    elif change=="unknown_psf": a["psfs"][0]=PSFDescription()
+    elif change=="empty_provenance": a["psfs"][0]=PSFDescription("EMPIRICAL_KERNEL",a["psfs"][0].kernel)
+    elif change=="empty_region": a["region"][:]=False
+    elif change=="integer_region": a["region"]=a["region"].astype(int)
+    elif change=="empty_support":
+        a["region"][:]=False;a["region"][8,8]=True
+    elif change=="padding": a["region"][0,0]=True
+    elif change=="anchor": a["anchor_icrs"]=(360.,78.)
+    with pytest.raises(WorkflowBlocked) as e:
+        ReviewedJointSceneInputs(**a)
+    assert e.value.stage==stage
