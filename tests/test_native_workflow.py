@@ -1375,6 +1375,12 @@ def test_reviewed_multibrick_spatial_audit(omit):
     audit=p["summary"]["spatial_audit"];a=p["arrays"]
     assert audit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
     assert audit["sky_omit_quadrant"]==omit
+    from astropy.io.fits import Header
+    from astropy.wcs import WCS
+    w=WCS(Header.fromstring(audit["wcs_header"],sep="\n"))
+    xy=np.array([[0.,0.],[36.,35.],[72.,70.]])
+    np.testing.assert_allclose(w.all_pix2world(xy,0),
+                        inp.frames[0].wcs.all_pix2world(xy,0),rtol=0,atol=1e-10)
     assert audit["all_target_pixels_training"] and not audit["independent_validation"]
     assert a["spatial_tile_pixel_counts"].sum()==inp.common_support.sum()
     np.testing.assert_allclose(a["spatial_tile_residual_nMgy"].sum(axis=(0,1)),

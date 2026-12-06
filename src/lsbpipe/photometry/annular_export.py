@@ -210,9 +210,15 @@ def _reviewed_scene_spatial_audit(inputs,result,array):
         maps["residual"][b]=maps["raw"][b]-maps["galaxy"][b]-maps["compact"][b]-maps["sky"][b]
     # Verify reconstructed pixel predictions against the actual fitted
     # group predictions; a visualization must not silently change the model.
+    expected_means={
+        "raw":result["raw_mean_nMgy_pix"],
+        "galaxy":fit["target_galaxy_mean_nMgy_pix"],
+        "compact":fit["target_compact_mean_nMgy_pix"],
+        "sky":fit["target_sky_mean_nMgy_pix"],
+        "residual":fit["target_residual_nMgy_pix"]}
     for key in maps:
         got=native_hybrid_group_means(groups,maps[key],band_order=bands,grid_id=inputs.grid_id)["mean"]
-        expected=result["raw_mean_nMgy_pix"] if key=="raw" else fit["target_"+key+"_mean_nMgy_pix"]
+        expected=expected_means[key]
         np.testing.assert_allclose(got,expected,rtol=1e-10,atol=1e-12)
     g=inputs.reference_geometry;pa=np.deg2rad(g.pa_deg)
     x=east-g.east_arcsec;y=north-g.north_arcsec
@@ -300,7 +306,7 @@ def _reviewed_scene_spatial_audit(inputs,result,array):
                 sector_angle_definition="atan2(minor/q,major) in fixed reference ellipse",
                 tile_size_native_pixels=tile,tile_shape=[ty,tx],native_crop_shape=[ny,nx],
                 tile_flux_kind="SIGNED_SUM_ON_OBSERVED_SUPPORT",zero_count_tiles_invalid_for_means=True,
-                wcs_header=inputs.frames[0].wcs.to_header().tostring(sep="\\n",endcard=False,padding=False),
+                wcs_header=inputs.frames[0].wcs.to_header().tostring(sep="\n",endcard=False,padding=False),
                 band_order=list(bands))
 
 
