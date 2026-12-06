@@ -716,3 +716,65 @@ def test_reviewed_joint_free_geometry_blocked_support(monkeypatch):
     assert out["fitted_geometry_node"] is None and out["model_total_nMgy"] is None
     assert out["observed_sky_corrected_support_nMgy"] is None
     assert np.isfinite(out["observed_raw_support_nMgy"]).all()
+
+@pytest.mark.parametrize("mode",["fixed","joint","free"])
+def test_reviewed_scene_observed_growth(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.native_workflow import _joint_reference_coordinates
+    inp,args,_=_fixed_joint_scene_fixture("POINT",joint=mode!="fixed",
+                        reference=(0.,0.,.78,22.) if mode=="free" else None)
+    edges=np.array([0.,5.,10.,15.,20.])
+    if mode=="free":args["geometry_mode"]="SHARED_FREE"
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=edges))
+    assert out["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    growth=out["aperture_growth"]
+    assert growth["kind"]=="FIXED_REFERENCE_OBSERVED_APERTURES"
+    assert growth["reference_geometry"]["q"]==inp.reference_geometry.q
+    assert not growth["science_adopted"] and not growth["sky_compact_uncertainty_propagated"]
+    e,n,r=_joint_reference_coordinates(inp)
+    keep=inp.common_support
+    for i,(lo,hi) in enumerate(zip(edges[:-1],edges[1:])):
+        m=keep&(r>=lo)&(r<hi)
+        assert growth["ring_counts"][i]==m.sum()
+        for j,f in enumerate(inp.frames):
+            np.testing.assert_allclose(growth["raw_observed"]["ring_flux_nMgy"][i,j],
+                                        f.image_nMgy[m].sum())
+            np.testing.assert_allclose(growth["formal_raw_ring_variance_nMgy2"][i,j],
+                                        (1./f.invvar_nMgy2[m]).sum())
+    raw=growth["raw_observed"]["ring_flux_nMgy"]
+    corr=growth["sky_corrected_observed"]["ring_flux_nMgy"]
+    diff=growth["conditional_diffuse_observed"]["ring_flux_nMgy"]
+    np.testing.assert_allclose(raw,corr+growth["sky_ring_flux_nMgy"],atol=1e-9)
+    np.testing.assert_allclose(corr,diff+growth["compact_ring_flux_nMgy"],atol=1e-9)
+    for j,b in enumerate(inp.band_order):
+        cv=np.cumsum(growth["formal_raw_ring_variance_nMgy2"][:,j])
+        np.testing.assert_allclose(growth["formal_raw_cumulative_covariance_nMgy2"][b],
+                                    np.minimum.outer(cv,cv))
+    assert growth["cumulative_counts"][-1]<(inp.common_support.sum())
+    np.testing.assert_array_equal(out["grouping"]["groups"]>=0,inp.common_support)
+
+
+@pytest.mark.parametrize("edges",[[1.,5.],[0.,10.,9.],[0.,100.],[0.,.00001,5.]])
+def test_reviewed_scene_aperture_vetoes(edges):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture()
+    with pytest.raises(WorkflowBlocked) as err:
+        run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=edges))
+    assert err.value.stage=="APERTURE_GEOMETRY"
+
+
+def test_reviewed_scene_blocked_joint_growth_retains_raw(monkeypatch):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry import spatial_inference as core
+    inp,args,_=_fixed_joint_scene_fixture(joint=True)
+    original=core.fit_conditional_joint_sky
+    def blocked(*a,**kw):
+        sky=dict(a[9]);sky["g"]=dict(sky["g"],full_target_hull=False)
+        return original(*a[:9],sky,*a[10:],**kw)
+    monkeypatch.setattr(core,"fit_conditional_joint_sky",blocked)
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.]))
+    g=out["aperture_growth"]
+    assert out["status"]=="BLOCKED_EXTERNAL_SKY_SUPPORT"
+    assert g["raw_observed"] is not None
+    assert g["sky_corrected_observed"] is None and g["conditional_diffuse_observed"] is None
+    assert out["model_total_nMgy"] is None

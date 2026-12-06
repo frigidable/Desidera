@@ -551,12 +551,125 @@ def _joint_external_sky(inputs,grouping,east,north,radius,nodes,kernels,compact_
     return X,external,qa,spec
 
 
+
+def _reviewed_aperture_edges(inputs,radius,edges,max_response_elements):
+    """Explicit fixed reference aperture; never enlarge the reviewed region."""
+    edges=np.asarray(edges)
+    if (edges.ndim!=1 or len(edges)<2 or edges.dtype.kind not in "fiu"
+            or not np.isfinite(edges).all() or edges[0]!=0 or np.any(np.diff(edges)<=0)):
+        raise ValueError("Explicit increasing aperture edges starting at zero required")
+    if len(inputs.band_order)*(len(edges)-1)**2>max_response_elements:
+        raise ValueError("Formal aperture covariance exceeds element budget")
+    edges=edges.astype(float,copy=True)
+    geom=radius<edges[-1]
+    if not geom.any() or np.any(geom&~inputs.region):
+        raise ValueError("Aperture extends beyond reviewed target region")
+    if np.any(geom[0]) or np.any(geom[-1]) or np.any(geom[:,0]) or np.any(geom[:,-1]):
+        raise ValueError("Aperture touches native crop boundary")
+    keep=geom&inputs.common_support
+    if not keep.any():
+        raise ValueError("No observed common support in aperture")
+    rings=np.searchsorted(edges,radius[geom],side="right")-1
+    if np.any(np.bincount(rings,minlength=len(edges)-1)==0):
+        raise ValueError("Aperture ring has no geometric pixel centers")
+    return edges,keep
+
+
+def _joint_observed_growth(inputs,radius,edges,keep,skies,fit,compact_images,grouping,east,north):
+    """TOTAL-10a measured curves on FIXED reference pixel-center apertures.
+
+    Raw flux exists even when the scene fit fails. A supplied sky is a
+    conditional correction; fitted sky/compact light requires admitted fit.
+    Outer positive nuisance is NOT subtracted from observed pixels.
+    Corrected curves retain the original white-IVAR contribution only;
+    sky/compact/fit uncertainty and correlations are not propagated.
+    No filling, extrapolation, empirical plateau, or adopted total.
+    """
+    from .radial_models import observed_native_apertures
+    from .spatial_inference import native_hybrid_group_means
+    bands=inputs.band_order;grid=inputs.grid_id
+    images={f.band:f.image_nMgy for f in inputs.frames}
+    ivars={f.band:f.invvar_nMgy2 for f in inputs.frames}
+    def measure(im):
+        return observed_native_apertures(radius,keep,im,ivars,edges,
+                pixel_area_arcsec2=inputs.frames[0].local_pixel_area_arcsec2,
+                band_order=bands,grid_id=grid)
+    raw=measure(images)
+    admitted=fit["status"]==STATUS
+    sky_images=None
+    if skies:
+        sky_images={b:c.values for b,c in zip(bands,skies)}
+    elif admitted:
+        coeff=np.asarray(fit["sky_coefficients_nMgy_pix"])
+        sky_images={}
+        for j,b in enumerate(bands):
+            if coeff.shape==(2,1):
+                sky_images[b]=np.full(radius.shape,coeff[j,0])
+            elif coeff.shape==(2,3):
+                sky_images[b]=coeff[j,0]+coeff[j,1]*east/100.+coeff[j,2]*north/100.
+            else:
+                raise ValueError("Invalid fitted sky coefficient shape")
+        check=native_hybrid_group_means(grouping,sky_images,band_order=bands,grid_id=grid)
+        np.testing.assert_allclose(check["mean"],fit["target_sky_mean_nMgy_pix"],rtol=1e-10,atol=1e-12)
+    corrected=None;diffuse=None;sky_flux=None;compact_flux=None
+    if sky_images is not None:
+        sky_flux=measure(sky_images)["raw_ring_flux_nMgy"]
+        corrected_images={b:images[b]-sky_images[b] for b in bands}
+        corrected=measure(corrected_images)
+        np.testing.assert_allclose(raw["raw_ring_flux_nMgy"],
+            corrected["raw_ring_flux_nMgy"]+sky_flux,rtol=1e-10,atol=1e-9)
+        if admitted:
+            if compact_images is not None:
+                amplitude=np.asarray(fit["compact_flux_nMgy"])
+                compact_maps={b:compact_images[b]*amplitude[j] for j,b in enumerate(bands)}
+                check=native_hybrid_group_means(grouping,compact_maps,band_order=bands,grid_id=grid)
+                np.testing.assert_allclose(grouping["counts"]@check["mean"],
+                                fit["compact_support_nMgy"],rtol=1e-10,atol=1e-9)
+                compact_flux=measure(compact_maps)["raw_ring_flux_nMgy"]
+                diffuse=measure({b:corrected_images[b]-compact_maps[b] for b in bands})
+            else:
+                compact_flux=np.zeros_like(sky_flux)
+                diffuse=corrected
+            np.testing.assert_allclose(corrected["raw_ring_flux_nMgy"],
+                diffuse["raw_ring_flux_nMgy"]+compact_flux,rtol=1e-10,atol=1e-9)
+    def curve(record):
+        if record is None:return None
+        ring=record["raw_ring_flux_nMgy"]
+        cum=record["raw_cumulative_flux_nMgy"]
+        # Positive signed cumulative flux is required for AB/color; a
+        # completely empty observed aperture is not zero luminosity.
+        mags=[[float(22.5-2.5*np.log10(x)) if x>0 and n>0 else None
+               for x in row] for row,n in zip(cum,raw["cumulative_counts"])]
+        colors=[float(-2.5*np.log10(v[0]/v[1])) if n>0 and np.all(v>0) else None
+                for v,n in zip(cum,raw["cumulative_counts"])]
+        return dict(ring_flux_nMgy=ring.copy(),cumulative_flux_nMgy=cum.copy(),
+                    cumulative_AB=mags,cumulative_gr=colors)
+    return dict(status=STATUS,kind="FIXED_REFERENCE_OBSERVED_APERTURES",
+                band_order=bands,grid_id=grid,edges_arcsec=edges.copy(),
+                reference_geometry=asdict(inputs.reference_geometry),
+                support_sha256=native_boolean_mask_sha256(keep),
+                ring_counts=raw["ring_counts"],geometric_ring_counts=raw["geometric_ring_counts"],
+                ring_coverage=raw["ring_coverage"],cumulative_coverage=raw["cumulative_coverage"],
+                cumulative_counts=raw["cumulative_counts"],
+                raw_observed=curve(raw),sky_corrected_observed=curve(corrected),
+                conditional_diffuse_observed=curve(diffuse),
+                sky_ring_flux_nMgy=sky_flux,compact_ring_flux_nMgy=compact_flux,
+                formal_raw_ring_variance_nMgy2=raw["formal_ring_variance_nMgy2"],
+                formal_raw_cumulative_covariance_nMgy2=raw["formal_cumulative_covariance_nMgy2"],
+                uncertainty_kind="RAW_INDEPENDENT_PIXEL_IVAR_ONLY",
+                sky_compact_uncertainty_propagated=False,nuisance_subtracted=False,
+                aperture_geometry_adopted=False,fractional_pixel_weights=False,
+                full_spherical_aperture_containment_verified=False,
+                science_adopted=False,covariance_calibrated=False,
+                masked_flux_reconstructed=False,empirical_asymptote_verified=False)
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
                              compact=None,joint_sky=None,geometry_mode="FIXED_REFERENCE",
-                             max_work_pixels=2_000_000,max_response_elements=10_000_000):
+                             aperture_edges_arcsec=None,max_work_pixels=2_000_000,max_response_elements=10_000_000):
     """14g.2a-d: reviewed scene, explicit or joint sky, optional compact source.
 
     SHARED_FREE requires joint_sky and the historical .25 arcsec model
@@ -564,6 +677,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     The sparse-entry upper-bound budget includes target and sky groups.
     Both geometry starts come from the frozen reference-node recipe;
     no full-data fitted geometry can enter an omitted-quadrant fit.
+    Optional aperture edges request signed pixel-center growth on the
+    unchanged reviewed reference ellipse, even for a free geometry fit.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
@@ -648,6 +763,10 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     if profile_outer and not grouping["outer_profile_candidates"].any():
         raise WorkflowBlocked("RECIPE","Requested outer nuisance has no eligible groups")
     east,north,radius=_stage("GEOMETRY",_joint_reference_coordinates,inputs)
+    aperture_edges=None;aperture_keep=None
+    if aperture_edges_arcsec is not None:
+        aperture_edges,aperture_keep=_stage("APERTURE_GEOMETRY",_reviewed_aperture_edges,
+            inputs,radius,aperture_edges_arcsec,max_response_elements)
     # Free geometry does not allocate a fixed dense radial response.
     nodes=None
     if not free:
@@ -741,6 +860,13 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
         np.testing.assert_allclose(raw_flux if joint_sky is not None else corrected_flux,
                                    fit["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
     admitted=fit["status"]==STATUS
+    growth=None
+    if aperture_edges is not None:
+        growth=_stage("APERTURE_GROWTH",_joint_observed_growth,inputs,radius,aperture_edges,
+                      aperture_keep,skies,fit,compact_images,grouping,east,north)
+        recipe["aperture_growth"]=dict(edges_arcsec=aperture_edges.tolist(),
+                         geometry="FIXED_REVIEWED_REFERENCE",weighting="PIXEL_CENTER",
+                         support_sha256=growth["support_sha256"])
     stage="JOINT_GEOMETRY_SKY" if free else ("FIXED_SCENE" if joint_sky is None else "JOINT_SKY")
     return dict(status=fit["status"],
                 stage=stage+("_DIAGNOSTIC_COMPLETE" if admitted else "_BLOCKED"),
@@ -764,4 +890,4 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 sky_estimated_in_workflow=bool(joint_sky is not None and admitted),sky_review_binding_caller_declared=True,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
-                masked_flux_reconstructed=False)
+                aperture_growth=growth,masked_flux_reconstructed=False)
