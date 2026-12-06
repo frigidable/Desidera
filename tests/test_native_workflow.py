@@ -988,13 +988,13 @@ def test_reviewed_fixed_scene_score_response(mode):
     np.testing.assert_allclose(A@delta,expected,rtol=.02,atol=2e-7)
 
 
-@pytest.mark.parametrize("case",["missing_white","free"])
+@pytest.mark.parametrize("case",["missing_white","invalid_flag"])
 def test_reviewed_scene_score_recipe_vetoes(case):
     from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
-    inp,args,_=_fixed_joint_scene_fixture(joint=case=="free")
+    inp,args,_=_fixed_joint_scene_fixture()
     args.update(aperture_edges_arcsec=[0.,5.,10.,20.],score_response=True,
-                aperture_white_operands=case=="free")
-    if case=="free":args["geometry_mode"]="SHARED_FREE"
+                aperture_white_operands=case=="invalid_flag")
+    if case=="invalid_flag":args["score_response"]="yes"
     with pytest.raises(WorkflowBlocked,match="COVARIANCE_RECIPE"):
         run_reviewed_fixed_scene(inp,**args)
 
@@ -1011,4 +1011,81 @@ def test_reviewed_scene_score_blocks_compact_zero():
             out["radial_response"],out["compact_mean_response"],out["conditional_scale_nMgy_pix"],
             None,None,None,np.asarray(args["coherent_floor_nMgy_pix"]),None,
             out["corrected_mean_nMgy_pix"],10000000)
+    assert got["status"]=="BLOCKED_PARAMETER_BOUND" and "influence" not in got
+
+@pytest.mark.parametrize("mode",["free","free_point","free_holdout"])
+def test_reviewed_free_scene_score_response(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,_joint_reference_coordinates
+    from lsbpipe.photometry.spatial_inference import (
+        conditional_profiled_local_refit,native_variable_geometry_prediction)
+    has=mode=="free_point"
+    inp,args,_=_fixed_joint_scene_fixture("POINT" if has else None,joint=True,
+                                          reference=(0.,0.,.78,22.))
+    args["geometry_mode"]="SHARED_FREE"
+    if mode=="free_holdout":args["joint_sky"]["omit_quadrant"]=3
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                            aperture_white_operands=True,score_response=True))
+    a=out["score_response"];w=out["aperture_white_operands"]
+    assert a["status"]=="CONDITIONAL_SCORE_RESPONSE",a
+    assert a["kind"]=="SHARED_FREE_GEOMETRY_ROBUST_SCORE_RESPONSE"
+    assert a["white_operand_sha256"]==w["operand_sha256"]
+    assert not a["covariance_calibrated"] and out["conditional_covariance"] is None
+    z=a["parameters_scaled"];A=a["influence"];train=w["training_eligible_rows"]
+    base=6+2*has;end=base+6
+    assert a["geometry_parameter_indices"]==list(range(end,end+4))
+    assert np.all(np.linalg.norm(A[end:],axis=1)>0)
+    np.testing.assert_array_equal(A[:,~train],0.)
+    np.testing.assert_allclose(a["hessian"]@A,a["score_data_response"],rtol=1e-7,atol=1e-7)
+    ref=a["geometry_reference_node"]
+    np.testing.assert_allclose(ref,[0.,0.,.78,22.])
+    np.testing.assert_allclose([ref[0]+z[end],ref[1]+z[end+1],z[end+2],ref[3]+z[end+3]],
+                               out["fitted_geometry_node"])
+    nt=len(out["raw_mean_nMgy_pix"])
+    ext=out["external_sky_operands"];units=np.asarray(args["coherent_floor_nMgy_pix"])
+    e,n,_=_joint_reference_coordinates(inp)
+    labels=out["grouping"]["groups"];keep=labels>=0;counts=out["grouping"]["counts"]
+    X=np.column_stack((np.ones(nt),np.bincount(labels[keep],weights=e[keep]/100.,minlength=nt)/counts,
+                         np.bincount(labels[keep],weights=n[keep]/100.,minlength=nt)/counts))
+    def prediction(t):
+        p=np.exp(t[:6].reshape(2,3))
+        gn=[ref[0]+t[end],ref[1]+t[end+1],t[end+2],ref[3]+t[end+3]]
+        m=np.column_stack([native_variable_geometry_prediction(out["geometry_operators"][b],
+                    p[j],gn,grid_id=inp.grid_id) for j,b in enumerate(inp.band_order)])
+        if has:m+=out["compact_mean_response"]*t[6:base]
+        c=t[base:end].reshape(2,3)*units[:,None]
+        m+=X@c.T
+        pieces=[]
+        for j,b in enumerate(inp.band_order):
+            u=ext[b]
+            pieces.append(np.concatenate([native_variable_geometry_prediction(op,p[j],gn,
+                       grid_id=op["grid_id"]) for op in u["geometry_operators"]])+u["design"]@c[j])
+        return np.concatenate([m.ravel(),*pieces])[train]
+    y=w["raw_group_data_nMgy_pix"]
+    sig=np.concatenate([out["conditional_scale_nMgy_pix"].ravel(),*[
+                  np.sqrt(ext[b]["variance"]+units[j]**2) for j,b in enumerate(inp.band_order)]])
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if has else [],[-np.inf]*6,[-15.,-15.,.25,-90.]]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.,100.] if has else [],[np.inf]*6,[15.,15.,.95,90.]]
+    rng=np.random.default_rng(1434)
+    delta=rng.normal(size=len(y))*sig*.001
+    pp=conditional_profiled_local_refit(prediction,z,(y+delta)[train],sig[train],
+                       np.zeros(nt,bool),lo,hi,band_order=inp.band_order)
+    mm=conditional_profiled_local_refit(prediction,z,(y-delta)[train],sig[train],
+                       np.zeros(nt,bool),lo,hi,band_order=inp.band_order)
+    assert pp.success and mm.success
+    expected=(pp.x-mm.x)/2
+    # Mixed physical coordinates, compare in natural parameter units.
+    natural=np.r_[np.ones(6),[10.,10.] if has else [],np.ones(6),[5.,5.,.1,15.]]
+    np.testing.assert_allclose((A@delta)/natural,expected/natural,rtol=.03,atol=2e-7)
+
+
+def test_reviewed_free_scene_score_blocks_geometry_bound():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,_joint_fixed_score_response
+    inp,args,_=_fixed_joint_scene_fixture(joint=True,reference=(0.,0.,.78,22.))
+    out=run_reviewed_fixed_scene(inp,**dict(args,geometry_mode="SHARED_FREE",
+                aperture_edges_arcsec=[0.,5.,10.,20.],aperture_white_operands=True))
+    fit=dict(out["fit"],geometry_node=np.array([.5,-.75,.25001,31.]))
+    got=_joint_fixed_score_response(inp,fit,out["aperture_white_operands"],None,None,
+            out["conditional_scale_nMgy_pix"],None,None,out["external_sky_operands"],
+            np.asarray(args["coherent_floor_nMgy_pix"]),out["recipe"]["joint_sky"],
+            out["corrected_mean_nMgy_pix"],10000000,geometry_operators=out["geometry_operators"])
     assert got["status"]=="BLOCKED_PARAMETER_BOUND" and "influence" not in got
