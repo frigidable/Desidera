@@ -344,7 +344,7 @@ class ReviewedJointSceneInputs:
                     covariance_calibrated=False,physical_psf_validated=False,
                     spatial_transfer_validated=False,independent_validation=False)
 
-def _joint_reference_radius(inputs):
+def _joint_reference_coordinates(inputs):
     """Native pixel-center small-field offsets, as in annular diagnostics."""
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -355,6 +355,7 @@ def _joint_reference_radius(inputs):
     g=inputs.reference_geometry
     pa=np.deg2rad(g.pa_deg)
     radius=np.empty(f.shape,float)
+    east_grid=np.empty(f.shape,float);north_grid=np.empty(f.shape,float)
     for start in range(0,f.shape[0],128):
         stop=min(start+128,f.shape[0])
         yy,xx=np.mgrid[start:stop,:f.shape[1]]
@@ -363,11 +364,13 @@ def _joint_reference_radius(inputs):
         if not np.isfinite(sep.deg).all() or np.max(sep.deg)>.5:
             raise ValueError("Small-field tangent-plane diagnostic restricted to 0.5 degree")
         angle=center.position_angle(coords).rad
-        east=sep.arcsec*np.sin(angle)-g.east_arcsec
-        north=sep.arcsec*np.cos(angle)-g.north_arcsec
+        east_grid[start:stop]=sep.arcsec*np.sin(angle)
+        north_grid[start:stop]=sep.arcsec*np.cos(angle)
+        east=east_grid[start:stop]-g.east_arcsec
+        north=north_grid[start:stop]-g.north_arcsec
         radius[start:stop]=np.hypot(east*np.sin(pa)+north*np.cos(pa),
                                    (east*np.cos(pa)-north*np.sin(pa))/g.q)
-    return radius
+    return east_grid,north_grid,radius
 
 
 
@@ -441,17 +444,95 @@ def _joint_compact_template(inputs,compact,kernels):
     return dict(zip(inputs.band_order,images)),qa,spec
 
 
+
+
+def _joint_external_sky(inputs,grouping,east,north,radius,nodes,kernels,compact_images,
+                        config,max_response_elements,target_response_elements):
+    """Same-brick explicit sky controls; no inferred mask or omitted compact tail."""
+    from scipy.spatial import ConvexHull,QhullError
+    from lsbpipe.scene import evaluate_mask,Operation
+    from .spatial_inference import (native_external_sky_groups,native_hybrid_group_means,
+                                    native_hybrid_radial_response)
+    if not isinstance(config,Mapping) or set(config)!={"degree","tile_size","omit_quadrant"}:
+        raise ValueError("Explicit joint sky degree, tile size and omitted quadrant required")
+    degree=config["degree"];tile=config["tile_size"];omit=config["omit_quadrant"]
+    if (degree not in ("constant","plane") or isinstance(tile,(bool,np.bool_))
+            or not isinstance(tile,(int,np.integer)) or tile<1
+            or (omit is not None and (isinstance(omit,(bool,np.bool_))
+                or not isinstance(omit,(int,np.integer)) or omit not in (0,1,2,3)))):
+        raise ValueError("Invalid joint sky recipe")
+    grid=inputs.grid_id
+    support=inputs.common_support
+    bands=inputs.band_order
+    target=grouping["groups"]
+    counts=grouping["counts"]
+    X=np.column_stack((np.ones(len(counts)),
+        np.bincount(target[support],weights=east[support]/100.,minlength=len(counts))/counts,
+        np.bincount(target[support],weights=north[support]/100.,minlength=len(counts))/counts))
+    target_xy=np.column_stack((east[support],north[support]))
+    external={};qa={};used=target_response_elements
+    for f,s,b in zip(inputs.frames,inputs.scenes,bands):
+        hard=f.valid & ~f.mask_reasons["NPRIMARY"] & ~f.mask_reasons[f"SATUR_{b.upper()}"] & ~f.mask_reasons[f"ALLMASK_{b.upper()}"]
+        safe=evaluate_mask(s,f.image_nMgy,f.invvar_nMgy2,grid_id=grid,
+                           operation=Operation.SKY_FIT,observation_valid=hard).valid
+        if np.any(safe&inputs.region):
+            raise ValueError("External sky selection intersects requested target region")
+        ext=native_external_sky_groups(f.image_nMgy,safe,east,north,brick=f.brick,
+                                        tile_size=tile,grid_id=grid)
+        if not len(ext["counts"]):
+            raise ValueError("No eligible external sky blocks")
+        keep=ext["groups"]>=0
+        # The frozen external model includes the diffuse tail but not the
+        # compact tail. With amplitude <=100 nMgy, this numerical-zero
+        # mass gate bounds omitted compact light by 1e-10 nMgy per band.
+        tail=0. if compact_images is None else float(np.abs(compact_images[b][keep]).sum())
+        if tail>1e-12:
+            raise ValueError("External sky blocks intersect finite compact response")
+        used+=len(ext["counts"])*len(nodes)
+        if used>max_response_elements:
+            raise ValueError("Combined target/external response exceeds element budget")
+        stat=native_hybrid_group_means(ext,{b:f.image_nMgy},band_order=(b,),grid_id=grid,
+                                      ivars={b:f.invvar_nMgy2})
+        resp=native_hybrid_radial_response(ext,radius,nodes,{b:kernels[b]},
+                                          band_order=(b,),grid_id=grid)
+        rows=ext["records"]
+        design=np.asarray([r["design"][:3] for r in rows],float)
+        quad=np.asarray([r["quadrant"] for r in rows],int)
+        # Full hull, as in SKY-07a; not a separate fold hull. Require
+        # ALL target supported pixel centers inside external centroid hull.
+        xy=np.asarray([[r["x_pix"],r["y_pix"]] for r in rows],float)
+        try:
+            hull=ConvexHull(xy)
+            enclosed=all(float(np.max(target_xy@eq[:2]+eq[2]))<=1e-9 for eq in hull.equations)
+        except QhullError:
+            enclosed=False
+        external[b]=dict(data=stat["mean"][:,0],variance=stat["formal_mean_variance"][:,0],
+                          design=design,quadrant=quad,full_target_hull=bool(enclosed),
+                          nodes=nodes,response=resp["response"][0])
+        qa[b]=dict(grouping=ext,requested_safe_sha256=native_boolean_mask_sha256(safe),
+                   measured_support_sha256=native_boolean_mask_sha256(keep),
+                   n_requested_safe=int(safe.sum()),n_measured=int(keep.sum()),
+                   n_blocks=len(rows),full_target_hull=bool(enclosed),
+                   omitted_compact_abs_mass=tail)
+    spec=dict(degree=degree,tile_size=int(tile),omit_quadrant=None if omit is None else int(omit),
+              sky_selection="SCENE_SKY_TRAIN_ONLY",full_hull_not_fold_hull=True,
+              compact_tail_max_abs_mass=1e-12,
+              external_support_sha256={b:qa[b]["measured_support_sha256"] for b in bands})
+    return X,external,qa,spec
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
-                             compact=None,max_work_pixels=2_000_000,max_response_elements=10_000_000):
-    """14g.2a/b: fixed geometry, explicit sky, optional finite compact source.
+                             compact=None,joint_sky=None,max_work_pixels=2_000_000,max_response_elements=10_000_000):
+    """14g.2a-c: fixed geometry, explicit or jointly fitted sky, optional compact source.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
-    No zero-sky default, stellar-halo subtraction, external sky fitting,
-    PSF selection, or calibrated covariance. Compact=None is galaxy-only;
+    Alternatively joint_sky explicitly selects same-brick constant/plane
+    sky from reviewed SKY_TRAIN pixels, with sky_corrections=None.
+    No zero-sky default, stellar-halo subtraction, PSF selection or calibrated covariance. Compact=None is galaxy-only;
     explicit POINT/ELLIPTICAL_EXP/ELLIPTICAL_DEV uses a single shared
     native position, separate nonnegative band fluxes, and finite support.
     Source membership is not inferred.
@@ -465,7 +546,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     """
     from .spatial_inference import (
         native_hybrid_scene_groups,native_hybrid_group_means,
-        native_hybrid_radial_response,fit_conditional_fixed_scene)
+        native_hybrid_radial_response,fit_conditional_fixed_scene,fit_conditional_joint_sky)
     if not isinstance(inputs,ReviewedJointSceneInputs):
         raise WorkflowBlocked("INPUT_REVIEW","Reviewed joint scene inputs required")
     inputs.require_review(expected_review_sha256)
@@ -475,14 +556,19 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     grid=inputs.grid_id
     frames=inputs.frames
     support=inputs.common_support
-    if not isinstance(sky_corrections,(tuple,list)) or len(sky_corrections)!=2:
-        raise WorkflowBlocked("SKY_LINEAGE","One explicit residual-sky raster per ordered band required")
-    skies=tuple(sky_corrections)
-    for f,c in zip(frames,skies):
-        if (not isinstance(c,NativeCorrection) or c.kind!="residual_sky"
-                or c.grid_id!=grid or c.input_sha256!=f.native_input_sha256
-                or c.values.shape!=f.shape or not np.isfinite(c.values[support]).all()):
-            raise WorkflowBlocked("SKY_LINEAGE","Invalid aligned native residual-sky correction")
+    if joint_sky is not None:
+        if sky_corrections is not None:
+            raise WorkflowBlocked("SKY_LINEAGE","Joint sky cannot use pre-subtracted sky corrections")
+        skies=()
+    else:
+        if not isinstance(sky_corrections,(tuple,list)) or len(sky_corrections)!=2:
+            raise WorkflowBlocked("SKY_LINEAGE","One explicit residual-sky raster per ordered band required")
+        skies=tuple(sky_corrections)
+        for f,c in zip(frames,skies):
+            if (not isinstance(c,NativeCorrection) or c.kind!="residual_sky"
+                    or c.grid_id!=grid or c.input_sha256!=f.native_input_sha256
+                    or c.values.shape!=f.shape or not np.isfinite(c.values[support]).all()):
+                raise WorkflowBlocked("SKY_LINEAGE","Invalid aligned native residual-sky correction")
     fine,cat=map(np.asarray,(fine_mask,catalogue_mask))
     if (mask_grid_id!=grid or any(a.shape!=support.shape or a.dtype.kind!="b" for a in (fine,cat))
             or type(profile_outer) is not bool):
@@ -514,7 +600,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
         raise WorkflowBlocked("GROUPING","Insufficient groups for fixed scene fit")
     if profile_outer and not grouping["outer_profile_candidates"].any():
         raise WorkflowBlocked("RECIPE","Requested outer nuisance has no eligible groups")
-    radius=_stage("GEOMETRY",_joint_reference_radius,inputs)
+    east,north,radius=_stage("GEOMETRY",_joint_reference_coordinates,inputs)
     # Guard dense matrix allocation before allocating nodes or responses.
     with np.errstate(over="ignore",divide="ignore"):
         intervals=radius.max()/step
@@ -529,11 +615,14 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     kernels={b:p.kernel for b,p in zip(bands,inputs.psfs)}
     stats=_stage("GROUP_STATISTICS",native_hybrid_group_means,grouping,images,
                   band_order=bands,grid_id=grid,ivars=ivars)
-    sky_stats=_stage("SKY_STATISTICS",native_hybrid_group_means,grouping,
-                      {b:c.values for b,c in zip(bands,skies)},band_order=bands,grid_id=grid)
     raw=stats["mean"]
-    bg=sky_stats["mean"]
-    data=raw-bg
+    bg=None
+    data=raw
+    if joint_sky is None:
+        sky_stats=_stage("SKY_STATISTICS",native_hybrid_group_means,grouping,
+                          {b:c.values for b,c in zip(bands,skies)},band_order=bands,grid_id=grid)
+        bg=sky_stats["mean"]
+        data=raw-bg
     sigma=np.sqrt(stats["formal_mean_variance"]+floor[None,:]**2)
     radial=_stage("RADIAL_RESPONSE",native_hybrid_radial_response,grouping,radius,nodes,
                    kernels,band_order=bands,grid_id=grid)
@@ -552,7 +641,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 input_review_sha256=inputs.review_sha256,
                 geometry_mode="FIXED_REFERENCE",compact_mode=compact_spec["mode"],
                 compact_hypothesis=compact_spec,
-                sky_mode="EXPLICIT_NATIVE_RESIDUAL_SKY",
+                sky_mode="EXPLICIT_NATIVE_RESIDUAL_SKY" if joint_sky is None else "JOINT_SAME_BRICK_SKY",
                 sky=[dict(kind=c.kind,source=c.source,sha256=c.sha256) for c in skies],
                 fine_mask_sha256=native_boolean_mask_sha256(fine),
                 catalogue_mask_sha256=native_boolean_mask_sha256(cat),
@@ -561,18 +650,38 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 start=initial.tolist(),coherent_floor_nMgy_pix=floor.tolist(),
                 profile_outer=profile_outer,max_work_pixels=int(max_work_pixels),
                 max_response_elements=int(max_response_elements))
-    fit=_stage("FIXED_SCENE",fit_conditional_fixed_scene,data,sigma,radial["response"],
-                nodes,template,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
-                axis_ratio=inputs.reference_geometry.q,pixel_area_arcsec2=frames[0].local_pixel_area_arcsec2,
-                profile_rows=profile)
+    external_qa=None
+    if joint_sky is None:
+        fit=_stage("FIXED_SCENE",fit_conditional_fixed_scene,data,sigma,radial["response"],
+                    nodes,template,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
+                    axis_ratio=inputs.reference_geometry.q,pixel_area_arcsec2=frames[0].local_pixel_area_arcsec2,
+                    profile_rows=profile)
+    else:
+        X,external,external_qa,sky_spec=_stage("EXTERNAL_SKY",_joint_external_sky,
+                inputs,grouping,east,north,radius,nodes,kernels,compact_images,joint_sky,
+                max_response_elements,radial["response"].size)
+        recipe["joint_sky"]=sky_spec
+        fit=_stage("JOINT_SKY",fit_conditional_joint_sky,raw,sigma,radial["response"],
+                   nodes,template,initial,counts,grouping["core"],X,external,floor,
+                   sky_spec["degree"],profile if profile is not None else np.zeros(len(counts),bool),
+                   band_order=bands,grid_id=grid,axis_ratio=inputs.reference_geometry.q,
+                   pixel_area_arcsec2=frames[0].local_pixel_area_arcsec2,omit=sky_spec["omit_quadrant"])
+        if fit["status"]==STATUS:
+            bg=fit["target_sky_mean_nMgy_pix"]
+            data=raw-bg
+        else:
+            data=None
     raw_flux=counts@raw
-    sky_flux=counts@bg
-    corrected_flux=counts@data
-    np.testing.assert_allclose(raw_flux,sky_flux+corrected_flux,rtol=1e-10,atol=1e-9)
-    np.testing.assert_allclose(corrected_flux,fit["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
+    sky_flux=None if bg is None else counts@bg
+    corrected_flux=None if data is None else counts@data
+    if bg is not None:
+        np.testing.assert_allclose(raw_flux,sky_flux+corrected_flux,rtol=1e-10,atol=1e-9)
+        np.testing.assert_allclose(raw_flux if joint_sky is not None else corrected_flux,
+                                   fit["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
     admitted=fit["status"]==STATUS
-    return dict(status=STATUS if admitted else "BLOCKED_FIT",
-                stage="FIXED_SCENE_DIAGNOSTIC_COMPLETE" if admitted else "FIXED_SCENE_BLOCKED",
+    stage="FIXED_SCENE" if joint_sky is None else "JOINT_SKY"
+    return dict(status=fit["status"],
+                stage=stage+("_DIAGNOSTIC_COMPLETE" if admitted else "_BLOCKED"),
                 input_evidence=inputs.evidence(),recipe=recipe,recipe_sha256=_review_json_sha(recipe),
                 grouping=grouping,radial_response=radial,raw_mean_nMgy_pix=raw,
                 sky_mean_nMgy_pix=bg,corrected_mean_nMgy_pix=data,
@@ -586,7 +695,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 compact_finite_flux_nMgy=np.asarray(fit["compact_flux_nMgy"]).copy() if admitted and template is not None else None,
                 compact_observed_support_nMgy=fit["compact_support_nMgy"].copy() if admitted and template is not None else None,
                 compact_membership_inferred=False,
-                sky_estimated_in_workflow=False,sky_review_binding_caller_declared=True,
+                external_sky_qa=external_qa,
+                sky_estimated_in_workflow=bool(joint_sky is not None and admitted),sky_review_binding_caller_declared=True,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
                 masked_flux_reconstructed=False)

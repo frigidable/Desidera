@@ -379,7 +379,7 @@ def test_reviewed_joint_inputs_vetoes(change,stage):
         ReviewedJointSceneInputs(**a)
     assert e.value.stage==stage
 
-def _fixed_joint_scene_fixture(compact_mode=None):
+def _fixed_joint_scene_fixture(compact_mode=None,*,joint=False,omit_offset=0.,sky_overlap=False):
     from astropy.wcs import WCS
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -435,6 +435,8 @@ def _fixed_joint_scene_fixture(compact_mode=None):
         gal=fftconvolve(np.interp(radius,nodes,sersic_intensity(nodes,*truth[j])),
                        kernels[j],mode="same")
         im=gal+sky
+        if joint and omit_offset:
+            im[(radius>28.)&(e>=0)&(n>=0)]+=omit_offset
         if compact_images is not None:
             im+=compact_flux[j]*compact_images[j]
         mask=region & ((x+2*y+j)%23==0)
@@ -444,6 +446,10 @@ def _fixed_joint_scene_fixture(compact_mode=None):
         grid=f.native_grid_fingerprint
         s=SceneState("fixed-scene-fixture",grid,band,shape,()).with_layer(
             MaskLayer("manual",LayerKind.MANUAL_EXCLUDE,mask,grid,band))
+        if joint:
+            safe=(radius>28.)&(x>=3)&(x<shape[1]-3)&(y>=3)&(y<shape[0]-3)
+            if sky_overlap:safe|=region
+            s=s.with_layer(MaskLayer("sky_training",LayerKind.SKY_TRAIN,safe,grid,band))
         frames.append(f);scenes.append(s)
         psfs.append(PSFDescription("EMPIRICAL_KERNEL",kernels[j],{"fixture":band}))
         ids.append((f.native_input_sha256,grid))
@@ -456,6 +462,8 @@ def _fixed_joint_scene_fixture(compact_mode=None):
               fine_tile_size=2,coarse_tile_size=5,radial_step_arcsec=step,
               start=truth*np.array([.9,1.1,1.05]),coherent_floor_nMgy_pix=(.0002,.0003),
               profile_outer=False)
+    if joint:
+        args.update(sky_corrections=None,joint_sky=dict(degree="plane",tile_size=5,omit_quadrant=None))
     if compact_mode is not None:
         args["compact"]=dict(mode=compact_mode,source_id="fixture-source",center_xy=xy,
                               grid_id=grid,input_review_sha256=inp.review_sha256)
@@ -577,3 +585,56 @@ def test_reviewed_fixed_scene_compact_vetoes(change):
     with pytest.raises(WorkflowBlocked) as err:
         run_reviewed_fixed_scene(inp,**args)
     assert err.value.stage=="COMPACT_TEMPLATE"
+
+@pytest.mark.parametrize("mode",[None,"POINT"])
+def test_reviewed_joint_sky_truth(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,truth=_fixed_joint_scene_fixture(mode,joint=True)
+    out=run_reviewed_fixed_scene(inp,**args)
+    assert out["stage"]=="JOINT_SKY_DIAGNOSTIC_COMPLETE"
+    assert out["sky_estimated_in_workflow"]
+    np.testing.assert_allclose(out["fit"]["parameters"],truth,rtol=2e-5,atol=1e-7)
+    np.testing.assert_allclose(out["fit"]["sky_coefficients_nMgy_pix"],
+                                [[.001,.002,-.003],[.003,.002,-.003]],rtol=1e-5,atol=1e-8)
+    if mode=="POINT":
+        np.testing.assert_allclose(out["compact_finite_flux_nMgy"],[.4,.7],rtol=2e-5,atol=1e-7)
+    for b in inp.band_order:
+        qa=out["external_sky_qa"][b]
+        assert qa["full_target_hull"] and qa["n_blocks"]>=12
+        assert not np.any((qa["grouping"]["groups"]>=0)&inp.region)
+    fit=out["fit"]
+    np.testing.assert_allclose(out["observed_raw_support_nMgy"],fit["galaxy_support_nMgy"]+
+        fit["compact_support_nMgy"]+fit["sky_support_nMgy"]+
+        fit["nuisance_support_nMgy"]+fit["residual_signed_nMgy"],rtol=1e-10,atol=1e-9)
+    assert not out["science_adopted"] and not out["covariance_calibrated"]
+
+
+def test_reviewed_joint_sky_omitted_quadrant_invariance():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    a,ka,_=_fixed_joint_scene_fixture(joint=True)
+    b,kb,_=_fixed_joint_scene_fixture(joint=True,omit_offset=.01)
+    for k in (ka,kb):k["joint_sky"]["omit_quadrant"]=3
+    r=run_reviewed_fixed_scene(a,**ka)
+    s=run_reviewed_fixed_scene(b,**kb)
+    assert r["status"]==s["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_array_equal(r["fit"]["parameters"],s["fit"]["parameters"])
+    np.testing.assert_array_equal(r["fit"]["sky_coefficients_nMgy_pix"],s["fit"]["sky_coefficients_nMgy_pix"])
+    for band in a.band_order:
+        assert r["fit"]["external"][band]["n_test"]>0
+        assert s["fit"]["external"][band]["test_mae"]>r["fit"]["external"][band]["test_mae"]
+
+
+@pytest.mark.parametrize("case,stage",[("overlap","EXTERNAL_SKY"),("double_sky","SKY_LINEAGE"),
+                                      ("bad_degree","EXTERNAL_SKY"),("no_sky_mask","EXTERNAL_SKY")])
+def test_reviewed_joint_sky_vetoes(case,stage):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture(joint=case!="no_sky_mask",sky_overlap=case=="overlap")
+    if case=="double_sky":
+        args["sky_corrections"]=[]
+    elif case=="bad_degree":
+        args["joint_sky"]["degree"]="quadratic"
+    elif case=="no_sky_mask":
+        args.update(sky_corrections=None,joint_sky=dict(degree="constant",tile_size=5,omit_quadrant=None))
+    with pytest.raises(WorkflowBlocked) as err:
+        run_reviewed_fixed_scene(inp,**args)
+    assert err.value.stage==stage
