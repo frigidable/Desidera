@@ -1177,3 +1177,77 @@ def test_reviewed_scene_photometric_white_blocks_unaccepted_score(monkeypatch):
     assert p["status"]=="BLOCKED_SCORE_RESPONSE"
     assert "flux_covariance_nMgy2" not in p
     assert out["aperture_growth"]["raw_observed"] is not None
+
+@pytest.mark.parametrize("mode",["scene_only","joint_point","free_holdout"])
+def test_reviewed_scene_product_export(tmp_path,mode):
+    import hashlib,io,json,zipfile,csv
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.annular_export import build_reviewed_scene_diagnostic,export_reviewed_scene_diagnostic
+    free=mode=="free_holdout";full=mode!="scene_only"
+    inp,args,_=_fixed_joint_scene_fixture("POINT" if mode=="joint_point" else None,joint=full,
+                                            reference=(0.,0.,.78,22.) if free else None)
+    if free:
+        args["geometry_mode"]="SHARED_FREE";args["joint_sky"]["omit_quadrant"]=3
+    if full:
+        args.update(aperture_edges_arcsec=[0.,5.,10.,20.],model_aperture_correction=True,
+                    aperture_white_operands=True,score_response=True,photometric_white_covariance=True)
+    out=run_reviewed_fixed_scene(inp,**args)
+    kw=dict(expected_review_sha256=inp.review_sha256,expected_recipe_sha256=out["recipe_sha256"])
+    product=build_reviewed_scene_diagnostic(inp,out,**kw)
+    s=product["summary"]
+    assert s["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    assert not s["science_adopted"] and not s["covariance_calibrated"]
+    path=tmp_path/"diagnostic.zip"
+    manifest=export_reviewed_scene_diagnostic(path,inp,out,**kw)
+    with zipfile.ZipFile(path) as f:
+        assert f.testzip() is None
+        assert set(f.namelist())==({"result.json","manifest.json","photometry.csv","arrays.npz"}
+                                  if full else {"result.json","manifest.json"})
+        for name,digest in manifest["files_sha256"].items():
+            assert hashlib.sha256(f.read(name)).hexdigest()==digest
+        assert json.loads(f.read("result.json"))==s
+        if full:
+            rows=list(csv.DictReader(io.StringIO(f.read("photometry.csv").decode())))
+            assert len(rows)==16
+            with np.load(io.BytesIO(f.read("arrays.npz")),allow_pickle=False) as a:
+                np.testing.assert_array_equal(a["joint_flux_parameter_covariance"],
+                     out["photometric_white_covariance"]["joint_flux_parameter_covariance"])
+                assert not any("influence" in k or "groups" in k for k in a.files)
+            assert rows[-1]["curve"]=="pure_model_total" and rows[-1]["semimajor_arcsec"]==""
+        else:
+            assert s["stage_status"]["aperture_growth"]=="NOT_REQUESTED"
+    with pytest.raises(FileExistsError):
+        export_reviewed_scene_diagnostic(path,inp,out,**kw)
+
+
+def test_reviewed_scene_product_blocked_covariance(monkeypatch):
+    from lsbpipe.photometry import native_workflow as wf
+    from lsbpipe.photometry.annular_export import build_reviewed_scene_diagnostic
+    inp,args,_=_fixed_joint_scene_fixture()
+    monkeypatch.setattr(wf,"_joint_fixed_score_response",lambda *a,**k:dict(status="BLOCKED_SCORE_HESSIAN"))
+    out=wf.run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+              aperture_white_operands=True,score_response=True,photometric_white_covariance=True))
+    p=build_reviewed_scene_diagnostic(inp,out,expected_review_sha256=inp.review_sha256,
+                                             expected_recipe_sha256=out["recipe_sha256"])
+    assert p["summary"]["status"]=="PARTIAL_DIAGNOSTIC_NOT_ADOPTED"
+    assert p["summary"]["stage_status"]["photometric_white_covariance"]=="BLOCKED_SCORE_RESPONSE"
+    assert p["rows"] and all(r["g_conditional_white_sigma_nMgy"] is None for r in p["rows"])
+    assert "joint_flux_parameter_covariance" not in p["arrays"]
+
+
+@pytest.mark.parametrize("case",["stale","recipe","adopted","group","raw"])
+def test_reviewed_scene_product_lineage_vetoes(case):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.annular_export import build_reviewed_scene_diagnostic
+    inp,args,_=_fixed_joint_scene_fixture()
+    out=run_reviewed_fixed_scene(inp,**args)
+    kw=dict(expected_review_sha256=inp.review_sha256,expected_recipe_sha256=out["recipe_sha256"])
+    if case=="stale":kw["expected_review_sha256"]="stale"
+    elif case=="recipe":out["recipe"]["profile_outer"]=True
+    elif case=="adopted":out["science_adopted"]=True
+    elif case=="group":
+        out["grouping"]["groups"]=out["grouping"]["groups"].copy()
+        out["grouping"]["groups"][inp.common_support]=-1
+    elif case=="raw":out["observed_raw_support_nMgy"]=out["observed_raw_support_nMgy"]+1.
+    with pytest.raises((ValueError,AssertionError)):
+        build_reviewed_scene_diagnostic(inp,out,**kw)
