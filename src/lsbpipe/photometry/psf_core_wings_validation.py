@@ -529,3 +529,87 @@ def finalize_single_brick_empirical_psf(
             "profiles and masking sensitivity. No wide-angle physical "
             "PSF inferred and no science photometric correction."),
     )
+
+def artificial_native_psf_annulus(fwhm_pix,lo_fwhm,hi_fwhm,*,max_half_size_pix=2048):
+    """CORE-03d discrete uniform annulus, normalized on finite native grid.
+
+    This is an artificial redistribution hypothesis, not a measured wing,
+    physical enclosed-energy fraction, or upper limit. Coordinates are
+    native pixel centers and the outer radius is exclusive. The allocation
+    guard is a resource constraint only, not a scientific selection rule.
+    """
+    if (any(isinstance(v,(bool,np.bool_,str)) for v in (fwhm_pix,lo_fwhm,hi_fwhm))
+            or isinstance(max_half_size_pix,(bool,np.bool_))
+            or not isinstance(max_half_size_pix,(int,np.integer))
+            or max_half_size_pix<1):
+        raise ValueError("Invalid artificial PSF annulus geometry")
+    fwhm,lo,hi=map(float,(fwhm_pix,lo_fwhm,hi_fwhm))
+    if not np.isfinite([fwhm,lo,hi]).all() or not (fwhm>0 and 0<lo<hi):
+        raise ValueError("Invalid artificial PSF annulus geometry")
+    extent=hi*fwhm
+    if not np.isfinite(extent) or extent>max_half_size_pix:
+        raise ValueError("Artificial PSF annulus exceeds allocation guard")
+    half=int(np.ceil(extent))
+    yy,xx=np.mgrid[-half:half+1,-half:half+1]
+    radius=np.hypot(xx,yy)/fwhm
+    k=((radius>=lo)&(radius<hi)).astype(float)
+    if k.sum()<=0:
+        raise ValueError("Empty stress ring")
+    k/=k.sum()
+    return k
+
+
+def mix_artificial_psf_responses(core_response,annular_response,core_compact,annular_compact,
+                                 core_nodes,extended_nodes,counts,*,band_order,fractions_by_band,grid_id):
+    """Linear finite core/annulus mixture on unchanged observed groups.
+
+    Core radial nodes must be the exact prefix of the extended nodes.
+    Zero-pad only the analytic response columns, not observations.
+    Compact dictionaries contain finite unit-flux group means, ordered
+    (group,band), and diffuse responses are (band,group,node).
+    Caller must verify identical observed group identities, native WCS,
+    centering, PSF padding and analytic template conventions in both
+    hypotheses. No support renormalization, fit, physical wing estimate
+    or calibrated uncertainty. Fractions are user-defined stress values.
+    """
+    from collections.abc import Mapping
+    bands=tuple(band_order)
+    x,z=map(lambda a:np.asarray(a,float),(core_nodes,extended_nodes))
+    n=np.asarray(counts)
+    R,W=map(np.asarray,(core_response,annular_response))
+    if (isinstance(band_order,str) or not bands or len(set(bands))!=len(bands)
+            or any(not isinstance(b,str) or not b.strip() for b in bands)
+            or not isinstance(grid_id,str) or not grid_id.strip()
+            or not isinstance(fractions_by_band,Mapping) or set(fractions_by_band)!=set(bands)
+            or n.ndim!=1 or not n.size or n.dtype.kind not in "iu" or np.any(n<=0)
+            or x.ndim!=1 or z.ndim!=1 or len(x)<2 or len(z)<len(x)
+            or not np.isfinite(z).all() or not np.isfinite(x).all()
+            or x[0]!=0 or np.any(np.diff(z)<=0) or not np.array_equal(x,z[:len(x)])
+            or R.shape!=(len(bands),len(n),len(x)) or W.shape!=(len(bands),len(n),len(z))
+            or any(a.dtype.kind not in "fiu" or not np.isfinite(a).all() or np.any(a<0)
+                   or not np.allclose(a.sum(axis=2),1.,rtol=1e-10,atol=1e-10) for a in (R,W))
+            or not isinstance(core_compact,Mapping) or not isinstance(annular_compact,Mapping)
+            or set(core_compact)!=set(annular_compact)):
+        raise ValueError("Invalid aligned artificial PSF response operands")
+    if any(isinstance(fractions_by_band[b],(bool,np.bool_,str)) for b in bands):
+        raise ValueError("Invalid artificial PSF mass fractions")
+    fractions=np.array([fractions_by_band[b] for b in bands],float)
+    if fractions.shape!=(len(bands),) or not np.isfinite(fractions).all() or np.any((fractions<0)|(fractions>1)):
+        raise ValueError("Invalid artificial PSF mass fractions")
+    base=[np.pad(v,((0,0),(0,len(z)-len(x)))) for v in R]
+    resp=np.asarray([(1.-f)*v+f*u for f,v,u in zip(fractions,base,W)])
+    np.testing.assert_allclose(resp.sum(axis=2),1.,rtol=1e-10,atol=1e-10)
+    compact={}
+    for name in core_compact:
+        a,b=map(np.asarray,(core_compact[name],annular_compact[name]))
+        if (not isinstance(name,str) or not name.strip()
+                or any(v.shape!=(len(n),len(bands)) or v.dtype.kind not in "fiu"
+                       or not np.isfinite(v).all() or np.any(v< -1e-12)
+                       or np.any(n@v>1.+1e-10) for v in (a,b))):
+            raise ValueError("Invalid finite compact response")
+        compact[name]=a*(1.-fractions[None,:])+b*fractions[None,:]
+    return dict(status="ARTIFICIAL_PSF_STRESS_NOT_ADOPTED",band_order=bands,grid_id=grid_id,
+                radial_nodes_arcsec=z.copy(),counts=n.copy(),response=resp,compact_response=compact,
+                fraction_by_band=dict(zip(bands,fractions.tolist())),
+                science_adopted=False,wings_validated=False,spatial_transfer_validated=False,
+                covariance_calibrated=False,independent_validation=False)

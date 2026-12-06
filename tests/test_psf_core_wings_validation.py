@@ -192,3 +192,87 @@ def test_invalid_finder_fwhm_prior_cannot_produce_measured_psf_core(guess):
     assert result["status"] == "INVALID_DETECTION_FWHM_PRIOR"
     assert result["guessed_detection_fwhm_pix_not_a_measurement"] is None
     assert result["no_psf_model_change_or_science_adoption"] is True
+
+@pytest.mark.parametrize("lo,hi",[(4.,8.),(8.,22.)])
+def test_artificial_native_psf_annulus_exact_frozen(lo,hi):
+    import ast
+    from pathlib import Path
+    from lsbpipe.photometry.psf_core_wings_validation import artificial_native_psf_annulus
+    path=Path(__file__).resolve().parents[1]/"scripts"/"benchmark_bk5n_joint_scene.py"
+    tree=ast.parse(path.read_text(encoding="utf-8"))
+    ns=dict(np=np)
+    exec(compile(ast.Module(body=[v for v in tree.body if isinstance(v,ast.FunctionDef)
+                                 and v.name=="stress_ring_kernel"],type_ignores=[]),str(path),"exec"),ns)
+    got=artificial_native_psf_annulus(2.3,lo,hi)
+    np.testing.assert_array_equal(got,ns["stress_ring_kernel"](2.3,lo,hi))
+    y,x=np.indices(got.shape);rad=np.hypot(x-got.shape[1]//2,y-got.shape[0]//2)/2.3
+    np.testing.assert_array_equal(got>0,(rad>=lo)&(rad<hi))
+    np.testing.assert_allclose(got.sum(),1.,rtol=1e-14,atol=1e-14)
+
+
+def _stress_response_fixture():
+    from lsbpipe.photometry.spatial_inference import (
+        native_hybrid_scene_groups,native_hybrid_radial_response,native_hybrid_group_means)
+    from lsbpipe.photometry.psf_core_wings_validation import artificial_native_psf_annulus
+    from scipy.signal import fftconvolve
+    y,x=np.indices((101,103),dtype=float)
+    rad=np.hypot(x-51,y-50)
+    use=(rad<9)&((x+y)%5!=0)
+    group=native_hybrid_scene_groups(use,rad<4,x%3==0,origin=(0,0),
+                        fine_tile_size=4,coarse_tile_size=16,grid_id="test")
+    k=np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]])
+    w=artificial_native_psf_annulus(1.5,4.,8.)
+    bands=("g","r")
+    nodes=np.arange(0.,rad.max()+1.,.25)
+    extended=np.arange(0.,nodes[-1]+10.01,.25)
+    R=native_hybrid_radial_response(group,rad,nodes,{"g":k,"r":k},band_order=bands,grid_id="test")["response"]
+    W=native_hybrid_radial_response(group,rad,extended,{"g":w,"r":w},band_order=bands,grid_id="test")["response"]
+    im=np.zeros_like(rad);im[50,51]=1.
+    def compact(kernel):
+        a=fftconvolve(im,kernel,mode="same")
+        return {"point":native_hybrid_group_means(group,{"g":a,"r":a},band_order=bands,grid_id="test")["mean"]}
+    return group,rad,k,w,nodes,extended,R,W,compact(k),compact(w)
+
+
+@pytest.mark.parametrize("fractions",[(.05,0.),(.03,.03),(0.,1.)])
+def test_artificial_psf_response_mixture_direct_fft(fractions):
+    from lsbpipe.photometry.psf_core_wings_validation import mix_artificial_psf_responses
+    from scipy.signal import fftconvolve
+    group,rad,k,w,x,z,R,W,C,D=_stress_response_fixture()
+    n=group["counts"]
+    got=mix_artificial_psf_responses(R,W,C,D,x,z,n,band_order=("g","r"),
+                          fractions_by_band=dict(zip(("g","r"),fractions)),grid_id="test")
+    base=[np.pad(v,((0,0),(0,len(z)-len(x)))) for v in R]
+    np.testing.assert_array_equal(got["response"],[(1.-f)*v+f*u for f,v,u in zip(fractions,base,W)])
+    np.testing.assert_array_equal(got["compact_response"]["point"],
+                     C["point"]*(1.-np.asarray(fractions)[None,:])+D["point"]*np.asarray(fractions)[None,:])
+    keep=group["groups"]>=0;ids=group["groups"][keep]
+    v=np.exp(-z/12.)
+    im=np.interp(rad,z,v)
+    impulse=np.zeros_like(rad);impulse[50,51]=1.
+    for j,f in enumerate(fractions):
+        for image,pred in ((im,got["response"][j]@v),(impulse,got["compact_response"]["point"][:,j])):
+            # Independent forward convolution with a single padded mixture kernel.
+            pad=w.shape[0]//2-k.shape[0]//2
+            kernel=(1.-f)*np.pad(k,pad)+f*w
+            direct=fftconvolve(image,kernel,mode="same")
+            np.testing.assert_allclose(pred,np.bincount(ids,weights=direct[keep])/n,rtol=1e-10,atol=1e-12)
+    assert not got["wings_validated"] and not got["spatial_transfer_validated"]
+
+
+def test_artificial_psf_response_vetoes():
+    from lsbpipe.photometry.psf_core_wings_validation import (
+        artificial_native_psf_annulus,mix_artificial_psf_responses)
+    with pytest.raises(ValueError,match="allocation guard"):
+        artificial_native_psf_annulus(10.,4.,22.,max_half_size_pix=100)
+    with pytest.raises(ValueError,match="geometry"):
+        artificial_native_psf_annulus(2.,4.,np.inf)
+    group,rad,k,w,x,z,R,W,C,D=_stress_response_fixture()
+    kw=dict(band_order=("g","r"),fractions_by_band={"g":.05,"r":0.},grid_id="test")
+    with pytest.raises(ValueError,match="aligned"):
+        mix_artificial_psf_responses(R,W,C,D,x,z+.01,group["counts"],**kw)
+    with pytest.raises(ValueError,match="mass fractions"):
+        mix_artificial_psf_responses(R,W,C,D,x,z,group["counts"],
+                                      **dict(kw,fractions_by_band={"g":1.01,"r":0.}))
+    with pytest.raises(ValueError,match="finite compact"):
+        mix_artificial_psf_responses(R,W,{"point":C["point"]+1.},D,x,z,group["counts"],**kw)
