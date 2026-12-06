@@ -215,7 +215,11 @@ def main():
     p.add_argument("--omit-quadrant",type=int,choices=range(4),help="Exclude one external sky quadrant from fitting")
     p.add_argument("--spatial-audit",action="store_true",help="Export signed native tile/sector and external prediction diagnostics")
     p.add_argument("--radial-holdout",action="store_true",help="14g.6c.2a: split-group radial prediction audit")
+    p.add_argument("--radial-family",choices=("SERSIC","TYPE_II","TYPE_III","TRUNCATED_SERSIC","MONOTONE_LOG_SPLINE"),
+                   default="SERSIC",help="One alternative family against the frozen radial control")
     a=p.parse_args()
+    if a.radial_family!="SERSIC" and not a.radial_holdout:
+        p.error("--radial-family requires --radial-holdout")
     if a.radial_holdout and (a.joint_sky!="plane" or a.omit_quadrant is not None or a.spatial_audit):
         p.error("Radial holdout requires full --joint-sky plane without other audit flags")
     if (a.omit_quadrant is not None or a.spatial_audit) and not a.joint_sky:
@@ -383,10 +387,27 @@ def main():
             prior=json.loads(z.read("result.json"))
         if prior["input_evidence"]!=inp.evidence() or prior["recipe_sha256"]!=out["recipe_sha256"]:
             raise ValueError("Radial audit parent recipe or target differs")
+        control=None
+        if a.radial_family!="SERSIC":
+            control_path=root/"bk5n-14g6c2a-radial-holdout-20261206T222809820565Z.zip"
+            control_sha="3f9d0f4f66f9ed5953f903a16b8f1b4418518dc20e55056429c9fd76c5f60e73"
+            if file_sha(control_path)!=control_sha:raise ValueError("Exact admitted radial control required")
+            with zipfile.ZipFile(control_path) as z:
+                if z.testzip() is not None:raise ValueError("Radial control CRC failure")
+                raw=z.read("result.json");manifest=json.loads(z.read("manifest.json"))
+                if hashlib.sha256(raw).hexdigest()!=manifest["result_sha256"]:
+                    raise ValueError("Radial control result digest differs")
+                control=json.loads(raw)
+                if manifest["recipe_sha256"]!=control["recipe_sha256"]:
+                    raise ValueError("Radial control recipe digest differs")
         radial_audit=run_reviewed_radial_holdout(inp,out,expected_review_sha256=inp.review_sha256,
             expected_recipe_sha256=out["recipe_sha256"],boundaries_arcsec=[30.,40.,50.,60.],
-            omit_intervals=[1,2,3,4],max_response_elements=30_000_000)
+            omit_intervals=[1,2,3,4],max_response_elements=30_000_000,
+            radial_family=a.radial_family,control=control)
         radial_audit.update(parent_archive_sha256=parent_sha,git_commit=head)
+        if control is not None:
+            if file_sha(control_path)!=control_sha:raise ValueError("Radial control changed")
+            radial_audit["control_archive_sha256"]=control_sha
         if file_sha(radial_parent)!=parent_sha:raise ValueError("Spatial audit parent changed")
     comparison=None
     if a.joint_sky:
@@ -399,7 +420,8 @@ def main():
         raise ValueError("Checkout changed")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     if radial_audit is not None:
-        dest=root/f"bk5n-14g6c2a-radial-holdout-{stamp}.zip"
+        label="14g6c2a" if a.radial_family=="SERSIC" else "14g6c2b-"+a.radial_family.lower()
+        dest=root/f"bk5n-{label}-radial-holdout-{stamp}.zip"
         radial_audit["originals_unchanged"]=True
         payload=json.dumps(radial_audit,sort_keys=True,allow_nan=False,separators=(",",":")).encode("utf-8")
         manifest=json.dumps(dict(schema="desidera.radial-holdout-manifest/1",
@@ -410,7 +432,9 @@ def main():
         with zipfile.ZipFile(dest) as z:
             if z.testzip() is not None or hashlib.sha256(z.read("result.json")).hexdigest()!=hashlib.sha256(payload).hexdigest():
                 raise ValueError("Radial audit ZIP integrity failure")
-        print("BK5N_14G6C2A_RESULT",json.dumps(dict(archive=str(dest),sha256=file_sha(dest),
+        tag="BK5N_14G6C2A_RESULT" if a.radial_family=="SERSIC" else "BK5N_14G6C2B_RESULT"
+        print(tag,json.dumps(dict(archive=str(dest),sha256=file_sha(dest),family=a.radial_family,
+            control_comparison=radial_audit.get("control_comparison"),
             status=radial_audit["status"],recipe_sha256=radial_audit["recipe_sha256"],
             folds=[dict(omit=f["omit_interval"],status=f["status"],model_AB=f.get("model_AB"),
                         heldout_ring=None if f["omit_interval"] is None or "rings" not in f else f["rings"][f["omit_interval"]])

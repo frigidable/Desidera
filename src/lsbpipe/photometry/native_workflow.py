@@ -1748,13 +1748,14 @@ def _split_radial_groups(grouping,support,radius,boundaries):
 
 
 def _fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,external,
-                            start,floor,node,area,bands,degree,omit):
+                            start,floor,node,area,bands,degree,omit,*,family="SERSIC",family_spec=None):
     """Use frozen joint-sky solver on training rows only; predict all rows.
 
     No full-fit parameter, geometry, sky coefficient or warm start is
     admitted. All external sky rows train in this radial experiment.
     """
-    from .spatial_inference import fit_conditional_joint_sky,native_variable_geometry_prediction
+    from .spatial_inference import (fit_conditional_joint_sky,native_variable_geometry_prediction,
+                                    fit_conditional_radial_family,native_radial_family_prediction)
     counts=grouping["counts"]
     train=np.ones(len(counts),bool) if omit is None else keys[:,1]!=omit
     test=~train
@@ -1764,19 +1765,33 @@ def _fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,externa
     for b in bands:
         op=operators[b]
         ops[b]=dict(op,matrix=op["matrix"][train,:],counts=counts[train])
-    fit=fit_conditional_joint_sky(raw[train],sigma[train],None,None,
-              None if template is None else template[train],start,counts[train],
-              grouping["core"][train],X[train],external,floor,degree,
-              np.zeros(int(train.sum()),bool),band_order=bands,grid_id=grouping["grid_id"],
-              axis_ratio=node[2],pixel_area_arcsec2=area,geometry_operators=ops,reference_node=node)
+    if family=="SERSIC":
+        fit=fit_conditional_joint_sky(raw[train],sigma[train],None,None,
+                  None if template is None else template[train],start,counts[train],
+                  grouping["core"][train],X[train],external,floor,degree,
+                  np.zeros(int(train.sum()),bool),band_order=bands,grid_id=grouping["grid_id"],
+                  axis_ratio=node[2],pixel_area_arcsec2=area,geometry_operators=ops,reference_node=node)
+    else:
+        fit=fit_conditional_radial_family(raw[train],sigma[train],ops,
+                  None if template is None else template[train],counts[train],X[train],external,
+                  start,floor,node,area,bands,degree,grid_id=grouping["grid_id"],family=family)
     row=dict(omit_interval=omit,status=fit["status"],training_rows=train.tolist(),
              n_train=int(train.sum()),n_test=int(test.sum()),
              n_train_pixels=int(counts[train].sum()),n_test_pixels=int(counts[test].sum()))
+    if family!="SERSIC":
+        row["fit_diagnostics"]={k:fit[k] for k in ("success","boundary","jacobian_rank",
+             "data_jacobian_rank","n_parameters","active_or_near_bounds","scaled_condition",
+             "objective","regularization_objective","penalized_objective","all_start_objectives",
+             "all_start_success","nfev") if k in fit}
     if fit["status"]!=STATUS:
         return row
     gn=fit["geometry_node"];p=fit["parameters"]
-    galaxy=np.column_stack([native_variable_geometry_prediction(operators[b],p[j],gn,
-                                   grid_id=grouping["grid_id"]) for j,b in enumerate(bands)])
+    if family=="SERSIC":
+        galaxy=np.column_stack([native_variable_geometry_prediction(operators[b],p[j],gn,
+                                       grid_id=grouping["grid_id"]) for j,b in enumerate(bands)])
+    else:
+        galaxy=np.column_stack([native_radial_family_prediction(operators[b],p[j],gn,family_spec,
+                                       grid_id=grouping["grid_id"]) for j,b in enumerate(bands)])
     compact=np.zeros_like(raw) if template is None else template*fit["compact_flux_nMgy"]
     sky=X[:,:fit["sky_coefficients_nMgy_pix"].shape[1]]@fit["sky_coefficients_nMgy_pix"].T
     residual=raw-galaxy-compact-sky
@@ -1807,7 +1822,8 @@ def _fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,externa
 
 
 def run_reviewed_radial_holdout(inputs,result,*,expected_review_sha256,expected_recipe_sha256,
-                                boundaries_arcsec,omit_intervals,max_response_elements=20_000_000):
+                                boundaries_arcsec,omit_intervals,max_response_elements=20_000_000,
+                                radial_family="SERSIC",control=None):
     """Separate, non-adopting radial prediction experiment on native support.
 
     Use the admitted full scene only as an operand/provenance receipt;
@@ -1861,11 +1877,6 @@ def run_reviewed_radial_holdout(inputs,result,*,expected_review_sha256,expected_
     operators={b:build_native_geometry_adjoint(grouping,kernels[b],east,north,grid_id=grid) for b in bands}
     g=inputs.reference_geometry;node=np.array([g.east_arcsec,g.north_arcsec,g.q,g.pa_deg])
     external=result["external_sky_operands"]
-    folds=[]
-    for omit in [None,*omit_intervals]:
-        folds.append(_fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,external,
-            np.asarray(recipe["start"]),floor,node,inputs.frames[0].local_pixel_area_arcsec2,
-            bands,recipe["joint_sky"]["degree"],omit))
     audit_recipe=dict(input_review_sha256=expected_review_sha256,parent_recipe_sha256=expected_recipe_sha256,
                     radial_family="SERSIC",radial_boundaries_arcsec=edges.tolist(),
                     omit_intervals=list(omit_intervals),group_labels_sha256=numeric_sha256(grouping["groups"]),
@@ -1874,7 +1885,58 @@ def run_reviewed_radial_holdout(inputs,result,*,expected_review_sha256,expected_
                     max_response_elements=max_response_elements,retained_response_entry_bound=retained,
                     split_response_entry_bound=entries,group_data_sha256=numeric_sha256(raw),
                     group_formal_variance_sha256=numeric_sha256(stats["formal_mean_variance"]))
+    family_spec=None
+    if radial_family!="SERSIC":
+        from .radial_models import radial_holdout_family_spec
+        family_spec=radial_holdout_family_spec(radial_family,recipe["start"])
+        # Same partition, row measurements, original starts and sky
+        # receipt as the admitted Sersic control. No control-fit values
+        # enter any alternative start, geometry or correction.
+        if (not isinstance(control,Mapping) or control.get("status")!=STATUS
+                or control.get("input_evidence")!=inputs.evidence()
+                or control.get("band_order")!=list(bands)
+                or control.get("recipe")!=audit_recipe
+                or control.get("recipe_sha256")!=_review_json_sha(audit_recipe)
+                or control.get("group_parent_index")!=keys[:,0].tolist()
+                or control.get("group_radial_interval")!=keys[:,1].tolist()
+                or control.get("group_pixel_counts")!=counts.tolist()):
+            raise ValueError("Alternative profile does not match admitted radial Sersic control")
+        for name,value in (("group_raw_mean_nMgy_pix",raw),
+              ("group_formal_variance_nMgy_pix2",stats["formal_mean_variance"]),
+              ("group_conditional_scale_nMgy_pix",sigma)):
+            np.testing.assert_array_equal(control[name],value)
+        audit_recipe.update(radial_family=radial_family,radial_family_spec=family_spec,
+                            control_recipe_sha256=control["recipe_sha256"])
+    elif control is not None:
+        raise ValueError("Control supplied to Sersic baseline")
+    folds=[]
+    for omit in [None,*omit_intervals]:
+        folds.append(_fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,external,
+            np.asarray(recipe["start"]),floor,node,inputs.frames[0].local_pixel_area_arcsec2,
+            bands,recipe["joint_sky"]["degree"],omit,family=radial_family,family_spec=family_spec))
+    comparison=None
+    if control is not None:
+        from .spatial_inference import conditional_profiled_residuals
+        comparison=[]
+        for f,c in zip(folds,control["folds"],strict=True):
+            if f["omit_interval"]!=c["omit_interval"] or f["training_rows"]!=c["training_rows"]:
+                raise ValueError("Alternative fold rows differ from control")
+            rec=dict(omit_interval=f["omit_interval"],status=f["status"])
+            if f["status"]==STATUS:
+                rec["delta_model_AB"]=(np.asarray(f["model_AB"])-c["model_AB"]).tolist()
+                test=~np.asarray(f["training_rows"],bool)
+                if test.any():
+                    def loss(row):
+                        res=np.asarray(row["group_residual_nMgy_pix"])[test].ravel()
+                        z=conditional_profiled_residuals(res,np.zeros_like(res),sigma[test].ravel(),
+                                    np.zeros(int(test.sum()),bool),band_order=bands)
+                        return float(z@z)
+                    rec.update(heldout_data_loss=loss(f),control_heldout_data_loss=loss(c),
+                               heldout_group_conditional_rms=f["rings"][f["omit_interval"]]["group_conditional_rms"],
+                               control_heldout_group_conditional_rms=c["rings"][c["omit_interval"]]["group_conditional_rms"])
+            comparison.append(rec)
     return dict(schema="desidera.radial-holdout-diagnostic/1",
+                **({} if comparison is None else {"control_comparison":comparison}),
                 status=STATUS if all(f["status"]==STATUS for f in folds) else "PARTIAL_DIAGNOSTIC_NOT_ADOPTED",
                 recipe=audit_recipe,recipe_sha256=_review_json_sha(audit_recipe),
                 input_evidence=inputs.evidence(),band_order=list(bands),

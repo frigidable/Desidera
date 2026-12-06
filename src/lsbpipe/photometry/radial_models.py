@@ -1099,3 +1099,103 @@ def native_finite_elliptical_template(shape,cx,cy,jac,source,n,kernels,*,
     return dict(status="FINITE_CATALOGUE_HYPOTHESIS",index=n,re_arcsec=re,q=q,pa_deg=np.rad2deg(pa),
                 local_jacobian_arcsec_pix=jac,cutoff_re=12.,analytic_intrinsic_fraction=float(gammainc(2*n,bn*12**(1/n))),
                 quadrature_checks=checks,**meta),result
+
+# Experimental radial families; no implicit selection or adoption.
+RADIAL_HOLDOUT_FAMILIES=("TYPE_II","TYPE_III","TRUNCATED_SERSIC","MONOTONE_LOG_SPLINE")
+
+
+def radial_holdout_family_spec(family,start):
+    """Freeze scales, bounds, two starts and optional regularizer from P4 starts.
+
+    The break/taper width is fixed at 0.1 times the mean input Re.
+    The spline is degree one in log intensity; strictly negative slopes,
+    fixed knots, exponential continuation, unit log-slope roughness
+    penalty. These are candidate hypotheses, not calibrated priors.
+    """
+    p=np.asarray(start,float)
+    if (family not in RADIAL_HOLDOUT_FAMILIES or p.shape!=(2,3)
+            or not np.isfinite(p).all() or np.any(p<=[.0001,5.,.35])
+            or np.any(p>=[2.,120.,4.])):
+        raise ValueError("Explicit alternative family and interior reference starts required")
+    scale=float(p[:,1].mean())
+    width=.1*scale
+    if family in ("TYPE_II","TYPE_III"):
+        names=["I0_nMgy_pix","h_inner_arcsec","h_outer_over_inner","break_arcsec"]
+        low=[.0001,2.,.125 if family=="TYPE_II" else 1.,.4*scale]
+        high=[2.,120.,1. if family=="TYPE_II" else 8.,3.*scale]
+        ratios=(.55,.8) if family=="TYPE_II" else (1.8,3.)
+        starts=[np.column_stack((p[:,0],p[:,1]/1.67834699,
+                     np.full(2,ratio),np.full(2,rbreak*scale))).tolist()
+                for ratio,rbreak in zip(ratios,(1.5,2.2))]
+        knots=[]
+    elif family=="TRUNCATED_SERSIC":
+        names=["I0_nMgy_pix","Re_arcsec","n","taper_arcsec"]
+        low=[.0001,5.,.35,.5*scale];high=[2.,120.,4.,5.*scale]
+        starts=[np.column_stack((p,np.full(2,z*scale))).tolist() for z in (2.1,3.4)]
+        knots=[]
+    else:
+        names=["I0_nMgy_pix"]+["scaled_log_slope_"+str(i) for i in range(5)]
+        low=[.0001]+[.01]*5;high=[2.]+[20.]*5
+        knots=(np.arange(6)*.5*scale).tolist()
+        slopes=np.stack([-np.diff(np.log(sersic_intensity(np.asarray(knots),*row)))/.5
+                         for row in p])
+        slopes=np.clip(slopes,.011,19.9)
+        starts=[np.column_stack((p[:,0],slopes)).tolist(),
+                np.column_stack((p[:,0],np.full((2,5),1.67834699))).tolist()]
+    return dict(family=family,parameter_names=names,reference_scale_arcsec=scale,
+                fixed_transition_width_arcsec=width,knots_arcsec=knots,
+                lower=low,upper=high,starts=starts,
+                spline_degree=1 if knots else None,
+                spline_log_slope_penalty_weight=1. if knots else 0.,
+                spline_tail="EXPONENTIAL_LAST_LOG_SLOPE" if knots else None)
+
+
+def radial_holdout_family_intensity(radius,parameters,spec):
+    """Positive monotone radial intensity in native nMgy/pixel."""
+    r=np.asarray(radius,float);p=np.asarray(parameters,float)
+    family=spec["family"];scale=float(spec["reference_scale_arcsec"])
+    width=float(spec["fixed_transition_width_arcsec"])
+    if (family not in RADIAL_HOLDOUT_FAMILIES or p.shape!=(len(spec["parameter_names"]),)
+            or not np.isfinite(p).all() or np.any(p<=0)
+            or not np.isfinite(r).all() or np.any(r<0)
+            or not np.isfinite([scale,width]).all() or min(scale,width)<=0):
+        raise ValueError("Invalid radial family coordinates or parameters")
+    if family in ("TYPE_II","TYPE_III"):
+        i0,h,ratio,rb=p
+        if (family=="TYPE_II" and ratio>1.) or (family=="TYPE_III" and ratio<1.):
+            raise ValueError("Broken exponential slope direction differs")
+        # Smooth change of logarithmic slope, normalized at r=0.
+        transition=width*(np.logaddexp(0.,(r-rb)/width)-np.logaddexp(0.,-rb/width))
+        logi=np.log(i0)-r/h-(1./(h*ratio)-1./h)*transition
+    elif family=="TRUNCATED_SERSIC":
+        i0,re,n,rt=p
+        bn=gammaincinv(2*n,.5)
+        logi=np.log(i0)-bn*(r/re)**(1/n)-np.logaddexp(0.,(r-rt)/width)+np.logaddexp(0.,-rt/width)
+    else:
+        knots=np.asarray(spec["knots_arcsec"],float)
+        slopes=p[1:]/scale
+        if (knots.shape!=(len(p),) or knots[0]!=0. or np.any(np.diff(knots)<=0)):
+            raise ValueError("Invalid monotone spline knots")
+        lognodes=np.r_[np.log(p[0]),np.log(p[0])-np.cumsum(slopes*np.diff(knots))]
+        logi=np.interp(r,knots,lognodes)-slopes[-1]*np.maximum(r-knots[-1],0.)
+    return np.exp(logi)
+
+
+def radial_holdout_family_total(parameters,spec,*,axis_ratio,pixel_area_arcsec2):
+    """Integrate the untruncated candidate, including its specified tail."""
+    q,area=float(axis_ratio),float(pixel_area_arcsec2)
+    if not np.isfinite([q,area]).all() or not 0<q<=1 or area<=0:
+        raise ValueError("Invalid radial model integral geometry")
+    family=spec["family"];p=np.asarray(parameters,float)
+    edges=(spec["knots_arcsec"] if family=="MONOTONE_LOG_SPLINE" else [0.,float(p[-1])])
+    # Explicit break points keep quadrature well behaved for spline knots
+    # and narrow transitions. No empirical plateau is asserted.
+    def fn(r):
+        return float(r*radial_holdout_family_intensity(r,p,spec))
+    value=0.;error=0.
+    for lo,hi in zip(edges,[*edges[1:],np.inf]):
+        v,e=quad(fn,lo,hi,epsabs=1e-10,epsrel=1e-9,limit=300)
+        value+=v;error+=e
+    if not np.isfinite([value,error]).all() or value<=0 or error>1e-6*value:
+        raise ValueError("Candidate radial integral not numerically resolved")
+    return float(2*np.pi*q/area*value)

@@ -1451,3 +1451,66 @@ def test_reviewed_radial_holdout_truth_and_no_full_fit_start(monkeypatch):
     np.testing.assert_array_equal(audit["folds"][1]["training_rows"],interval!=2)
     assert audit["folds"][1]["n_test"]>0
     assert not audit["full_data_fit_used_as_start"] and not audit["science_adopted"]
+
+@pytest.mark.parametrize("family",["TYPE_II","TYPE_III","TRUNCATED_SERSIC","MONOTONE_LOG_SPLINE"])
+def test_radial_holdout_family_profiles_and_integrals(family):
+    from lsbpipe.photometry.radial_models import (radial_holdout_family_spec,
+        radial_holdout_family_intensity,radial_holdout_family_total)
+    start=np.array([[.03,12.,.8],[.05,14.,.9]])
+    spec=radial_holdout_family_spec(family,start)
+    p=np.asarray(spec["starts"][0][0])
+    r=np.linspace(0,500,10001);v=radial_holdout_family_intensity(r,p,spec)
+    assert np.isfinite(v).all() and np.all(v>=0)
+    np.testing.assert_allclose(v[0],p[0],rtol=1e-12,atol=0.)
+    assert np.all(np.diff(v)<=1e-14)
+    total=radial_holdout_family_total(p,spec,axis_ratio=.7,pixel_area_arcsec2=1.)
+    # Independent fine-grid numerical integral; not the fitted quadrature.
+    approx=2*np.pi*.7*np.trapz(r*v,r)
+    np.testing.assert_allclose(total,approx,rtol=2e-5)
+    if family=="MONOTONE_LOG_SPLINE":
+        p[1:]=1.5
+        h=spec["reference_scale_arcsec"]/1.5
+        np.testing.assert_allclose(radial_holdout_family_intensity(r,p,spec),p[0]*np.exp(-r/h),rtol=1e-12,atol=1e-15)
+        np.testing.assert_allclose(radial_holdout_family_total(p,spec,axis_ratio=.7,pixel_area_arcsec2=1.),
+                                    2*np.pi*.7*p[0]*h*h,rtol=1e-9)
+
+
+@pytest.mark.parametrize("family",["TYPE_II","TYPE_III","TRUNCATED_SERSIC","MONOTONE_LOG_SPLINE"])
+def test_conditional_radial_family_synthetic(family):
+    from scipy.sparse import eye
+    from lsbpipe.photometry.radial_models import radial_holdout_family_spec,radial_holdout_family_total
+    from lsbpipe.photometry.spatial_inference import native_radial_family_prediction,fit_conditional_radial_family
+    bands=("g","r");start=np.array([[.03,12.,.8],[.05,14.,.9]])
+    spec=radial_holdout_family_spec(family,start);truth=np.asarray(spec["starts"][0])
+    if family=="MONOTONE_LOG_SPLINE":truth[:,1:]=1.67834699
+    node=np.array([.3,-.5,.73,31.]);reference=np.array([0.,0.,.78,22.])
+    y,x=np.mgrid[-40.:41.:4.,-40.:41.:4.]
+    x=x.ravel();y=y.ravel()
+    keep=(np.hypot(x,y)<39.)&(np.abs(np.hypot(x,y)-24.)>2.)
+    e,n=x[keep],y[keep]
+    def op(e,n,grid):
+        size=len(e)
+        return dict(status="DIAGNOSTIC_NOT_ADOPTED",science_adopted=False,covariance_calibrated=False,
+                    grid_id=grid,counts=np.ones(size,int),matrix=eye(size,format="csr"),
+                    east_arcsec=e,north_arcsec=n,model_pixel_indices=np.arange(size),shape=(1,size))
+    target=op(e,n,"target");X=np.column_stack((np.ones(len(e)),e/100,n/100))
+    theta=np.linspace(0,2*np.pi,64,endpoint=False)
+    e2,n2=85*np.cos(theta),85*np.sin(theta)
+    E=np.column_stack((np.ones(len(theta)),e2/100,n2/100))
+    c=np.array([[.001,.002,-.003],[.003,.001,-.002]])
+    external={};data=[]
+    for j,b in enumerate(bands):
+        data.append(native_radial_family_prediction(target,truth[j],node,spec,grid_id="target")+X@c[j])
+        ext=op(e2,n2,"external-"+b)
+        external[b]=dict(data=native_radial_family_prediction(ext,truth[j],node,spec,grid_id=ext["grid_id"])+E@c[j],
+                      variance=np.full(len(theta),1e-8),design=E,geometry_operators=[ext],full_target_hull=True)
+    data=np.column_stack(data)
+    fit=fit_conditional_radial_family(data,np.full_like(data,1e-4),dict.fromkeys(bands,target),None,
+                target["counts"],X,external,start,np.zeros(2),reference,1.,bands,"plane",
+                grid_id="target",family=family)
+    assert fit["status"]=="DIAGNOSTIC_NOT_ADOPTED",fit
+    np.testing.assert_allclose(fit["target_residual_nMgy_pix"],0.,atol=1e-7)
+    np.testing.assert_allclose(fit["geometry_node"],node,atol=1e-3)
+    np.testing.assert_allclose(fit["galaxy_total_nMgy"],
+        [radial_holdout_family_total(p,spec,axis_ratio=node[2],pixel_area_arcsec2=1.) for p in truth],rtol=1e-4)
+    assert fit["objective"]<1e-5 and not fit["science_adopted"]

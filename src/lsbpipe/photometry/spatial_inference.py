@@ -1338,3 +1338,133 @@ def fit_conditional_variable_geometry(data,sigma,operators,template,start,node,c
                   conditional_covariance=None,galaxy_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
                   compact_flux_kind="FINITE_COMPONENT_FLUX" if has else "NO_COMPACT_COMPONENT")
     return result
+
+def _radial_family_prediction(operator,pars,node,spec):
+    """Same .25 arcsec native sampled response as the frozen Sersic fit."""
+    from .radial_models import radial_holdout_family_intensity
+    A,east,north=operator
+    x=east-node[0];y=north-node[1];pa=np.deg2rad(node[3])
+    rad=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/node[2])
+    nodes=np.arange(0,np.ceil(rad.max()*4)/4+.251,.25)
+    return A@np.interp(rad,nodes,radial_holdout_family_intensity(nodes,pars,spec))
+
+
+def native_radial_family_prediction(operator,pars,node,spec,*,grid_id):
+    g=np.asarray(node,float)
+    if g.shape!=(4,) or not np.isfinite(g).all() or not 0<g[2]<=1:
+        raise ValueError("Invalid candidate geometry")
+    return _radial_family_prediction(_geometry_adjoint_operands(operator,grid_id),pars,g,spec)
+
+
+def fit_conditional_radial_family(data,sigma,operators,template,counts,X,external,
+                                  start,floor,node,area,bands,degree,*,grid_id,family):
+    """Experimental alternative profile fit on supplied training rows only.
+
+    Same standardized joint target soft-L1 and scalar external soft-L1,
+    compact/sky nuisance model, geometry bounds and numerical solver
+    settings as the frozen joint Sersic fit. The spline alone has a
+    predeclared additional log-slope roughness penalty. Data objective
+    is returned separately. No calibrated likelihood or covariance.
+    """
+    from .radial_models import radial_holdout_family_spec,radial_holdout_family_total
+    spec=radial_holdout_family_spec(family,start)
+    data,sigma,X,floor,node=map(lambda v:np.asarray(v,float),(data,sigma,X,floor,node))
+    counts=np.asarray(counts);bands=tuple(bands)
+    if (len(bands)!=2 or len(set(bands))!=2 or data.ndim!=2 or data.shape[1]!=2
+            or len(data)<4 or sigma.shape!=data.shape or X.shape!=(len(data),3)
+            or counts.shape!=(len(data),) or counts.dtype.kind not in "iu" or np.any(counts<=0)
+            or node.shape!=(4,) or not .25<node[2]<.95 or floor.shape!=(2,)
+            or any(not np.isfinite(v).all() for v in (data,sigma,X,floor,node))
+            or np.any(sigma<=0) or np.any(floor<0) or not np.array_equal(X[:,0],np.ones(len(data)))
+            or not np.isfinite(area) or area<=0 or degree not in ("constant","plane")
+            or set(operators)!=set(bands) or set(external)!=set(bands)):
+        raise ValueError("Invalid aligned alternative radial training operands")
+    ops=[_geometry_adjoint_operands(operators[b],grid_id,counts) for b in bands]
+    has=template is not None
+    if has:
+        template=np.asarray(template,float)
+        if (template.shape!=data.shape or not np.isfinite(template).all()
+                or np.any(template< -1e-12) or np.any(counts@template>1.+1e-10)):
+            raise ValueError("Invalid compact training template")
+    k=1 if degree=="constant" else 3
+    ext=[]
+    for j,b in enumerate(bands):
+        v=external[b]
+        y,var,E=map(lambda a:np.asarray(a,float),(v["data"],v["variance"],v["design"]))
+        if (y.ndim!=1 or var.shape!=y.shape or E.shape!=(len(y),3)
+                or any(not np.isfinite(a).all() for a in (y,var,E)) or np.any(var<=0)
+                or not np.array_equal(E[:,0],np.ones(len(y)))):
+            raise ValueError("Invalid external alternative training operands")
+        if (not v["full_target_hull"] or len(y)<max(12,3*k)
+                or np.linalg.matrix_rank(E[:,:k])!=k or np.linalg.cond(E[:,:k])>1e5):
+            return dict(status="BLOCKED_EXTERNAL_SKY_SUPPORT")
+        eo=[_geometry_adjoint_operands(op,op["grid_id"]) for op in v["geometry_operators"]]
+        if sum(op[0].shape[0] for op in eo)!=len(y):
+            raise ValueError("External alternative response row order differs")
+        ext.append((y,np.sqrt(var+floor[j]**2),E[:,:k],eo))
+    np_=len(spec["parameter_names"]);base=2*np_;end=base+(2 if has else 0);gstart=end+2*k
+    units=np.maximum(floor,1e-8)
+    lo=np.r_[np.log(spec["lower"]*2),[0.]*(2 if has else 0),[-np.inf]*(2*k),-15.,-15.,.25,-90.]
+    hi=np.r_[np.log(spec["upper"]*2),[100.]*(2 if has else 0),[np.inf]*(2*k),15.,15.,.95,90.]
+    coeff=np.stack([np.linalg.lstsq(E,y,rcond=None)[0]/units[j]
+                   for j,(y,_,E,_) in enumerate(ext)])
+    yall=np.concatenate([data.ravel(),*[v[0] for v in ext]])
+    sigall=np.concatenate([sigma.ravel(),*[v[1] for v in ext]])
+    no_profile=np.zeros(len(data),bool)
+    def parts(z):
+        p=np.exp(z[:base].reshape(2,np_))
+        c=z[end:gstart].reshape(2,k)*units[:,None]
+        gn=np.array([node[0]+z[gstart],node[1]+z[gstart+1],z[gstart+2],node[3]+z[gstart+3]])
+        gal=np.column_stack([_radial_family_prediction(ops[j],p[j],gn,spec) for j in range(2)])
+        comp=template*z[base:end] if has else np.zeros_like(gal)
+        bg=X[:,:k]@c.T
+        pred=np.concatenate([(gal+comp+bg).ravel(),*[
+            np.concatenate([_radial_family_prediction(op,p[j],gn,spec) for op in eo])+E@c[j]
+            for j,(_,_,E,eo) in enumerate(ext)]])
+        return p,c,gn,gal,comp,bg,pred
+    def penalty(z):
+        if family!="MONOTONE_LOG_SPLINE":
+            return np.empty(0)
+        return np.sqrt(spec["spline_log_slope_penalty_weight"])*np.diff(z[:base].reshape(2,np_)[:,1:],axis=1).ravel()
+    def data_residual(pred):
+        return conditional_profiled_residuals(pred,yall,sigall,no_profile,band_order=bands)
+    def objective(z):
+        return np.r_[data_residual(parts(z)[-1]),penalty(z)]
+    shifts=([0.,0.,node[2],0.],[3.,-3.,max(.3,node[2]-.07),12.])
+    trials=[]
+    for init,shift in zip(spec["starts"],shifts):
+        z0=np.r_[np.log(np.asarray(init)).ravel(),[5.]*(2 if has else 0),coeff.ravel(),shift]
+        z0=np.minimum(np.maximum(z0,lo+1e-8),hi-1e-8)
+        trials.append(least_squares(objective,z0,bounds=(lo,hi),x_scale="jac",max_nfev=300,
+                                    ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    f=min(trials,key=lambda v:v.cost)
+    p,c,gn,gal,comp,bg,pred=parts(f.x)
+    norm=np.linalg.norm(f.jac,axis=0)
+    J=f.jac/np.where(norm>0,norm,1.)
+    singular=np.linalg.svd(J,compute_uv=False)
+    rank=int(np.linalg.matrix_rank(J));data_rank=int(np.linalg.matrix_rank(J[:len(yall)]))
+    near=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0)
+    boundary=bool(np.any(near[:base]) or (has and np.any(100-f.x[base:end]<1e-5))
+                  or np.any(near[gstart:]))
+    rr=data_residual(pred);pen=penalty(f.x)
+    data_loss=float(rr@rr);reg_loss=float(pen@pen)
+    np.testing.assert_allclose(data_loss+reg_loss,2*f.cost,rtol=1e-10,atol=1e-9)
+    result=dict(status=STATUS if f.success and rank==len(f.x) and not boundary else "BLOCKED_FIT",
+                success=bool(f.success),boundary=boundary,jacobian_rank=rank,data_jacobian_rank=data_rank,
+                n_parameters=len(f.x),active_or_near_bounds=near.tolist(),
+                scaled_condition=float(singular[0]/singular[-1]) if singular[-1]>0 else None,
+                objective=data_loss,regularization_objective=reg_loss,penalized_objective=float(2*f.cost),
+                all_start_objectives=[float(2*v.cost) for v in trials],
+                all_start_success=[bool(v.success) for v in trials],nfev=int(f.nfev),
+                science_adopted=False,covariance_calibrated=False,independent_validation=False)
+    if result["status"]!=STATUS:return result
+    try:
+        flux=np.array([radial_holdout_family_total(row,spec,axis_ratio=gn[2],pixel_area_arcsec2=area) for row in p])
+    except ValueError:
+        return dict(result,status="BLOCKED_MODEL_INTEGRAL")
+    result.update(parameters=p,geometry_node=gn,sky_coefficients_nMgy_pix=c,
+                  compact_flux_nMgy=f.x[base:end] if has else np.zeros(2),
+                  galaxy_total_nMgy=flux,galaxy_AB=22.5-2.5*np.log10(flux),
+                  target_galaxy_mean_nMgy_pix=gal,target_compact_mean_nMgy_pix=comp,
+                  target_sky_mean_nMgy_pix=bg,target_residual_nMgy_pix=data-gal-comp-bg)
+    return result
