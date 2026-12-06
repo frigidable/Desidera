@@ -932,3 +932,83 @@ def test_reviewed_scene_white_operands_survive_blocked_fit(monkeypatch):
     assert out["aperture_white_operands"]["joint_white_psd_verified"]
     assert not out["aperture_white_operands"]["fitted_parameter_response_available"]
     assert out["conditional_covariance"] is None
+
+@pytest.mark.parametrize("mode",["fixed","fixed_point","joint_point","joint_holdout"])
+def test_reviewed_fixed_scene_score_response(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.spatial_inference import conditional_profiled_local_refit
+    from lsbpipe.photometry.radial_models import sersic_intensity
+    has="point" in mode;joint=mode.startswith("joint")
+    inp,args,_=_fixed_joint_scene_fixture("POINT" if has else None,joint=joint)
+    if mode=="joint_holdout":args["joint_sky"]["omit_quadrant"]=3
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                            aperture_white_operands=True,score_response=True))
+    a=out["score_response"];w=out["aperture_white_operands"]
+    assert a["status"]=="CONDITIONAL_SCORE_RESPONSE",a
+    assert a["white_operand_sha256"]==w["operand_sha256"]
+    assert not a["covariance_calibrated"] and out["conditional_covariance"] is None
+    z=a["parameters_scaled"];A=a["influence"];train=w["training_eligible_rows"]
+    np.testing.assert_array_equal(A[:,~train],0.)
+    np.testing.assert_allclose(a["hessian"]@A,a["score_data_response"],rtol=1e-7,atol=1e-7)
+    nt=len(out["raw_mean_nMgy_pix"]);base=6+2*has
+    R=out["radial_response"];nodes=R["radial_nodes_arcsec"]
+    ext=out["external_sky_operands"];units=np.asarray(args["coherent_floor_nMgy_pix"])
+    from lsbpipe.photometry.native_workflow import _joint_reference_coordinates
+    e,n,_=_joint_reference_coordinates(inp)
+    labels=out["grouping"]["groups"];keep=labels>=0;counts=out["grouping"]["counts"]
+    X=np.column_stack((np.ones(nt),np.bincount(labels[keep],weights=e[keep]/100.,minlength=nt)/counts,
+                         np.bincount(labels[keep],weights=n[keep]/100.,minlength=nt)/counts))
+    def prediction(t):
+        p=np.exp(t[:6].reshape(2,3))
+        m=np.column_stack([R["response"][j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        if has:m+=out["compact_mean_response"]*t[6:base]
+        pieces=[]
+        if joint:
+            c=t[base:].reshape(2,3)*units[:,None]
+            m+=X@c.T
+            for j,b in enumerate(inp.band_order):
+                u=ext[b]
+                pieces.append(u["response"]@sersic_intensity(u["nodes"],*p[j])+u["design"]@c[j])
+        return np.concatenate([m.ravel(),*pieces])[train]
+    y=w["raw_group_data_nMgy_pix"].copy()
+    if not joint:y[:2*nt]=out["corrected_mean_nMgy_pix"].ravel()
+    sig=np.concatenate([out["conditional_scale_nMgy_pix"].ravel(),*[
+                  np.sqrt(ext[b]["variance"]+units[j]**2) for j,b in enumerate(inp.band_order)
+                  ]] if joint else [out["conditional_scale_nMgy_pix"].ravel()])
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.,0.] if has else [],[-np.inf]*6 if joint else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.,100.] if has else [],[np.inf]*6 if joint else []]
+    rng=np.random.default_rng(1434)
+    delta=rng.normal(size=len(y))*sig*.001
+    pp=conditional_profiled_local_refit(prediction,z,(y+delta)[train],sig[train],
+                       np.zeros(nt,bool),lo,hi,band_order=inp.band_order)
+    mm=conditional_profiled_local_refit(prediction,z,(y-delta)[train],sig[train],
+                       np.zeros(nt,bool),lo,hi,band_order=inp.band_order)
+    assert pp.success and mm.success
+    expected=(pp.x-mm.x)/2
+    np.testing.assert_allclose(A@delta,expected,rtol=.02,atol=2e-7)
+
+
+@pytest.mark.parametrize("case",["missing_white","free"])
+def test_reviewed_scene_score_recipe_vetoes(case):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture(joint=case=="free")
+    args.update(aperture_edges_arcsec=[0.,5.,10.,20.],score_response=True,
+                aperture_white_operands=case=="free")
+    if case=="free":args["geometry_mode"]="SHARED_FREE"
+    with pytest.raises(WorkflowBlocked,match="COVARIANCE_RECIPE"):
+        run_reviewed_fixed_scene(inp,**args)
+
+
+def test_reviewed_scene_score_blocks_compact_zero():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture("POINT")
+    # Direct gate test with an admitted diagnostic and zero compact flux.
+    from lsbpipe.photometry.native_workflow import _joint_fixed_score_response
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                                            aperture_white_operands=True))
+    fit=dict(out["fit"],compact_flux_nMgy=np.array([0.,.7]))
+    got=_joint_fixed_score_response(inp,fit,out["aperture_white_operands"],
+            out["radial_response"],out["compact_mean_response"],out["conditional_scale_nMgy_pix"],
+            None,None,None,np.asarray(args["coherent_floor_nMgy_pix"]),None,
+            out["corrected_mean_nMgy_pix"],10000000)
+    assert got["status"]=="BLOCKED_PARAMETER_BOUND" and "influence" not in got

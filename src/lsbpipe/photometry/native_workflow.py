@@ -876,13 +876,128 @@ def _joint_aperture_white_operands(inputs,growth,radius,keep,grouping,stats,
     return z
 
 
+
+def _joint_fixed_score_response(inputs,fit,white,radial,template,sigma,profile,
+                                X,external,floor,sky_spec,corrected,max_response_elements):
+    """Fixed-geometry robust-score influence, in exact white operand order.
+
+    Log diffuse parameters, optional finite compact amplitudes, optional
+    sky coefficients divided by the solver's fixed sky units. Omitted
+    external rows have identically zero influence. Explicit sky rasters
+    are held fixed; no uncertainty for their estimation is implied.
+    """
+    from .spatial_inference import (conditional_profiled_score_response,
+                                    conditional_profiled_residuals)
+    from .radial_models import sersic_intensity
+    from .native_annular_diagnostic import numeric_sha256
+    meta=dict(kind="FIXED_GEOMETRY_ROBUST_SCORE_RESPONSE",
+              white_operand_sha256=white["operand_sha256"],
+              band_order=inputs.band_order,grid_id=inputs.grid_id,
+              science_adopted=False,covariance_calibrated=False,
+              independent_validation=False,conditional_covariance=None,
+              fixed_external_sky_uncertainty_included=False)
+    if fit["status"]!=STATUS:
+        return dict(meta,status="BLOCKED_SCENE_FIT")
+    bands=inputs.band_order
+    nt=len(sigma)
+    joint=external is not None
+    has=template is not None
+    k=(1 if sky_spec["degree"]=="constant" else 3) if joint else 0
+    names=[b+"_"+p for b in bands for p in ("log_I0","log_Re","log_n")]
+    z=list(np.log(np.asarray(fit["parameters"])).ravel())
+    lo=list(np.log([.0001,5.,.35]*2));hi=list(np.log([2.,120.,4.]*2))
+    natural=[1.]*6;steps=[1e-4]*6
+    if has:
+        names += [b+"_compact_flux_nMgy" for b in bands]
+        z.extend(fit["compact_flux_nMgy"])
+        lo.extend([0.,0.]);hi.extend([100.,100.])
+        natural.extend([10.,10.]);steps.extend([1e-3,1e-3])
+    base=len(z)
+    units=np.maximum(floor,1e-8)
+    if joint:
+        names += [b+"_scaled_sky_"+p for b in bands for p in ("constant","east","north")[:k]]
+        z.extend((np.asarray(fit["sky_coefficients_nMgy_pix"])/units[:,None]).ravel())
+        lo.extend([-np.inf]*(2*k));hi.extend([np.inf]*(2*k))
+        natural.extend([1.]*(2*k));steps.extend([1e-3]*(2*k))
+    z,lo,hi,natural,steps=map(lambda a:np.asarray(a,float),(z,lo,hi,natural,steps))
+    if np.any(z-steps<=lo) or np.any(z+steps>=hi) or (has and np.any(z[6:base]<1e-5)):
+        return dict(meta,status="BLOCKED_PARAMETER_BOUND",parameter_order=names)
+    train=white["training_eligible_rows"]
+    y0=white["raw_group_data_nMgy_pix"].copy()
+    if not joint:
+        y0[:2*nt]=corrected.ravel()
+    sig0=np.concatenate([sigma.ravel(),*[
+        np.sqrt(external[b]["variance"]+floor[j]**2) for j,b in enumerate(bands)
+        ]] if joint else [sigma.ravel()])
+    if len(y0)!=len(sig0) or train.shape!=y0.shape or not train[:2*nt].all():
+        raise ValueError("Score and white operand row orders differ")
+    if 6*len(y0)*len(z)>max_response_elements:
+        return dict(meta,status="BLOCKED_SCORE_RESOURCE",parameter_order=names)
+    y=y0[train];sig=sig0[train]
+    linear=np.zeros((len(y0),len(z)))
+    if has:
+        for j in range(2):
+            linear[j:2*nt:2,6+j]=template[:,j]
+    if joint:
+        for j,b in enumerate(bands):
+            sl=slice(base+j*k,base+(j+1)*k)
+            linear[j:2*nt:2,sl]=X[:,:k]*units[j]
+            a,h=white["external_column_slices"][b]
+            linear[a:h,sl]=external[b]["design"][:,:k]*units[j]
+    response=radial["response"];nodes=radial["radial_nodes_arcsec"]
+    def predict(t):
+        p=np.exp(t[:6].reshape(2,3))
+        target=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        pieces=[target.ravel()]
+        if joint:
+            for j,b in enumerate(bands):
+                ext=external[b]
+                pieces.append(ext["response"]@sersic_intensity(ext["nodes"],*p[j]))
+        return (np.concatenate(pieces)+linear@t)[train]
+    prof=np.zeros(nt,bool) if profile is None else profile
+    mu=predict(z)
+    residual=conditional_profiled_residuals(mu,y,sig,prof,band_order=bands)
+    objective=float(residual@residual)
+    if not np.isclose(objective,fit["objective"],rtol=1e-8,atol=1e-9):
+        raise ValueError("Score reconstruction does not match admitted objective")
+    # Also verify the physical prediction, not just its objective value.
+    if joint:
+        expected=fit["target_galaxy_mean_nMgy_pix"]+fit["target_compact_mean_nMgy_pix"]+fit["target_sky_mean_nMgy_pix"]
+        parts=[expected.ravel()]
+        for b in bands:
+            ext=fit["external"][b]
+            parts.append(ext["galaxy_mean_nMgy_pix"]+ext["sky_mean_nMgy_pix"])
+        np.testing.assert_allclose(mu,np.concatenate(parts)[train],rtol=1e-10,atol=1e-12)
+    else:
+        expected=np.column_stack([response[j]@sersic_intensity(nodes,*fit["parameters"][j])
+                                  for j in range(2)])
+        if has:expected+=template*np.asarray(fit["compact_flux_nMgy"])
+        np.testing.assert_allclose(mu,expected.ravel(),rtol=1e-10,atol=1e-12)
+    result=conditional_profiled_score_response(predict,z,y,sig,prof,linear[train],steps,
+              band_order=bands,interior_solution=True,
+              linear_indices=np.arange(6,len(z),dtype=int),natural_scales=natural)
+    result.update(meta,parameter_order=names,parameters_scaled=z,
+                  sky_coefficient_units_nMgy_pix=units.copy() if joint else None,
+                  objective_reconstructed=objective,training_row_count=int(train.sum()),
+                  training_row_indices=np.flatnonzero(train),
+                  full_row_count=len(train),explicit_sky_held_fixed=not joint)
+    if result["status"]=="CONDITIONAL_SCORE_RESPONSE":
+        A=np.zeros((len(z),len(train)))
+        A[:,train]=result["influence"]
+        Q=np.zeros_like(A);Q[:,train]=result["score_data_response"]
+        result.update(influence=A,score_data_response=Q,
+                      omitted_rows_zero_influence_verified=True,
+                      influence_sha256=numeric_sha256(A))
+    return result
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
                              compact=None,joint_sky=None,geometry_mode="FIXED_REFERENCE",
                              aperture_edges_arcsec=None,model_aperture_correction=False,
-                             aperture_white_operands=False,max_work_pixels=2_000_000,max_response_elements=10_000_000):
+                             aperture_white_operands=False,score_response=False,max_work_pixels=2_000_000,max_response_elements=10_000_000):
     """14g.2a-d: reviewed scene, explicit or joint sky, optional compact source.
 
     SHARED_FREE requires joint_sky and the historical .25 arcsec model
@@ -897,6 +1012,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     aperture_white_operands binds the raw aperture/group white covariance
     and group offset response to the same reviewed support and row order.
     It does not propagate fitted parameters or calibrate errors.
+    score_response explicitly requests fixed-geometry robust-score influence;
+    requires white operands, no fitted covariance or calibrated errors.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
@@ -925,6 +1042,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
         raise WorkflowBlocked("APERTURE_RECIPE","Explicit Boolean model correction requires aperture edges")
     if type(aperture_white_operands) is not bool or (aperture_white_operands and aperture_edges_arcsec is None):
         raise WorkflowBlocked("COVARIANCE_RECIPE","Explicit Boolean white operands require aperture edges")
+    if type(score_response) is not bool or (score_response and not aperture_white_operands):
+        raise WorkflowBlocked("COVARIANCE_RECIPE","Explicit score response requires white operands")
     if sky_review_sha256!=inputs.review_sha256:
         raise WorkflowBlocked("SKY_LINEAGE","Residual sky is not bound to current input review")
     bands=inputs.band_order
@@ -934,6 +1053,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     if geometry_mode not in ("FIXED_REFERENCE","SHARED_FREE"):
         raise WorkflowBlocked("GEOMETRY_RECIPE","Explicit fixed or shared-free geometry mode required")
     free=geometry_mode=="SHARED_FREE"
+    if free and score_response:
+        raise WorkflowBlocked("COVARIANCE_RECIPE","Free geometry score response not yet integrated")
     g=inputs.reference_geometry
     node=np.array([g.east_arcsec,g.north_arcsec,g.q,g.pa_deg])
     if free and (joint_sky is None or not .25<g.q<.95):
@@ -1054,6 +1175,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     external_qa=None
     external=None
     sky_spec=None
+    X=None
     if joint_sky is None:
         fit=_stage("FIXED_SCENE",fit_conditional_fixed_scene,data,sigma,radial["response"],
                     nodes,template,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
@@ -1086,6 +1208,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     growth=None
     aperture_total=None
     white_operands=None
+    score=None
     if aperture_edges is not None:
         growth=_stage("APERTURE_GROWTH",_joint_observed_growth,inputs,radius,aperture_edges,
                       aperture_keep,skies,fit,compact_images,grouping,east,north)
@@ -1102,6 +1225,10 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                     inputs,growth,radius,aperture_keep,grouping,stats,external,external_qa,
                     sky_spec,max_response_elements)
             recipe["aperture_growth"]["white_operands_sha256"]=white_operands["operand_sha256"]
+        if score_response:
+            score=_stage("SCORE_RESPONSE",_joint_fixed_score_response,inputs,fit,white_operands,
+                    radial,template,sigma,profile,X,external,floor,sky_spec,data,max_response_elements)
+            recipe["aperture_growth"]["score_response_policy"]="FIXED_GEOMETRY_ROBUST_SCORE_TWO_STEPS"
     stage="JOINT_GEOMETRY_SKY" if free else ("FIXED_SCENE" if joint_sky is None else "JOINT_SKY")
     return dict(status=fit["status"],
                 stage=stage+("_DIAGNOSTIC_COMPLETE" if admitted else "_BLOCKED"),
@@ -1126,4 +1253,4 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
                 aperture_growth=growth,aperture_total=aperture_total,
-                aperture_white_operands=white_operands,masked_flux_reconstructed=False)
+                aperture_white_operands=white_operands,score_response=score,masked_flux_reconstructed=False)

@@ -378,7 +378,7 @@ def fit_retained_sersic_blocks(data, design, sigma, *, band_order, starts, bound
                 covariance_calibrated=False,conditional_covariance=None)
 
 def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
-                                        band_order,interior_solution):
+                                        band_order,interior_solution,linear_indices=None,natural_scales=None):
     """RECOVERY-13f implicit derivative of the profiled joint soft-L1 score.
 
     Parameter order is fixed: six log Sérsic parameters, two compact fluxes,
@@ -388,6 +388,8 @@ def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
     away; only positive model-minus-data residuals remain active there.
     Linear design has nonzero columns only for compact fluxes and skies.
     The frozen soft-L1 scale is 2. Steps use the parameter's own units.
+    Explicit linear_indices and natural_scales allow other reviewed scene
+    dimensions; the default preserves the frozen 14-parameter recipe.
     The caller must certify interior fit, fixed support, consistent band/
     parameter order, correct prediction, and exact affine linear columns.
     No refit, no derivative through changing support or calibrated errors.
@@ -395,14 +397,29 @@ def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
     z,y,sig,linear,steps=map(lambda a:np.asarray(a,float),(z,y,sig,linear,steps))
     profile=np.asarray(profile)
     bands=tuple(band_order)
+    if linear_indices is None and natural_scales is None:
+        affine=np.array([6,7,8,9],int)
+        natural=np.array([1.]*6+[10.,10.,1.,1.,5.,5.,.1,15.])
+    elif linear_indices is not None and natural_scales is not None:
+        affine=np.asarray(linear_indices)
+        natural=np.asarray(natural_scales,float)
+        if (affine.ndim!=1 or affine.dtype.kind not in "iu"
+                or np.any(affine<0) or np.any(affine>=z.size)
+                or len(np.unique(affine))!=len(affine)):
+            raise ValueError("Invalid affine parameter indices")
+    else:
+        raise ValueError("Explicit affine indices and natural scales required together")
+    nonlinear=tuple(k for k in range(z.size) if k not in affine)
     if (isinstance(band_order,str) or len(bands)!=2
             or any(not isinstance(b,str) or not b.strip() for b in bands)
             or len(set(bands))!=2 or type(interior_solution) is not bool
-            or z.shape!=(14,) or y.ndim!=1 or len(y)<14 or sig.shape!=y.shape
+            or z.ndim!=1 or not z.size or natural.shape!=z.shape
+            or not np.isfinite(natural).all() or np.any(natural<=0)
+            or y.ndim!=1 or len(y)<z.size or sig.shape!=y.shape
             or profile.ndim!=1 or profile.dtype.kind!="b" or not len(profile)
-            or 2*len(profile)>len(y) or linear.shape!=(len(y),14)
-            or steps.shape!=(14,) or not all(np.isfinite(v).all() for v in (z,y,sig,linear,steps))
-            or np.any(sig<=0) or np.any(steps<=0) or np.any(linear[:,np.r_[0:6,10:14]]!=0)
+            or 2*len(profile)>len(y) or linear.shape!=(len(y),z.size)
+            or steps.shape!=z.shape or not all(np.isfinite(v).all() for v in (z,y,sig,linear,steps))
+            or np.any(sig<=0) or np.any(steps<=0) or np.any(linear[:,nonlinear]!=0)
             or np.any(z+steps*.5==z) or np.any(z-steps*.5==z)):
         raise ValueError("Invalid profiled score design")
     metadata=dict(science_adopted=False,covariance_calibrated=False,
@@ -416,7 +433,6 @@ def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
         if v.shape!=y.shape or not np.isfinite(v).all():
             raise ValueError("Invalid profiled prediction")
         return v
-    nonlinear=(0,1,2,3,4,5,10,11,12,13)
     mu=np.asarray(predict(z),float)
     def active(v):
         a=np.ones(len(y),bool)
@@ -452,7 +468,7 @@ def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
                 v=evaluate(d)+evaluate(-d)
                 curv[i,j]=curv[j,i]=contraction@(u-v)/(4*step[i]*step[j])
         # Linear compact/sky perturbations can also switch the profiled set.
-        for i in (6,7,8,9):
+        for i in affine:
             switches+=int(np.sum(active(mu+linear[:,i]*step[i])!=act)
                           +np.sum(active(mu-linear[:,i]*step[i])!=act))
         Js=J*act[:,None]/sig[:,None]
@@ -480,7 +496,6 @@ def conditional_profiled_score_response(predict,z,y,sig,profile,linear,steps,*,
     H=(H+H.T)/2
     newton=np.linalg.solve(H,score)
     # Dimensionless stationarity on natural parameter scales.
-    natural=np.array([1.]*6+[10.,10.,1.,1.,5.,5.,.1,15.])
     info["max_scaled_newton_step"]=float(np.max(abs(newton/natural)))
     if info["max_scaled_newton_step"]>1e-3:
         return dict(status="BLOCKED_SCORE_STATIONARITY",**info)
