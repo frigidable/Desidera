@@ -379,7 +379,7 @@ def test_reviewed_joint_inputs_vetoes(change,stage):
         ReviewedJointSceneInputs(**a)
     assert e.value.stage==stage
 
-def _fixed_joint_scene_fixture(compact_mode=None,*,joint=False,omit_offset=0.,sky_overlap=False):
+def _fixed_joint_scene_fixture(compact_mode=None,*,joint=False,omit_offset=0.,sky_overlap=False,reference=None):
     from astropy.wcs import WCS
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -455,7 +455,8 @@ def _fixed_joint_scene_fixture(compact_mode=None,*,joint=False,omit_offset=0.,sk
         ids.append((f.native_input_sha256,grid))
         skies.append(NativeCorrection("residual_sky",grid,f.native_input_sha256,
                                       "synthetic explicit plane",sky))
-    inp=ReviewedJointSceneInputs(frames,scenes,psfs,ids,("g","r"),(96.,78.),g,region,grid,True,True)
+    ref=g if reference is None else EllipseNode(*reference)
+    inp=ReviewedJointSceneInputs(frames,scenes,psfs,ids,("g","r"),(96.,78.),ref,region,grid,True,True)
     args=dict(expected_review_sha256=inp.review_sha256,sky_corrections=skies,
               sky_review_sha256=inp.review_sha256,fine_mask=radius<10.,
               catalogue_mask=((x+y)%3==0),mask_grid_id=grid,origin=(0,0),
@@ -638,3 +639,80 @@ def test_reviewed_joint_sky_vetoes(case,stage):
     with pytest.raises(WorkflowBlocked) as err:
         run_reviewed_fixed_scene(inp,**args)
     assert err.value.stage==stage
+
+@pytest.mark.parametrize("mode",[None,"POINT"])
+def test_reviewed_joint_free_geometry_truth(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.spatial_inference import native_variable_geometry_prediction
+    inp,args,truth=_fixed_joint_scene_fixture(mode,joint=True,reference=(0.,0.,.78,22.))
+    out=run_reviewed_fixed_scene(inp,**dict(args,geometry_mode="SHARED_FREE"))
+    assert out["stage"]=="JOINT_GEOMETRY_SKY_DIAGNOSTIC_COMPLETE"
+    assert out["geometry_estimated_in_workflow"] and out["sky_estimated_in_workflow"]
+    assert not out["geometry_adopted"] and not out["science_adopted"]
+    assert out["radial_response"] is None
+    np.testing.assert_allclose(out["fitted_geometry_node"],[.5,-.75,.72,31.],rtol=1e-4,atol=1e-4)
+    np.testing.assert_allclose(out["fit"]["parameters"],truth,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(out["fit"]["sky_coefficients_nMgy_pix"],
+                                [[.001,.002,-.003],[.003,.002,-.003]],rtol=1e-4,atol=1e-8)
+    if mode=="POINT":
+        np.testing.assert_allclose(out["compact_finite_flux_nMgy"],[.4,.7],rtol=1e-4,atol=1e-7)
+    np.testing.assert_array_equal(out["grouping"]["groups"]>=0,inp.common_support)
+    for j,b in enumerate(inp.band_order):
+        op=out["geometry_operators"][b]
+        assert op["matrix"].nnz<=out["target_response_entry_bound"]
+        ext=out["external_sky_operands"][b]["geometry_operators"][0]
+        assert ext["matrix"].nnz<=out["external_sky_qa"][b]["response_entry_bound"]
+        np.testing.assert_allclose(native_variable_geometry_prediction(op,truth[j],
+                        [.5,-.75,.72,31.],grid_id=inp.grid_id),
+                        out["fit"]["target_galaxy_mean_nMgy_pix"][:,j],rtol=1e-4,atol=1e-8)
+        assert not np.any((out["external_sky_qa"][b]["grouping"]["groups"]>=0)&inp.region)
+    assert out["conditional_covariance"] is None
+    assert not out["masked_flux_reconstructed"]
+    assert out["recipe"]["geometry_start_policy"]=="FROZEN_REFERENCE_TWO_STARTS"
+
+
+def test_reviewed_joint_free_geometry_omitted_quadrant_invariance():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    a,ka,_=_fixed_joint_scene_fixture(joint=True,reference=(0.,0.,.78,22.))
+    b,kb,_=_fixed_joint_scene_fixture(joint=True,reference=(0.,0.,.78,22.),omit_offset=.01)
+    for k in (ka,kb):
+        k["joint_sky"]["omit_quadrant"]=3
+        k["geometry_mode"]="SHARED_FREE"
+    r=run_reviewed_fixed_scene(a,**ka);s=run_reviewed_fixed_scene(b,**kb)
+    assert r["status"]==s["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    for key in ("geometry_node","parameters","sky_coefficients_nMgy_pix","objective"):
+        np.testing.assert_array_equal(r["fit"][key],s["fit"][key])
+    for band in a.band_order:
+        assert s["fit"]["external"][band]["test_mae"]>r["fit"]["external"][band]["test_mae"]
+
+
+@pytest.mark.parametrize("case,stage",[("mode","GEOMETRY_RECIPE"),("fixed_sky","GEOMETRY_RECIPE"),
+    ("q","GEOMETRY_RECIPE"),("step","GEOMETRY_RECIPE"),("budget","RESOURCE")])
+def test_reviewed_joint_free_geometry_vetoes(case,stage):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture(joint=case!="fixed_sky",
+                reference=(0.,0.,.98 if case=="q" else .78,22.))
+    args["geometry_mode"]="SHARED_FREE"
+    if case=="mode":args["geometry_mode"]="AUTO"
+    elif case=="step":args["radial_step_arcsec"]=.5
+    elif case=="budget":args["max_response_elements"]=10
+    with pytest.raises(WorkflowBlocked) as err:
+        run_reviewed_fixed_scene(inp,**args)
+    assert err.value.stage==stage
+
+
+def test_reviewed_joint_free_geometry_blocked_support(monkeypatch):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry import spatial_inference as core
+    inp,args,_=_fixed_joint_scene_fixture(joint=True,reference=(0.,0.,.78,22.))
+    original=core.fit_conditional_joint_sky
+    def blocked(*a,**kw):
+        sky=dict(a[9]);sky["g"]=dict(sky["g"],full_target_hull=False)
+        return original(*a[:9],sky,*a[10:],**kw)
+    monkeypatch.setattr(core,"fit_conditional_joint_sky",blocked)
+    out=run_reviewed_fixed_scene(inp,**dict(args,geometry_mode="SHARED_FREE"))
+    assert out["status"]=="BLOCKED_EXTERNAL_SKY_SUPPORT"
+    assert out["stage"]=="JOINT_GEOMETRY_SKY_BLOCKED"
+    assert out["fitted_geometry_node"] is None and out["model_total_nMgy"] is None
+    assert out["observed_sky_corrected_support_nMgy"] is None
+    assert np.isfinite(out["observed_raw_support_nMgy"]).all()
