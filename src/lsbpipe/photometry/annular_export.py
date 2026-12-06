@@ -271,7 +271,7 @@ def build_reviewed_scene_diagnostic(inputs, result, *, expected_review_sha256,
     if ext is not None:
         summary["external_sky_qa"]={b:select(ext[b],("requested_safe_sha256",
             "measured_support_sha256","n_requested_safe","n_measured","n_blocks",
-            "full_target_hull","omitted_compact_abs_mass","response_entry_bound")) for b in bands}
+            "full_target_hull","omitted_compact_abs_mass","response_entry_bound","piece_evidence")) for b in bands}
         if accepted:
             summary["external_sky_fit_qa"]={b:select(fit["external"][b],
                      ("n_train","n_test","train_mae","test_mae","train_rms","test_rms")) for b in bands}

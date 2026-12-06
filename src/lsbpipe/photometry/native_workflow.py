@@ -468,6 +468,213 @@ def _joint_geometry_entry_bound(grouping,kernel):
     return bound
 
 
+
+@dataclass(frozen=True,eq=False)
+class ReviewedExternalSkyPiece:
+    """One explicitly reviewed native sky crop, bound to a target review.
+
+    Parent identities for different crops of the same brick are caller-
+    supplied provenance, not authenticated FITS verification. Each piece
+    uses its own finite PSF and explicit SKY_TRAIN scene, without resampling.
+    """
+    frame: NativeBandFrame
+    scene: SceneState
+    psf: PSFDescription
+    psf_identity: tuple
+    target_review_sha256: str
+    masks_confirmed: bool
+    review_sha256: str = field(init=False)
+
+    def __post_init__(self):
+        f,s,p=self.frame,self.scene,self.psf
+        if (self.masks_confirmed is not True or not isinstance(f,NativeBandFrame)
+                or not isinstance(s,SceneState) or not isinstance(p,PSFDescription)
+                or s.grid_id!=f.native_grid_fingerprint or s.band!=f.band or s.shape!=f.shape
+                or p.state!="EMPIRICAL_KERNEL" or not p.provenance
+                or not np.isclose(p.kernel.sum(),1.,rtol=1e-10,atol=1e-10)
+                or tuple(self.psf_identity)!=(f.native_input_sha256,f.native_grid_fingerprint)
+                or not isinstance(self.target_review_sha256,str)
+                or len(self.target_review_sha256)!=64
+                or any(c not in "0123456789abcdef" for c in self.target_review_sha256)):
+            raise ValueError("Invalid reviewed external sky piece")
+        object.__setattr__(self,"psf_identity",tuple(self.psf_identity))
+        object.__setattr__(self,"review_sha256",_review_json_sha(self.evidence()))
+
+    def evidence(self):
+        f,s,p=self.frame,self.scene,self.psf
+        return dict(schema="desidera.reviewed-external-sky-piece/1",
+                    target_review_sha256=self.target_review_sha256,dataset_id=f.dataset_id,
+                    grid_id=f.native_grid_fingerprint,native_input_sha256=f.native_input_sha256,
+                    source_evidence_sha256=_review_json_sha(f.source_evidence),
+                    scene_sha256=_review_json_sha(s.to_dict()),mask_policy=f.policy.to_dict(),
+                    psf_kernel_sha256=sha256(p.kernel.tobytes(order="C")).hexdigest(),
+                    psf_provenance_sha256=_review_json_sha(p.provenance),
+                    mask_confirmed=True,science_adopted=False,physical_psf_validated=False)
+
+
+def _external_spherical_coordinates(frame,anchor,pad):
+    """Analytic coordinate padding only; observed data stay on native grid."""
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    center=SkyCoord(ra=anchor[0]*u.deg,dec=anchor[1]*u.deg,frame="icrs")
+    w=frame.wcs
+    ny,nx=frame.shape
+    e=np.empty((ny+2*pad,nx+2*pad));n=np.empty_like(e)
+    for y in range(0,len(e),128):
+        stop=min(y+128,len(e))
+        yy,xx=np.mgrid[y-pad:stop-pad,-pad:nx+pad]
+        coords=w.pixel_to_world(xx,yy).icrs
+        sep=center.separation(coords)
+        if not np.isfinite(sep.deg).all() or np.max(sep.deg)>.5:
+            raise ValueError("External sky small-field limit exceeded")
+        pa=center.position_angle(coords).rad
+        e[y:stop]=sep.arcsec*np.sin(pa);n[y:stop]=sep.arcsec*np.cos(pa)
+    return e,n
+
+
+def _joint_multibrick_sky(inputs,grouping,east,north,config,pieces,expected,
+                         compact,max_work_pixels,max_response_elements,target_entries):
+    """Separate native sky grids; shared-free solver only in this release.
+
+    One crop per brick/band, explicit ownership, same local pixel area,
+    common tangent coordinates and a conservative target radial guard.
+    Independent native pixel/band noise is conditional, including across
+    overlapping survey exposures. No claim of measured cross-brick noise.
+    """
+    from scipy.spatial import ConvexHull,QhullError
+    from lsbpipe.scene import evaluate_mask,Operation
+    from .spatial_inference import (native_external_sky_groups,native_hybrid_group_means,
+                                    build_native_geometry_adjoint)
+    if not isinstance(config,Mapping) or set(config)!={"degree","tile_size","omit_quadrant"}:
+        raise ValueError("Explicit joint sky recipe required")
+    degree=config["degree"];tile=config["tile_size"];omit=config["omit_quadrant"]
+    if (degree not in ("constant","plane") or isinstance(tile,(bool,np.bool_))
+            or not isinstance(tile,(int,np.integer)) or tile<1
+            or (omit is not None and (isinstance(omit,(bool,np.bool_))
+                 or not isinstance(omit,(int,np.integer)) or omit not in (0,1,2,3)))):
+        raise ValueError("Invalid joint sky recipe")
+    if not isinstance(pieces,(list,tuple)) or not pieces or not all(isinstance(p,ReviewedExternalSkyPiece) for p in pieces):
+        raise ValueError("Explicit reviewed external sky pieces required")
+    if not isinstance(expected,(list,tuple)) or tuple(expected)!=tuple(p.review_sha256 for p in pieces):
+        raise ValueError("Stale external sky review")
+    if any(p.target_review_sha256!=inputs.review_sha256 or
+           p.review_sha256!=_review_json_sha(p.evidence()) for p in pieces):
+        raise ValueError("External sky review is not bound to target")
+    bands=inputs.band_order
+    keys=[(p.frame.band,p.frame.brick) for p in pieces]
+    if (any(b not in bands for b,_ in keys) or len(set(keys))!=len(keys)
+            or keys!=sorted(keys,key=lambda k:(bands.index(k[0]),k[1]))
+            or any(not any(k[0]==b for k in keys) for b in bands)):
+        raise ValueError("One ordered external crop per brick/band required")
+    if compact is not None and compact.get("mode")!="POINT":
+        raise ValueError("Multibrick sky currently supports galaxy-only or point hypotheses")
+    support=inputs.common_support;labels=grouping["groups"];counts=grouping["counts"]
+    X=np.column_stack((np.ones(len(counts)),
+        np.bincount(labels[support],weights=east[support]/100.,minlength=len(counts))/counts,
+        np.bincount(labels[support],weights=north[support]/100.,minlength=len(counts))/counts))
+    target_xy=np.column_stack((east[support],north[support]))
+    # Guard the entire requested region, not only observed pixels. Margin
+    # of two local pixel diagonals on each grid; local plane area only.
+    target_radius=float(np.max(np.hypot(east[inputs.region],north[inputs.region])))
+    target_area=inputs.frames[0].local_pixel_area_arcsec2
+    point_world=None if compact is None else inputs.frames[0].wcs.pixel_to_world(*compact["center_xy"])
+    used=target_entries;work=inputs.region.size
+    external={};qa={}
+    for j,b in enumerate(bands):
+        tf=inputs.frames[j];parts=[];operators=[];metadata=[];data=[];variances=[];design=[];quadrants=[]
+        start=0;band_entries=0
+        for piece in (p for p in pieces if p.frame.band==b):
+            f,s,p=piece.frame,piece.scene,piece.psf
+            grid=f.native_grid_fingerprint
+            if ((f.release,f.region)!=(tf.release,tf.region)
+                    or s.target_id!=inputs.scenes[j].target_id
+                    or not np.isclose(f.local_pixel_area_arcsec2,target_area,rtol=1e-8,atol=0.)):
+                raise ValueError("External sky observation or local pixel area differs")
+            # Same-brick crops must refer to the same native parent.
+            if f.brick==tf.brick:
+                def parent(frame):
+                    ev=frame.source_evidence
+                    return (ev.get("parent_native_input_sha256",frame.native_input_sha256),
+                            ev.get("parent_grid_id",frame.native_grid_fingerprint))
+                if parent(f)!=parent(tf):
+                    raise ValueError("Same-brick external crop parent differs")
+            hard=f.valid & ~f.mask_reasons["NPRIMARY"] & ~f.mask_reasons[f"SATUR_{b.upper()}"] & ~f.mask_reasons[f"ALLMASK_{b.upper()}"]
+            safe=evaluate_mask(s,f.image_nMgy,f.invvar_nMgy2,grid_id=grid,
+                               operation=Operation.SKY_FIT,observation_valid=hard).valid
+            pad=int(max(np.asarray(p.kernel.shape)//2))+2
+            work+=(f.shape[0]+2*pad)*(f.shape[1]+2*pad)
+            if work>max_work_pixels:
+                raise ValueError("Combined native sky coordinate work exceeds pixel budget")
+            ep,np_=_external_spherical_coordinates(f,inputs.anchor_icrs,pad)
+            sl=np.s_[pad:pad+f.shape[0],pad:pad+f.shape[1]]
+            e,n=ep[sl],np_[sl]
+            guard=target_radius+2*np.sqrt(2.)*(np.sqrt(target_area)+np.sqrt(f.local_pixel_area_arcsec2))
+            if np.any(safe&(np.hypot(e,n)<=guard)):
+                raise ValueError("External sky selection intersects conservative target guard")
+            ext=native_external_sky_groups(f.image_nMgy,safe,e,n,brick=f.brick,
+                                          tile_size=tile,grid_id=grid)
+            if not len(ext["counts"]):
+                raise ValueError("Reviewed external crop has no eligible sky blocks")
+            keep=ext["groups"]>=0
+            # An external point deposited bilinearly on its own native
+            # grid can only illuminate this finite kernel bounding box.
+            # Reject any intersection; no physical extended-wing claim.
+            if point_world is not None:
+                cx,cy=f.wcs.world_to_pixel(point_world)
+                if not np.isfinite([cx,cy]).all():
+                    raise ValueError("External point projection invalid")
+                hy,hx=np.asarray(p.kernel.shape)//2
+                yy,xx=np.nonzero(keep);ix=int(np.floor(cx));iy=int(np.floor(cy))
+                if np.any((xx>=ix-hx)&(xx<=ix+1+hx)&(yy>=iy-hy)&(yy<=iy+1+hy)):
+                    raise ValueError("External sky intersects finite point support")
+            stat=native_hybrid_group_means(ext,{b:f.image_nMgy},band_order=(b,),
+                                          grid_id=grid,ivars={b:f.invvar_nMgy2})
+            padded=dict(ext,groups=np.pad(ext["groups"],pad,constant_values=-1))
+            opgrid=_review_json_sha(dict(native_grid_id=grid,pad=pad,shape=list(ep.shape),
+                                          coordinate_anchor=inputs.anchor_icrs))
+            padded["grid_id"]=opgrid
+            entries=_joint_geometry_entry_bound(padded,p.kernel)
+            used+=entries;band_entries+=entries
+            if used>max_response_elements:
+                raise ValueError("Combined target/external response exceeds element budget")
+            operators.append(build_native_geometry_adjoint(padded,p.kernel,ep,np_,grid_id=opgrid))
+            rows=ext["records"];stop=start+len(rows)
+            data.append(stat["mean"][:,0]);variances.append(stat["formal_mean_variance"][:,0])
+            design.extend(r["design"][:3] for r in rows)
+            quadrants.extend(r["quadrant"] for r in rows)
+            detail=dict(review_sha256=piece.review_sha256,evidence=piece.evidence(),
+                        grid_id=grid,operator_grid_id=opgrid,brick=f.brick,row_slice=[start,stop],
+                        requested_safe_sha256=native_boolean_mask_sha256(safe),
+                        measured_support_sha256=native_boolean_mask_sha256(keep),
+                        n_requested_safe=int(safe.sum()),n_measured=int(keep.sum()),n_blocks=len(rows),
+                        response_entry_bound=entries,analytic_padding_pixels=pad,
+                        target_guard_arcsec=guard,finite_point_footprint_excluded=True)
+            parts.append(dict(detail,grouping=ext));metadata.append(detail);start=stop
+        E=np.asarray(design,float)
+        try:
+            hull=ConvexHull(E[:,1:]*100.)
+            enclosed=all(float(np.max(target_xy@eq[:2]+eq[2]))<=1e-9 for eq in hull.equations)
+        except QhullError:
+            enclosed=False
+        external[b]=dict(data=np.concatenate(data),variance=np.concatenate(variances),
+                        design=E,quadrant=np.asarray(quadrants,int),full_target_hull=bool(enclosed),
+                        geometry_operators=operators)
+        qa[b]=dict(pieces=parts,piece_evidence=metadata,n_blocks=start,
+                   n_requested_safe=sum(v["n_requested_safe"] for v in metadata),
+                   n_measured=sum(v["n_measured"] for v in metadata),full_target_hull=bool(enclosed),
+                   response_entry_bound=band_entries,
+                   measured_support_sha256=_review_json_sha([v["measured_support_sha256"] for v in metadata]),
+                   requested_safe_sha256=_review_json_sha([v["requested_safe_sha256"] for v in metadata]))
+    spec=dict(degree=degree,tile_size=int(tile),omit_quadrant=None if omit is None else int(omit),
+              sky_selection="EXPLICIT_REVIEWED_NATIVE_SKY_PIECES",
+              external_review_sha256=list(expected),full_hull_not_fold_hull=True,
+              same_native_pixel_area_required=True,point_finite_support_only=True,
+              external_support_sha256={b:qa[b]["measured_support_sha256"] for b in bands},
+              combined_response_entry_bound=used,combined_coordinate_pixels=work,
+              cross_brick_noise_independence_assumed_not_validated=True)
+    return X,external,qa,spec
+
+
 def _joint_external_sky(inputs,grouping,east,north,radius,nodes,kernels,compact_images,
                         config,max_response_elements,target_response_elements,*,free_geometry=False):
     """Same-brick explicit sky controls; no inferred mask or omitted compact tail."""
@@ -806,16 +1013,27 @@ def _joint_aperture_white_operands(inputs,growth,radius,keep,grouping,stats,
             train=np.empty(0,bool)
         else:
             t=external[b]
-            ext=external_qa[b]["grouping"]
-            lab=ext["groups"]
-            selected=lab>=0
-            if (np.any(selected&inputs.region) or np.any(selected&support)
-                    or native_boolean_mask_sha256(selected)!=external_qa[b]["measured_support_sha256"]
-                    or not np.array_equal(np.bincount(lab[selected],minlength=len(ext["counts"])),
-                                          ext["counts"])):
-                raise ValueError("External white-noise footprint or census differs")
             v=np.asarray(t["variance"],float)
-            if v.shape!=ext["counts"].shape or np.asarray(t["quadrant"]).shape!=v.shape:
+            qa=external_qa[b]
+            if "pieces" in qa:
+                stop=0
+                for piece in qa["pieces"]:
+                    ext=piece["grouping"];lab=ext["groups"];selected=lab>=0
+                    a,h=piece["row_slice"]
+                    if (a!=stop or h-a!=len(ext["counts"])
+                            or native_boolean_mask_sha256(selected)!=piece["measured_support_sha256"]
+                            or not np.array_equal(np.bincount(lab[selected],minlength=len(ext["counts"])),ext["counts"])):
+                        raise ValueError("External white-noise piece census differs")
+                    stop=h
+                n_ext=stop
+            else:
+                ext=qa["grouping"];lab=ext["groups"];selected=lab>=0
+                if (np.any(selected&inputs.region) or np.any(selected&support)
+                        or native_boolean_mask_sha256(selected)!=qa["measured_support_sha256"]
+                        or not np.array_equal(np.bincount(lab[selected],minlength=len(ext["counts"])),ext["counts"])):
+                    raise ValueError("External white-noise footprint or census differs")
+                n_ext=len(ext["counts"])
+            if v.shape!=(n_ext,) or np.asarray(t["quadrant"]).shape!=v.shape:
                 raise ValueError("External variance or quadrant row order differs")
             omit=sky_spec["omit_quadrant"]
             train=np.ones(len(v),bool) if omit is None else t["quadrant"]!=omit
@@ -869,7 +1087,8 @@ def _joint_aperture_white_operands(inputs,growth,radius,keep,grouping,stats,
         training_flags=train.tolist(),group_data_sha256=numeric_sha256(data),
         target_group_labels_sha256=numeric_sha256(groups),
         external_group_labels_sha256={} if external is None else
-            {b:numeric_sha256(external_qa[b]["grouping"]["groups"]) for b in bands},
+            {b:([numeric_sha256(p["grouping"]["groups"]) for p in external_qa[b]["pieces"]]
+                if "pieces" in external_qa[b] else numeric_sha256(external_qa[b]["grouping"]["groups"])) for b in bands},
         raw_white_sha256=numeric_sha256(V),cross_sha256=numeric_sha256(W),
         group_variance_sha256=numeric_sha256(v),
         group_offset_response_sha256=numeric_sha256(z["raw_group_response"])))
@@ -1223,6 +1442,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
                              compact=None,joint_sky=None,geometry_mode="FIXED_REFERENCE",
+                             external_sky_pieces=None,expected_external_sky_sha256=None,
                              aperture_edges_arcsec=None,model_aperture_correction=False,
                              aperture_white_operands=False,score_response=False,photometric_white_covariance=False,max_work_pixels=2_000_000,max_response_elements=10_000_000):
     """14g.2a-d: reviewed scene, explicit or joint sky, optional compact source.
@@ -1246,8 +1466,9 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
-    Alternatively joint_sky explicitly selects same-brick constant/plane
-    sky from reviewed SKY_TRAIN pixels, with sky_corrections=None.
+    Alternatively joint_sky explicitly selects constant/plane sky from
+    reviewed SKY_TRAIN pixels, with sky_corrections=None. Separate native
+    sky crops require explicit reviewed pieces/digests and SHARED_FREE.
     No zero-sky default, stellar-halo subtraction, PSF selection or calibrated covariance. Compact=None is galaxy-only;
     explicit POINT/ELLIPTICAL_EXP/ELLIPTICAL_DEV uses a single shared
     native position, separate nonnegative band fluxes, and finite support.
@@ -1284,6 +1505,9 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     if geometry_mode not in ("FIXED_REFERENCE","SHARED_FREE"):
         raise WorkflowBlocked("GEOMETRY_RECIPE","Explicit fixed or shared-free geometry mode required")
     free=geometry_mode=="SHARED_FREE"
+    multi=external_sky_pieces is not None or expected_external_sky_sha256 is not None
+    if multi and (not free or joint_sky is None or external_sky_pieces is None or expected_external_sky_sha256 is None):
+        raise WorkflowBlocked("SKY_LINEAGE","Separate reviewed sky crops require shared-free joint sky and review digests")
     g=inputs.reference_geometry
     node=np.array([g.east_arcsec,g.north_arcsec,g.q,g.pa_deg])
     if free and (joint_sky is None or not .25<g.q<.95):
@@ -1392,7 +1616,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 geometry_mode=geometry_mode,compact_mode=compact_spec["mode"],
                 geometry_start_policy="FROZEN_REFERENCE_TWO_STARTS" if free else "NOT_APPLICABLE",
                 compact_hypothesis=compact_spec,
-                sky_mode="EXPLICIT_NATIVE_RESIDUAL_SKY" if joint_sky is None else "JOINT_SAME_BRICK_SKY",
+                sky_mode="EXPLICIT_NATIVE_RESIDUAL_SKY" if joint_sky is None else ("JOINT_REVIEWED_NATIVE_SKY_PIECES" if multi else "JOINT_SAME_BRICK_SKY"),
                 sky=[dict(kind=c.kind,source=c.source,sha256=c.sha256) for c in skies],
                 fine_mask_sha256=native_boolean_mask_sha256(fine),
                 catalogue_mask_sha256=native_boolean_mask_sha256(cat),
@@ -1411,7 +1635,12 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                     axis_ratio=inputs.reference_geometry.q,pixel_area_arcsec2=frames[0].local_pixel_area_arcsec2,
                     profile_rows=profile)
     else:
-        X,external,external_qa,sky_spec=_stage("EXTERNAL_SKY",_joint_external_sky,
+        if multi:
+            X,external,external_qa,sky_spec=_stage("EXTERNAL_SKY",_joint_multibrick_sky,
+                inputs,grouping,east,north,joint_sky,external_sky_pieces,expected_external_sky_sha256,
+                compact,max_work_pixels,max_response_elements,target_entries)
+        else:
+            X,external,external_qa,sky_spec=_stage("EXTERNAL_SKY",_joint_external_sky,
                 inputs,grouping,east,north,radius,nodes,kernels,compact_images,joint_sky,
                 max_response_elements,target_entries,free_geometry=free)
         recipe["joint_sky"]=sky_spec

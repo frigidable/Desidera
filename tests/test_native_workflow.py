@@ -1251,3 +1251,109 @@ def test_reviewed_scene_product_lineage_vetoes(case):
     elif case=="raw":out["observed_raw_support_nMgy"]=out["observed_raw_support_nMgy"]+1.
     with pytest.raises((ValueError,AssertionError)):
         build_reviewed_scene_diagnostic(inp,out,**kw)
+
+def _multibrick_sky_fixture(inp,*,overlap=False):
+    from lsbpipe.photometry.native_workflow import ReviewedExternalSkyPiece,_external_spherical_coordinates
+    from lsbpipe.photometry.contracts import NativeBandFrame
+    from lsbpipe.photometry.radial_models import sersic_intensity
+    from lsbpipe.scene import SceneState,MaskLayer,LayerKind
+    truth=np.array([[.035,12.,.8],[.052,15.,.9]])
+    pieces=[]
+    for j,b in enumerate(inp.band_order):
+        for brick,shift in (("0964p780",-60.),("0966p780",60.)):
+            w=inp.frames[j].wcs
+            w.wcs.crpix[0]+=shift
+            shape=inp.frames[j].shape
+            zero=np.zeros(shape)
+            f=NativeBandFrame(zero,np.full(shape,1e8),np.ones(shape),np.zeros(shape,np.uint32),w,
+                             release="dr9",region="south",brick=brick,band=b)
+            pad=3
+            e,n=_external_spherical_coordinates(f,inp.anchor_icrs,pad)
+            a=e-.5;c=n+.75;pa=np.deg2rad(31.)
+            radius=np.hypot(a*np.sin(pa)+c*np.cos(pa),(a*np.cos(pa)-c*np.sin(pa))/.72)
+            nodes=np.arange(int(np.ceil(radius.max()/.25))+2)*.25
+            im=fftconvolve(np.interp(radius,nodes,sersic_intensity(nodes,*truth[j])),
+                           inp.psfs[j].kernel,mode="same")
+            im+=.001+j*.002+e*.00002-n*.00003
+            sl=np.s_[pad:-pad,pad:-pad]
+            f=NativeBandFrame(im[sl],np.full(shape,1e8),np.ones(shape),np.zeros(shape,np.uint32),w,
+                             release="dr9",region="south",brick=brick,band=b)
+            safe=np.hypot(e[sl],n[sl])>34.
+            if overlap:safe[:]=True
+            grid=f.native_grid_fingerprint
+            s=SceneState(inp.scenes[j].target_id,grid,b,shape,()).with_layer(
+                         MaskLayer("sky",LayerKind.SKY_TRAIN,safe,grid,b))
+            pieces.append(ReviewedExternalSkyPiece(f,s,inp.psfs[j],(f.native_input_sha256,grid),
+                                                  inp.review_sha256,True))
+    return tuple(pieces)
+
+
+@pytest.mark.parametrize("mode",["galaxy","point","holdout"])
+def test_reviewed_multibrick_sky(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.annular_export import build_reviewed_scene_diagnostic
+    inp,args,truth=_fixed_joint_scene_fixture("POINT" if mode=="point" else None,joint=True,
+                                             reference=(0.,0.,.78,22.))
+    pieces=_multibrick_sky_fixture(inp)
+    args.update(geometry_mode="SHARED_FREE",external_sky_pieces=pieces,
+                expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces),
+                aperture_edges_arcsec=[0.,5.,10.,20.],model_aperture_correction=True,
+                aperture_white_operands=True,score_response=True,photometric_white_covariance=True)
+    if mode=="holdout":args["joint_sky"]["omit_quadrant"]=3
+    out=run_reviewed_fixed_scene(inp,**args)
+    assert out["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(out["fit"]["parameters"],truth,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(out["fitted_geometry_node"],[.5,-.75,.72,31.],atol=1e-4)
+    np.testing.assert_allclose(out["fit"]["sky_coefficients_nMgy_pix"],
+                         [[.001,.002,-.003],[.003,.002,-.003]],atol=1e-7)
+    assert out["recipe"]["sky_mode"]=="JOINT_REVIEWED_NATIVE_SKY_PIECES"
+    for b in inp.band_order:
+        qa=out["external_sky_qa"][b];op=out["external_sky_operands"][b]
+        assert len(qa["pieces"])==len(op["geometry_operators"])==2
+        assert qa["full_target_hull"]
+        assert qa["pieces"][1]["row_slice"][1]==len(op["data"])
+        assert len({v["grid_id"] for v in qa["pieces"]})==2
+    w=out["aperture_white_operands"];a=out["score_response"]
+    assert a["status"]=="CONDITIONAL_SCORE_RESPONSE",a
+    np.testing.assert_array_equal(a["influence"][:,~w["training_eligible_rows"]],0.)
+    p=out["photometric_white_covariance"]
+    assert p["status"]=="DIAGNOSTIC_NOT_ADOPTED",p
+    # Independent native pixel covariance, separate per-piece arrays.
+    from lsbpipe.photometry.native_workflow import _joint_reference_coordinates
+    _,_,r=_joint_reference_coordinates(inp)
+    A=a["influence"];B=p["correction_parameter_response"];D=p["raw_direct_response"]
+    lab=out["grouping"]["groups"];counts=out["grouping"]["counts"]
+    sel=lab>=0;ids=lab[sel];cov=np.zeros_like(p["joint_flux_parameter_covariance"])
+    for j,b in enumerate(inp.band_order):
+        L=np.zeros((6,len(ids)))
+        for i,edge in enumerate((5.,10.,20.)):L[2*i+j]=r[sel]<edge
+        U=A[:,2*ids+j]/counts[ids]
+        R=np.vstack((D@L-B@U,U))
+        cov+=(R*(1./inp.frames[j].invvar_nMgy2[sel]))@R.T
+        offset=w["external_column_slices"][b][0]
+        for item,piece in zip(out["external_sky_qa"][b]["pieces"],[v for v in pieces if v.frame.band==b]):
+            ext=item["grouping"];m=ext["groups"]>=0;k=ext["groups"][m]
+            U=A[:,offset+item["row_slice"][0]+k]/ext["counts"][k]
+            R=np.vstack((-B@U,U))
+            cov+=(R*(1./piece.frame.invvar_nMgy2[m]))@R.T
+    np.testing.assert_allclose(p["joint_flux_parameter_covariance"],cov,rtol=1e-7,atol=1e-12)
+    prod=build_reviewed_scene_diagnostic(inp,out,expected_review_sha256=inp.review_sha256,
+                                              expected_recipe_sha256=out["recipe_sha256"])
+    assert len(prod["summary"]["external_sky_qa"]["g"]["piece_evidence"])==2
+    assert not prod["summary"]["science_adopted"]
+
+
+@pytest.mark.parametrize("case",["stale","duplicate","overlap","fixed","extended","budget"])
+def test_reviewed_multibrick_sky_vetoes(case):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture("ELLIPTICAL_EXP" if case=="extended" else None,joint=True)
+    pieces=_multibrick_sky_fixture(inp,overlap=case=="overlap")
+    if case=="duplicate":pieces=(pieces[0],)+pieces
+    args.update(geometry_mode="FIXED_REFERENCE" if case=="fixed" else "SHARED_FREE",
+                external_sky_pieces=pieces,
+                expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces))
+    if case=="stale":args["expected_external_sky_sha256"]=("stale",)
+    if case=="budget":args["max_work_pixels"]=inp.region.size
+    with pytest.raises(WorkflowBlocked) as err:
+        run_reviewed_fixed_scene(inp,**args)
+    assert err.value.stage==("SKY_LINEAGE" if case=="fixed" else "EXTERNAL_SKY")
