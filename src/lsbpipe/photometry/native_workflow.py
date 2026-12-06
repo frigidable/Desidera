@@ -1721,3 +1721,169 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 aperture_growth=growth,aperture_total=aperture_total,
                 aperture_white_operands=white_operands,score_response=score,
                 photometric_white_covariance=photometric_cov,masked_flux_reconstructed=False)
+
+def _split_radial_groups(grouping,support,radius,boundaries):
+    """Refine the existing partition at fixed reference radial boundaries."""
+    from .spatial_inference import _hybrid_group_census
+    lab,counts,keep=_hybrid_group_census(grouping,grouping["grid_id"])
+    edges=np.asarray(boundaries,float)
+    if (not np.array_equal(keep,support) or radius.shape!=keep.shape
+            or not np.isfinite(radius[keep]).all() or np.any(radius[keep]<0)
+            or edges.ndim!=1 or not len(edges) or not np.isfinite(edges).all()
+            or np.any(edges<=0) or np.any(np.diff(edges)<=0)):
+        raise ValueError("Invalid fixed radial partition")
+    ring=np.searchsorted(edges,radius[keep],side="right")
+    keys,idx=np.unique(np.column_stack((lab[keep],ring)),axis=0,return_inverse=True)
+    split=np.full(lab.shape,-1,int);split[keep]=idx
+    n=np.bincount(idx,minlength=len(keys))
+    if not np.array_equal(np.bincount(keys[:,0],weights=n,minlength=len(counts)),counts):
+        raise ValueError("Radial split changed original group counts")
+    if not np.array_equal(keys[idx,1],ring):
+        raise ValueError("Radial split crosses a fold boundary")
+    if len(np.unique(keys[:,1]))!=len(edges)+1:
+        raise ValueError("Empty radial interval in reviewed support")
+    return dict(grouping,groups=split,counts=n,group_keys=keys,
+                core=grouping["core"][keys[:,0]],
+                outer_profile_candidates=grouping["outer_profile_candidates"][keys[:,0]]),keys
+
+
+def _fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,external,
+                            start,floor,node,area,bands,degree,omit):
+    """Use frozen joint-sky solver on training rows only; predict all rows.
+
+    No full-fit parameter, geometry, sky coefficient or warm start is
+    admitted. All external sky rows train in this radial experiment.
+    """
+    from .spatial_inference import fit_conditional_joint_sky,native_variable_geometry_prediction
+    counts=grouping["counts"]
+    train=np.ones(len(counts),bool) if omit is None else keys[:,1]!=omit
+    test=~train
+    if train.sum()<4 or (omit is not None and not test.any()):
+        raise ValueError("Insufficient radial training or prediction support")
+    ops={}
+    for b in bands:
+        op=operators[b]
+        ops[b]=dict(op,matrix=op["matrix"][train,:],counts=counts[train])
+    fit=fit_conditional_joint_sky(raw[train],sigma[train],None,None,
+              None if template is None else template[train],start,counts[train],
+              grouping["core"][train],X[train],external,floor,degree,
+              np.zeros(int(train.sum()),bool),band_order=bands,grid_id=grouping["grid_id"],
+              axis_ratio=node[2],pixel_area_arcsec2=area,geometry_operators=ops,reference_node=node)
+    row=dict(omit_interval=omit,status=fit["status"],training_rows=train.tolist(),
+             n_train=int(train.sum()),n_test=int(test.sum()),
+             n_train_pixels=int(counts[train].sum()),n_test_pixels=int(counts[test].sum()))
+    if fit["status"]!=STATUS:
+        return row
+    gn=fit["geometry_node"];p=fit["parameters"]
+    galaxy=np.column_stack([native_variable_geometry_prediction(operators[b],p[j],gn,
+                                   grid_id=grouping["grid_id"]) for j,b in enumerate(bands)])
+    compact=np.zeros_like(raw) if template is None else template*fit["compact_flux_nMgy"]
+    sky=X[:,:fit["sky_coefficients_nMgy_pix"].shape[1]]@fit["sky_coefficients_nMgy_pix"].T
+    residual=raw-galaxy-compact-sky
+    for key,v in (("galaxy_mean",galaxy),("compact_mean",compact),("sky_mean",sky),("residual",residual)):
+        np.testing.assert_allclose(v[train],fit["target_"+key+"_nMgy_pix"],rtol=1e-10,atol=1e-12)
+    def flux(v,sel):
+        return (counts[sel]@v[sel]).tolist()
+    rings=[]
+    for k in range(int(keys[:,1].max())+1):
+        sel=keys[:,1]==k
+        measured=flux(raw-sky-compact,sel);model=flux(galaxy,sel)
+        rings.append(dict(interval=k,training=bool(train[sel].all()),pixels=int(counts[sel].sum()),
+            groups=int(sel.sum()),diffuse_observed_nMgy=measured,model_nMgy=model,
+            residual_nMgy=flux(residual,sel),
+            group_conditional_rms=np.sqrt(np.mean((residual[sel]/sigma[sel])**2,axis=0)).tolist(),
+            group_mean_abs_residual_nMgy_pix=np.abs(residual[sel]).mean(axis=0).tolist()))
+    row.update(parameters=p.tolist(),geometry_node=gn.tolist(),
+               sky_coefficients_nMgy_pix=fit["sky_coefficients_nMgy_pix"].tolist(),
+               compact_flux_nMgy=np.asarray(fit["compact_flux_nMgy"]).tolist(),
+               model_total_nMgy=fit["galaxy_total_nMgy"].tolist(),
+               model_AB=fit["galaxy_AB"].tolist(),objective_train=fit["objective"],
+               all_start_objectives=fit["all_start_objectives"],
+               all_start_success=fit["all_start_success"],scaled_condition=fit["scaled_condition"],
+               n_parameters=fit["n_parameters"],rings=rings,
+               group_galaxy_mean_nMgy_pix=galaxy.tolist(),group_compact_mean_nMgy_pix=compact.tolist(),
+               group_sky_mean_nMgy_pix=sky.tolist(),group_residual_nMgy_pix=residual.tolist())
+    return row
+
+
+def run_reviewed_radial_holdout(inputs,result,*,expected_review_sha256,expected_recipe_sha256,
+                                boundaries_arcsec,omit_intervals,max_response_elements=20_000_000):
+    """Separate, non-adopting radial prediction experiment on native support.
+
+    Use the admitted full scene only as an operand/provenance receipt;
+    no fitted quantities enter new training starts or model parameters.
+    Refine all groups once, including for the new full-data control.
+    No model-selection p values or calibrated uncertainties.
+    """
+    from .spatial_inference import native_hybrid_group_means,build_native_geometry_adjoint
+    from .native_annular_diagnostic import numeric_sha256
+    if not isinstance(inputs,ReviewedJointSceneInputs):
+        raise ValueError("Reviewed target required")
+    inputs.require_review(expected_review_sha256)
+    recipe=result["recipe"]
+    if (result["input_evidence"]!=inputs.evidence() or result["recipe_sha256"]!=expected_recipe_sha256
+            or _review_json_sha(recipe)!=expected_recipe_sha256 or result["status"]!=STATUS
+            or recipe["geometry_mode"]!="SHARED_FREE" or recipe["profile_outer"]
+            or recipe["sky_mode"]!="JOINT_REVIEWED_NATIVE_SKY_PIECES"
+            or recipe["joint_sky"]["omit_quadrant"] is not None):
+        raise ValueError("Admitted unprofiled full multibrick reference recipe required")
+    if (not isinstance(max_response_elements,int) or isinstance(max_response_elements,bool)
+            or max_response_elements<1):
+        raise ValueError("Explicit positive radial response budget required")
+    east,north,radius=_joint_reference_coordinates(inputs)
+    support=inputs.common_support
+    grouping,keys=_split_radial_groups(result["grouping"],support,radius,boundaries_arcsec)
+    edges=np.asarray(boundaries_arcsec,float)
+    if (not isinstance(omit_intervals,(tuple,list)) or not omit_intervals
+            or any(type(k) is not int or k<0 or k>len(edges) for k in omit_intervals)
+            or len(set(omit_intervals))!=len(omit_intervals)):
+        raise ValueError("Explicit unique radial interval indices required")
+    bands=inputs.band_order;grid=inputs.grid_id;counts=grouping["counts"]
+    kernels={b:p.kernel for b,p in zip(bands,inputs.psfs)}
+    retained=result["recipe"]["joint_sky"]["combined_response_entry_bound"]
+    entries=sum(_joint_geometry_entry_bound(grouping,kernels[b]) for b in bands)
+    if retained+entries>max_response_elements:
+        raise ValueError("Retained plus split radial operators exceed element budget")
+    stats=native_hybrid_group_means(grouping,{f.band:f.image_nMgy for f in inputs.frames},
+           band_order=bands,grid_id=grid,ivars={f.band:f.invvar_nMgy2 for f in inputs.frames})
+    raw=stats["mean"]
+    np.testing.assert_allclose(counts@raw,result["observed_raw_support_nMgy"],rtol=1e-10,atol=1e-9)
+    floor=np.asarray(recipe["coherent_floor_nMgy_pix"])
+    sigma=np.sqrt(stats["formal_mean_variance"]+floor[None,:]**2)
+    spec=recipe["compact_hypothesis"]
+    compact=None if spec["mode"]=="GALAXY_ONLY" else spec
+    maps,_,_=_joint_compact_template(inputs,compact,kernels)
+    template=None if maps is None else native_hybrid_group_means(grouping,maps,
+                    band_order=bands,grid_id=grid)["mean"]
+    X=native_hybrid_group_means(grouping,{"e":east/100.,"n":north/100.},
+                band_order=("e","n"),grid_id=grid)["mean"]
+    X=np.column_stack((np.ones(len(counts)),X))
+    operators={b:build_native_geometry_adjoint(grouping,kernels[b],east,north,grid_id=grid) for b in bands}
+    g=inputs.reference_geometry;node=np.array([g.east_arcsec,g.north_arcsec,g.q,g.pa_deg])
+    external=result["external_sky_operands"]
+    folds=[]
+    for omit in [None,*omit_intervals]:
+        folds.append(_fit_radial_sersic_fold(raw,sigma,grouping,keys,operators,template,X,external,
+            np.asarray(recipe["start"]),floor,node,inputs.frames[0].local_pixel_area_arcsec2,
+            bands,recipe["joint_sky"]["degree"],omit))
+    audit_recipe=dict(input_review_sha256=expected_review_sha256,parent_recipe_sha256=expected_recipe_sha256,
+                    radial_family="SERSIC",radial_boundaries_arcsec=edges.tolist(),
+                    omit_intervals=list(omit_intervals),group_labels_sha256=numeric_sha256(grouping["groups"]),
+                    parent_group_labels_sha256=numeric_sha256(result["grouping"]["groups"]),
+                    start=recipe["start"],reference_geometry=node.tolist(),sky_degree=recipe["joint_sky"]["degree"],
+                    max_response_elements=max_response_elements,retained_response_entry_bound=retained,
+                    split_response_entry_bound=entries,group_data_sha256=numeric_sha256(raw),
+                    group_formal_variance_sha256=numeric_sha256(stats["formal_mean_variance"]))
+    return dict(schema="desidera.radial-holdout-diagnostic/1",
+                status=STATUS if all(f["status"]==STATUS for f in folds) else "PARTIAL_DIAGNOSTIC_NOT_ADOPTED",
+                recipe=audit_recipe,recipe_sha256=_review_json_sha(audit_recipe),
+                input_evidence=inputs.evidence(),band_order=list(bands),
+                group_parent_index=keys[:,0].tolist(),group_radial_interval=keys[:,1].tolist(),
+                group_pixel_counts=counts.tolist(),group_raw_mean_nMgy_pix=raw.tolist(),
+                group_formal_variance_nMgy_pix2=stats["formal_mean_variance"].tolist(),
+                group_conditional_scale_nMgy_pix=sigma.tolist(),folds=folds,
+                science_adopted=False,covariance_calibrated=False,independent_validation=False,
+                all_external_sky_rows_training=True,heldout_native_target_pixels_excluded_from_objective=True,
+                correlated_noise_not_excluded=True,full_data_fit_used_as_start=False,
+                outermost_interval_open_ended_on_reviewed_support=True)
+

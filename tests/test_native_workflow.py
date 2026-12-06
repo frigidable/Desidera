@@ -1403,3 +1403,51 @@ def test_spatial_audit_requires_explicit_apertures():
     with pytest.raises(ValueError,match="requires explicit aperture edges"):
         build_reviewed_scene_diagnostic(inp,out,expected_review_sha256=inp.review_sha256,
                            expected_recipe_sha256=out["recipe_sha256"],spatial_audit=True)
+
+def test_radial_split_exact_partition():
+    from lsbpipe.photometry.native_workflow import _split_radial_groups
+    from lsbpipe.photometry.spatial_inference import native_hybrid_scene_groups
+    y,x=np.indices((17,19));r=np.hypot(x-9,y-8)
+    support=r<8
+    g=native_hybrid_scene_groups(support,r<2,x%2==0,origin=(0,0),
+                        fine_tile_size=2,coarse_tile_size=5,grid_id="radial-test")
+    p,keys=_split_radial_groups(g,support,r,[3.,5.,7.])
+    np.testing.assert_array_equal(p["groups"]>=0,support)
+    np.testing.assert_array_equal(keys[p["groups"][support],0],g["groups"][support])
+    np.testing.assert_array_equal(keys[p["groups"][support],1],
+                              np.searchsorted([3.,5.,7.],r[support],side="right"))
+    assert len(p["counts"])>len(g["counts"])
+
+
+def test_reviewed_radial_holdout_truth_and_no_full_fit_start(monkeypatch):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,run_reviewed_radial_holdout
+    from lsbpipe.photometry import spatial_inference as si
+    inp,args,truth=_fixed_joint_scene_fixture("POINT",joint=True,reference=(0.,0.,.78,22.))
+    pieces=_multibrick_sky_fixture(inp)
+    args.update(geometry_mode="SHARED_FREE",external_sky_pieces=pieces,
+                expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces))
+    out=run_reviewed_fixed_scene(inp,**args)
+    original=si.fit_conditional_joint_sky;calls=[]
+    def spy(data,sigma,response,nodes,template,start,counts,core,X,sky,noise,degree,profile,**kw):
+        calls.append((data.copy(),np.asarray(start).copy(),np.asarray(kw["reference_node"]).copy()))
+        assert kw.get("geometry_start") is None and kw.get("omit") is None
+        return original(data,sigma,response,nodes,template,start,counts,core,X,sky,noise,degree,profile,**kw)
+    monkeypatch.setattr(si,"fit_conditional_joint_sky",spy)
+    # Poison full-data fitted quantities; the audit must use only operands.
+    out["fit"]={"status":"DIAGNOSTIC_NOT_ADOPTED","parameters":np.full((2,3),np.nan)}
+    audit=run_reviewed_radial_holdout(inp,out,expected_review_sha256=inp.review_sha256,
+              expected_recipe_sha256=out["recipe_sha256"],boundaries_arcsec=[10.,15.,20.],omit_intervals=[2])
+    assert audit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    assert len(calls)==len(audit["folds"])==2
+    raw=np.asarray(audit["group_raw_mean_nMgy_pix"]);interval=np.asarray(audit["group_radial_interval"])
+    for f,(data,start,node) in zip(audit["folds"],calls):
+        train=np.asarray(f["training_rows"])
+        np.testing.assert_array_equal(data,raw[train])
+        np.testing.assert_array_equal(start,args["start"])
+        np.testing.assert_array_equal(node,[0.,0.,.78,22.])
+        np.testing.assert_allclose(f["parameters"],truth,rtol=1e-4,atol=1e-7)
+        assert f["n_train_pixels"]+f["n_test_pixels"]==inp.common_support.sum()
+        np.testing.assert_allclose(f["group_residual_nMgy_pix"],0.,atol=1e-7)
+    np.testing.assert_array_equal(audit["folds"][1]["training_rows"],interval!=2)
+    assert audit["folds"][1]["n_test"]>0
+    assert not audit["full_data_fit_used_as_start"] and not audit["science_adopted"]

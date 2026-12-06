@@ -214,7 +214,10 @@ def main():
     p.add_argument("--joint-sky",choices=("constant","plane"),help="14g.6b joint two-brick sky and shared-free geometry")
     p.add_argument("--omit-quadrant",type=int,choices=range(4),help="Exclude one external sky quadrant from fitting")
     p.add_argument("--spatial-audit",action="store_true",help="Export signed native tile/sector and external prediction diagnostics")
+    p.add_argument("--radial-holdout",action="store_true",help="14g.6c.2a: split-group radial prediction audit")
     a=p.parse_args()
+    if a.radial_holdout and (a.joint_sky!="plane" or a.omit_quadrant is not None or a.spatial_audit):
+        p.error("Radial holdout requires full --joint-sky plane without other audit flags")
     if (a.omit_quadrant is not None or a.spatial_audit) and not a.joint_sky:
         p.error("Holdout and spatial audit require --joint-sky")
     root=a.directory.resolve(strict=True)
@@ -367,6 +370,24 @@ def main():
             sky=sky.tolist(),start=start.tolist(),aperture_edges=edges)),flush=True)
     if a.preflight_only:return 0
     out=run_reviewed_fixed_scene(inp,**recipe)
+    radial_audit=None
+    radial_parent=None
+    if a.radial_holdout:
+        from lsbpipe.photometry.native_workflow import run_reviewed_radial_holdout
+        radial_parent=root/"bk5n-14g6c-plane-full-native-workflow-20261206T214602682929Z.zip"
+        parent_sha="69d4cecb7c98942dfeb8cab9cc50f523bc4d154533795f56ce38f697311e470d"
+        if file_sha(radial_parent)!=parent_sha:
+            raise ValueError("Exact accepted spatial audit parent required")
+        with zipfile.ZipFile(radial_parent) as z:
+            if z.testzip() is not None:raise ValueError("Spatial audit parent CRC failure")
+            prior=json.loads(z.read("result.json"))
+        if prior["input_evidence"]!=inp.evidence() or prior["recipe_sha256"]!=out["recipe_sha256"]:
+            raise ValueError("Radial audit parent recipe or target differs")
+        radial_audit=run_reviewed_radial_holdout(inp,out,expected_review_sha256=inp.review_sha256,
+            expected_recipe_sha256=out["recipe_sha256"],boundaries_arcsec=[30.,40.,50.,60.],
+            omit_intervals=[1,2,3,4],max_response_elements=30_000_000)
+        radial_audit.update(parent_archive_sha256=parent_sha,git_commit=head)
+        if file_sha(radial_parent)!=parent_sha:raise ValueError("Spatial audit parent changed")
     comparison=None
     if a.joint_sky:
         comparison=compare_fixed_smoke(out,base_summary,base_arrays)
@@ -377,6 +398,24 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=head:
         raise ValueError("Checkout changed")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    if radial_audit is not None:
+        dest=root/f"bk5n-14g6c2a-radial-holdout-{stamp}.zip"
+        radial_audit["originals_unchanged"]=True
+        payload=json.dumps(radial_audit,sort_keys=True,allow_nan=False,separators=(",",":")).encode("utf-8")
+        manifest=json.dumps(dict(schema="desidera.radial-holdout-manifest/1",
+            result_sha256=hashlib.sha256(payload).hexdigest(),recipe_sha256=radial_audit["recipe_sha256"],
+            status=radial_audit["status"]),sort_keys=True).encode("utf-8")
+        with zipfile.ZipFile(dest,"x",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("result.json",payload);z.writestr("manifest.json",manifest)
+        with zipfile.ZipFile(dest) as z:
+            if z.testzip() is not None or hashlib.sha256(z.read("result.json")).hexdigest()!=hashlib.sha256(payload).hexdigest():
+                raise ValueError("Radial audit ZIP integrity failure")
+        print("BK5N_14G6C2A_RESULT",json.dumps(dict(archive=str(dest),sha256=file_sha(dest),
+            status=radial_audit["status"],recipe_sha256=radial_audit["recipe_sha256"],
+            folds=[dict(omit=f["omit_interval"],status=f["status"],model_AB=f.get("model_AB"),
+                        heldout_ring=None if f["omit_interval"] is None or "rings" not in f else f["rings"][f["omit_interval"]])
+                   for f in radial_audit["folds"]],originals_unchanged=True),allow_nan=False),flush=True)
+        return 0 if radial_audit["status"]=="DIAGNOSTIC_NOT_ADOPTED" else 2
     label=f"14g6b-{a.joint_sky}" if a.joint_sky else "14g6a"
     if a.spatial_audit or a.omit_quadrant is not None:
         tag="BK5N_14G6C"
