@@ -82,6 +82,7 @@ def main():
     mode.add_argument("--sky07",action="store_true",help="Replay frozen SKY-07a instead of SCENE-06e")
     mode.add_argument("--geom08a",action="store_true",help="Replay frozen GEOM-08a instead of SCENE-06e")
     mode.add_argument("--geom08c",action="store_true",help="Replay frozen GEOM-08c instead of SCENE-06e")
+    mode.add_argument("--core03d",action="store_true",help="Replay frozen CORE-03d artificial PSF stress")
     args=parser.parse_args()
     if args.sky07:
         return replay_sky07(args)
@@ -89,6 +90,8 @@ def main():
         return replay_geom08a(args)
     if args.geom08c:
         return replay_geom08c(args)
+    if args.core03d:
+        return replay_core03d(args)
     root=args.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parents[1]
     def git(*a):
@@ -867,6 +870,170 @@ def replay_geom08c(args):
                           historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
                           historical_sha256=GEOM08C_ARCHIVE_SHA,science_adopted=False,
                           covariance_calibrated=False,independent_validation=False),
+                     allow_nan=False),flush=True)
+    return 2 if hold else 0
+
+
+CORE03D_ARCHIVE_SHA="ff849e3ade614cac66c3c55f7105f06e70db97effde9cc303b56a2fd0f274c49"
+CORE03D_PARENT_NAMES=PARENT_NAMES[:8]+("psf-stress-parent","finite-bridge-report")
+CORE03D_HISTORY_FIELDS=("parent_sha256","support_sha256","observed_pixels","candidate_source",
+                        "group_keys","counts","formal_mean_variance","raw_mean_nMgy_pix",
+                        "compact_response","scales","skies","core03d_status","wings_validated",
+                        "spatial_transfer_validated","noise_covariance_calibrated","core_only",
+                        "baseline_replay_pass","stress_self_test_pass","fwhm_pix","analytic_padding_pix",
+                        "band_order","n_baseline_fits","n_stress_fits","target_fits","stress_cases")
+
+
+def core03d_instrumented_source(source):
+    """Insert one QA-only hook after the original mixture, before the fit.
+
+    Called only after the exact frozen driver blob check. Fail closed on
+    changed source; never edit the file or change the baseline arithmetic.
+    """
+    anchor="        fits=fit_grid(resp,mod,extended_nodes)"
+    if source.count(anchor)!=1:
+        raise ValueError("Frozen CORE-03d mixture hook not unique")
+    return source.replace(anchor,
+        "        resp,mod=_compare_mixture(label,fractions,response,wing_response[ring],models,\n"
+        "                                   wing_templates[ring],nodes,extended_nodes,counts,resp,mod)\n"
+        +anchor)
+
+
+def replay_core03d(args):
+    """Pair original stress operators and 162 fixed-scene optimizations."""
+    import inspect
+    from lsbpipe.photometry.psf_core_wings_validation import (
+        artificial_native_psf_annulus,mix_artificial_psf_responses)
+    import benchmark_bk5n_joint_scene as driver
+    root=args.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parents[1]
+    def git(*a):
+        return subprocess.check_output(["git","-C",str(repo),*a],text=True).strip()
+    head=git("rev-parse","HEAD")
+    if (git("status","--porcelain") or
+            git("rev-parse","HEAD:scripts/benchmark_bk5n_joint_scene.py")!=DRIVER_BLOB):
+        raise ValueError("Clean checkout and frozen driver required")
+    if file_sha(args.receipt)!=CORE03D_ARCHIVE_SHA:
+        raise ValueError("Unexpected immutable CORE-03d receipt")
+    hist=read_zip(args.receipt,"joint-scene.json")
+    digests={k:getattr(driver,PARENTS[k]) for k in CORE03D_PARENT_NAMES[:8]}
+    digests.update({"psf-stress-parent":driver.STRESS_PARENT_SHA,
+                    "finite-bridge-report":driver.BRIDGE_SHA})
+    parents=resolve_parents(root,digests)
+    lineage={k:digests[k+"-report"] for k in ("download","scene","aperture",
+                 "moffat","geometry","target","injection","central")}
+    lineage.update(joint_scene=digests["psf-stress-parent"],finite_bridge=digests["finite-bridge-report"])
+    if (hist["parent_sha256"]!=lineage or hist["git_dirty"] or not hist["originals_unchanged"]
+            or hist["git_commit"]!="1a23d15532e007942245614224659b934ea17c48"
+            or hist["science_adopted"] or hist["covariance_calibrated"] or hist["geometry_adopted"]
+            or hist["masked_flux_reconstructed"] or hist["wings_validated"]
+            or hist["spatial_transfer_validated"] or hist["noise_covariance_calibrated"]
+            or not hist["core_only"] or not hist["baseline_replay_pass"] or not hist["stress_self_test_pass"]
+            or hist["core03d_status"]!="ARTIFICIAL_PSF_STRESS_NOT_ADOPTED"
+            or hist["n_baseline_fits"]!=18 or hist["n_stress_fits"]!=144
+            or hist["observed_pixels"]!=171884 or len(hist["counts"])!=546
+            or tuple(hist["target"])!=driver.TARGET
+            or (hist["release"],hist["region"],hist["brick"])!=(driver.RELEASE,driver.REGION,driver.BRICK)):
+        raise ValueError("Inadmissible historical CORE-03d")
+    bands=tuple(driver.FIT_BANDS)
+    if bands!=("g","r") or tuple(hist["band_order"])!=bands:
+        raise ValueError("Unexpected band order")
+    baseline=hist["target_fits"]
+    cases=hist["stress_cases"]
+    if (len(baseline)!=18 or set(cases)!={v[0] for v in driver.STRESS_CASES}
+            or any(v["status"]!="DIAGNOSTIC_NOT_ADOPTED" for v in baseline.values())
+            or any(set(t["fits"])!=set(baseline) or set(t["paired_deltas"])!=set(baseline)
+                   or any(v["status"]!="DIAGNOSTIC_NOT_ADOPTED" for v in t["fits"].values())
+                   for t in cases.values())):
+        raise ValueError("Historical stress recipe census differs")
+    grid=read_zip(parents["aperture-report"],"aperture-report.json")["native_grid"]
+    print("CORE03D_PREFLIGHT_PASS",json.dumps(dict(parents={k:str(v) for k,v in parents.items()},
+                baseline_fits=18,stress_fits=144,git_commit=head)),flush=True)
+    if args.preflight_only:
+        return 0
+    same=dict(float_values=0,discrete_values=0,max_abs=0.)
+    archive=dict(float_values=0,discrete_values=0,violations=0)
+    fields,issues={},[]
+    counts=dict(annular_kernels=0,mixtures=0,diffuse_responses=0,compact_responses=0,
+                fits=0,baseline_fits=0,stress_fits=0)
+    labels=[]
+    old_ring,old_fit,old_run=driver.stress_ring_kernel,driver.fit_scene,driver.run_psf_stress
+
+    def ring(fwhm,lo,hi):
+        ref=old_ring(fwhm,lo,hi)
+        got=artificial_native_psf_annulus(fwhm,lo,hi)
+        np.testing.assert_array_equal(got,ref)
+        counts["annular_kernels"]+=1
+        return got
+
+    def mixture(label,fractions,R,W,C,D,x,z,n,ref_resp,ref_mod):
+        if label in labels:
+            raise RuntimeError("Repeated stress mixture")
+        if set(C)!={"galaxy_only","point","gaussian"} or set(D)!={"point","gaussian"}:
+            raise RuntimeError("Unexpected compact response inventory")
+        got=mix_artificial_psf_responses(R,W,{k:C[k] for k in D},D,x,z,n,
+                    band_order=bands,fractions_by_band=dict(zip(bands,fractions)),grid_id=grid)
+        for j,v in enumerate(ref_resp):
+            np.testing.assert_array_equal(got["response"][j],v)
+            counts["diffuse_responses"]+=1
+        for k,v in got["compact_response"].items():
+            np.testing.assert_array_equal(v,ref_mod[k])
+            counts["compact_responses"]+=1
+        labels.append(label)
+        counts["mixtures"]+=1
+        return list(got["response"]),dict(galaxy_only=None,**got["compact_response"])
+
+    def fit(d,s,R,x,t,start,n,c,g,area,*,profile_rows=None):
+        a=(d,s,R,x,t,start,n,c)
+        ref=old_fit(*a,g,area,profile_rows=profile_rows)
+        got=fit_conditional_fixed_scene(*a,band_order=bands,grid_id=grid,
+                      axis_ratio=g[2],pixel_area_arcsec2=area,profile_rows=profile_rows)
+        val={k:got[k] for k in ref}
+        compare_tree(val,ref,"fit/"+str(counts["fits"]),same,exact=True)
+        if val["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+            raise RuntimeError("Historical stress fit eligibility changed")
+        counts["fits"]+=1
+        counts["stress_fits" if labels else "baseline_fits"]+=1
+        return val
+
+    # The source is frozen; only the hook passes the original mixture and
+    # operands to a paired comparison. Frozen self-tests keep their own
+    # unchanged module globals, so real-data counts exclude synthetic cases.
+    ns=dict(vars(driver),stress_ring_kernel=ring,fit_scene=fit,_compare_mixture=mixture)
+    source=core03d_instrumented_source(inspect.getsource(old_run))
+    exec(compile(source,"<frozen CORE-03d QA adapter>","exec"),ns)
+    instrumented=ns["run_psf_stress"]
+    def run(*a,**kw):
+        instrumented(*a,**kw)
+        out=a[0]
+        expected=dict(annular_kernels=4,mixtures=8,diffuse_responses=16,compact_responses=16,
+                      fits=162,baseline_fits=18,stress_fits=144)
+        if (counts!=expected or labels!=[v[0] for v in driver.STRESS_CASES]
+                or out["n_baseline_fits"]!=18 or out["n_stress_fits"]!=144):
+            raise RuntimeError("Incomplete CORE-03d native replay: "+str(counts))
+        for key in CORE03D_HISTORY_FIELDS:
+            audit_complete(out[key],hist[key],key,archive,fields,issues)
+
+    argv=[str(repo/"scripts"/"benchmark_bk5n_joint_scene.py"),"--directory",str(root)]
+    for name,path in parents.items():
+        argv.extend(["--"+name,str(path)])
+    with patch.object(driver,"run_psf_stress",run),patch.object(sys,"argv",argv):
+        code=driver.main()
+    if code!=0 or counts["fits"]!=162:
+        raise RuntimeError("Incomplete frozen CORE-03d driver")
+    for k,path in parents.items():
+        if file_sha(path)!=digests[k]:
+            raise RuntimeError("Parent changed: "+k)
+    if file_sha(args.receipt)!=CORE03D_ARCHIVE_SHA or git("status","--porcelain") or git("rev-parse","HEAD")!=head:
+        raise RuntimeError("Historical archive or checkout changed")
+    print("CORE03D_CURRENT_CORE_PARITY_PASS",json.dumps(dict(counts=counts,same_run=same),
+                      allow_nan=False),flush=True)
+    hold=bool(archive["violations"] or issues)
+    print("CORE03D_HISTORICAL_HOLD" if hold else "CORE03D_NATIVE_CORE_PARITY_PASS",
+          json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
+                          historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
+                          historical_sha256=CORE03D_ARCHIVE_SHA,science_adopted=False,wings_validated=False,
+                          spatial_transfer_validated=False,covariance_calibrated=False,independent_validation=False),
                      allow_nan=False),flush=True)
     return 2 if hold else 0
 

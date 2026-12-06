@@ -276,3 +276,30 @@ def test_artificial_psf_response_vetoes():
                                       **dict(kw,fractions_by_band={"g":1.01,"r":0.}))
     with pytest.raises(ValueError,match="finite compact"):
         mix_artificial_psf_responses(R,W,{"point":C["point"]+1.},D,x,z,group["counts"],**kw)
+
+def test_core03d_replay_source_hook_contract():
+    import ast
+    import importlib.util
+    import sys
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/"scripts"/"replay_scene06e_native_core.py"
+    spec=importlib.util.spec_from_file_location("core03d_replay_test",path)
+    mod=importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
+    assert len(mod.CORE03D_PARENT_NAMES)==10
+    assert mod.CORE03D_PARENT_NAMES[-2:]==("psf-stress-parent","finite-bridge-report")
+    source=(path.parent/"benchmark_bk5n_joint_scene.py").read_text(encoding="utf-8")
+    tree=ast.parse(source)
+    node=next(v for v in tree.body if isinstance(v,ast.FunctionDef) and v.name=="run_psf_stress")
+    original=ast.get_source_segment(source,node)
+    modified=mod.core03d_instrumented_source(original)
+    compile(modified,"<test frozen adapter>","exec")
+    assert modified.count("_compare_mixture(")==1
+    with pytest.raises(ValueError,match="hook not unique"):
+        mod.core03d_instrumented_source("def f(): pass")
+    with pytest.raises(ValueError,match="hook not unique"):
+        mod.core03d_instrumented_source(original+original)
