@@ -378,3 +378,129 @@ def test_reviewed_joint_inputs_vetoes(change,stage):
     with pytest.raises(WorkflowBlocked) as e:
         ReviewedJointSceneInputs(**a)
     assert e.value.stage==stage
+
+def _fixed_joint_scene_fixture():
+    from astropy.wcs import WCS
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from lsbpipe.scene import SceneState,MaskLayer,LayerKind
+    from lsbpipe.photometry.contracts import NativeBandFrame,PSFDescription
+    from lsbpipe.photometry.radial_models import EllipseNode,sersic_intensity
+    from lsbpipe.photometry.native_annular_diagnostic import NativeCorrection
+    from lsbpipe.photometry.native_workflow import ReviewedJointSceneInputs
+    w=WCS(naxis=2)
+    w.wcs.crpix=[37.,36.];w.wcs.crval=[96.,78.]
+    w.wcs.cdelt=[-1/3600,1/3600];w.wcs.ctype=["RA---TAN","DEC--TAN"]
+    shape=(71,73)
+    y,x=np.indices(shape)
+    anchor=SkyCoord(96*u.deg,78*u.deg,frame="icrs")
+    coords=w.pixel_to_world(x,y).icrs
+    d=anchor.separation(coords).arcsec;pa=anchor.position_angle(coords).rad
+    e=d*np.sin(pa);n=d*np.cos(pa)
+    g=EllipseNode(.5,-.75,.72,31.)
+    theta=np.deg2rad(g.pa_deg)
+    a=e-g.east_arcsec;b=n-g.north_arcsec
+    radius=np.hypot(a*np.sin(theta)+b*np.cos(theta),(a*np.cos(theta)-b*np.sin(theta))/g.q)
+    step=.25
+    nodes=np.arange(int(np.ceil(radius.max()/step))+2)*step
+    truth=np.array([[.035,12.,.8],[.052,15.,.9]])
+    frames=[];scenes=[];psfs=[];ids=[];skies=[]
+    kernels=(np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]]),
+             np.array([[1.,2.,1.],[2.,4.,2.],[1.,2.,1.]])/16.)
+    region=radius<25.
+    for j,band in enumerate(("g","r")):
+        sky=(.001+j*.002)+e*.00002-n*.00003
+        gal=fftconvolve(np.interp(radius,nodes,sersic_intensity(nodes,*truth[j])),
+                       kernels[j],mode="same")
+        im=gal+sky
+        mask=region & ((x+2*y+j)%23==0)
+        im[mask]=99.  # excluded contaminant; never influences group statistics
+        f=NativeBandFrame(im,np.full(shape,1e8),np.ones(shape),np.zeros(shape,np.uint32),w,
+                         release="dr9",region="south",brick="0965p780",band=band)
+        grid=f.native_grid_fingerprint
+        s=SceneState("fixed-scene-fixture",grid,band,shape,()).with_layer(
+            MaskLayer("manual",LayerKind.MANUAL_EXCLUDE,mask,grid,band))
+        frames.append(f);scenes.append(s)
+        psfs.append(PSFDescription("EMPIRICAL_KERNEL",kernels[j],{"fixture":band}))
+        ids.append((f.native_input_sha256,grid))
+        skies.append(NativeCorrection("residual_sky",grid,f.native_input_sha256,
+                                      "synthetic explicit plane",sky))
+    inp=ReviewedJointSceneInputs(frames,scenes,psfs,ids,("g","r"),(96.,78.),g,region,grid,True,True)
+    args=dict(expected_review_sha256=inp.review_sha256,sky_corrections=skies,
+              sky_review_sha256=inp.review_sha256,fine_mask=radius<10.,
+              catalogue_mask=((x+y)%3==0),mask_grid_id=grid,origin=(0,0),
+              fine_tile_size=2,coarse_tile_size=5,radial_step_arcsec=step,
+              start=truth*np.array([.9,1.1,1.05]),coherent_floor_nMgy_pix=(.0002,.0003),
+              profile_outer=False)
+    return inp,args,truth
+
+
+def test_reviewed_fixed_scene_end_to_end():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.radial_models import sersic_intensity
+    inp,args,truth=_fixed_joint_scene_fixture()
+    out=run_reviewed_fixed_scene(inp,**args)
+    assert out["stage"]=="FIXED_SCENE_DIAGNOSTIC_COMPLETE"
+    assert out["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    np.testing.assert_allclose(out["fit"]["parameters"],truth,rtol=1e-5,atol=1e-7)
+    support=inp.common_support;g=out["grouping"]
+    np.testing.assert_array_equal(g["groups"]>=0,support)
+    assert g["counts"].sum()==support.sum()
+    for j,(f,c) in enumerate(zip(inp.frames,args["sky_corrections"])):
+        np.testing.assert_allclose(out["observed_raw_support_nMgy"][j],f.image_nMgy[support].sum())
+        np.testing.assert_allclose(out["sky_support_nMgy"][j],c.values[support].sum())
+        np.testing.assert_allclose(out["observed_sky_corrected_support_nMgy"][j],
+                                    (f.image_nMgy[support]-c.values[support]).sum())
+        p=out["radial_response"]
+        np.testing.assert_allclose(p["response"][j]@sersic_intensity(p["radial_nodes_arcsec"],*truth[j]),
+                                    out["corrected_mean_nMgy_pix"][:,j],rtol=1e-10,atol=1e-12)
+    np.testing.assert_allclose(out["conditional_scale_nMgy_pix"]**2,
+                                out["formal_mean_variance"]+np.array([.0002,.0003])**2)
+    assert out["conditional_covariance"] is None
+    assert not any(out[k] for k in ("science_adopted","covariance_calibrated","masked_flux_reconstructed",
+                                    "geometry_adopted","sky_estimated_in_workflow","independent_validation"))
+    assert out["model_total_kind"]=="UNTRUNCATED_MODEL_EXTRAPOLATION"
+    assert np.all(out["model_total_nMgy"]>out["observed_sky_corrected_support_nMgy"])
+    second=run_reviewed_fixed_scene(inp,**dict(args,coherent_floor_nMgy_pix=(0.,0.)))
+    assert second["recipe_sha256"]!=out["recipe_sha256"]
+    np.testing.assert_array_equal(second["raw_mean_nMgy_pix"],out["raw_mean_nMgy_pix"])
+
+
+@pytest.mark.parametrize("change,stage",[
+    ("stale_input","INPUT_REVIEW"),("stale_sky","SKY_LINEAGE"),("wrong_sky","SKY_LINEAGE"),
+    ("missing_sky","SKY_LINEAGE"),("wrong_mask_grid","RECIPE"),("wrong_mask_dtype","RECIPE"),
+    ("invalid_floor","RECIPE"),("invalid_step","RECIPE"),("pixel_budget","RESOURCE"),
+    ("response_budget","RESOURCE")])
+def test_reviewed_fixed_scene_vetoes(change,stage):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture()
+    if change=="stale_input":args["expected_review_sha256"]="old"
+    elif change=="stale_sky":args["sky_review_sha256"]="old"
+    elif change=="wrong_sky":args["sky_corrections"]=args["sky_corrections"][::-1]
+    elif change=="missing_sky":args["sky_corrections"]=[]
+    elif change=="wrong_mask_grid":args["mask_grid_id"]="wrong"
+    elif change=="wrong_mask_dtype":args["fine_mask"]=args["fine_mask"].astype(int)
+    elif change=="invalid_floor":args["coherent_floor_nMgy_pix"]=(0.,-1.)
+    elif change=="invalid_step":args["radial_step_arcsec"]=0.
+    elif change=="pixel_budget":args["max_work_pixels"]=10
+    elif change=="response_budget":args["max_response_elements"]=10
+    with pytest.raises(WorkflowBlocked) as err:
+        run_reviewed_fixed_scene(inp,**args)
+    assert err.value.stage==stage
+
+
+def test_reviewed_fixed_scene_blocked_fit_preserves_only_diagnostic_total(monkeypatch):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry import spatial_inference as core
+    inp,args,_=_fixed_joint_scene_fixture()
+    original=core.fit_conditional_fixed_scene
+    def blocked(*a,**kw):
+        val=original(*a,**kw)
+        return dict(val,status="BLOCKED_FIT")
+    monkeypatch.setattr(core,"fit_conditional_fixed_scene",blocked)
+    out=run_reviewed_fixed_scene(inp,**args)
+    assert out["status"]=="BLOCKED_FIT"
+    assert out["stage"]=="FIXED_SCENE_BLOCKED"
+    assert out["model_total_nMgy"] is None
+    assert out["fit"]["status"]=="BLOCKED_FIT"
+    assert np.isfinite(out["observed_sky_corrected_support_nMgy"]).all()

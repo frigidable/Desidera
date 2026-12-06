@@ -343,3 +343,160 @@ class ReviewedJointSceneInputs:
                     sky_estimated=False,science_adopted=False,geometry_adopted=False,
                     covariance_calibrated=False,physical_psf_validated=False,
                     spatial_transfer_validated=False,independent_validation=False)
+
+def _joint_reference_radius(inputs):
+    """Native pixel-center small-field offsets, as in annular diagnostics."""
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    f=inputs.frames[0]
+    center=SkyCoord(ra=inputs.anchor_icrs[0]*u.deg,
+                    dec=inputs.anchor_icrs[1]*u.deg,frame="icrs")
+    w=f.wcs
+    g=inputs.reference_geometry
+    pa=np.deg2rad(g.pa_deg)
+    radius=np.empty(f.shape,float)
+    for start in range(0,f.shape[0],128):
+        stop=min(start+128,f.shape[0])
+        yy,xx=np.mgrid[start:stop,:f.shape[1]]
+        coords=w.pixel_to_world(xx,yy).icrs
+        sep=center.separation(coords)
+        if not np.isfinite(sep.deg).all() or np.max(sep.deg)>.5:
+            raise ValueError("Small-field tangent-plane diagnostic restricted to 0.5 degree")
+        angle=center.position_angle(coords).rad
+        east=sep.arcsec*np.sin(angle)-g.east_arcsec
+        north=sep.arcsec*np.cos(angle)-g.north_arcsec
+        radius[start:stop]=np.hypot(east*np.sin(pa)+north*np.cos(pa),
+                                   (east*np.cos(pa)-north*np.sin(pa))/g.q)
+    return radius
+
+
+def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
+                             sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
+                             origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
+                             start,coherent_floor_nMgy_pix,profile_outer,
+                             max_work_pixels=2_000_000,max_response_elements=10_000_000):
+    """14g.2a: opt-in fixed-geometry, externally supplied sky, galaxy only.
+
+    The sky corrections must be native residual-sky rasters, one per
+    ordered band, with explicit caller-declared binding to this review.
+    No zero-sky default, stellar-halo subtraction, compact component,
+    external sky fitting, PSF selection, or calibrated covariance.
+    A review digest is not an authenticated sky receipt. Grouping masks
+    are explicitly provided on the same grid and are never exclusions.
+    Origin denotes parent tile alignment, not a WCS translation.
+    Conditional scales = sqrt(formal mean variance + coherent floor^2).
+    The optional positive outer nuisance is not a measured source flux.
+    Signed observed-support flux and untruncated model extrapolation
+    remain distinct. Blocked fits retain diagnostics, not usable totals.
+    """
+    from .spatial_inference import (
+        native_hybrid_scene_groups,native_hybrid_group_means,
+        native_hybrid_radial_response,fit_conditional_fixed_scene)
+    if not isinstance(inputs,ReviewedJointSceneInputs):
+        raise WorkflowBlocked("INPUT_REVIEW","Reviewed joint scene inputs required")
+    inputs.require_review(expected_review_sha256)
+    if sky_review_sha256!=inputs.review_sha256:
+        raise WorkflowBlocked("SKY_LINEAGE","Residual sky is not bound to current input review")
+    bands=inputs.band_order
+    grid=inputs.grid_id
+    frames=inputs.frames
+    support=inputs.common_support
+    if not isinstance(sky_corrections,(tuple,list)) or len(sky_corrections)!=2:
+        raise WorkflowBlocked("SKY_LINEAGE","One explicit residual-sky raster per ordered band required")
+    skies=tuple(sky_corrections)
+    for f,c in zip(frames,skies):
+        if (not isinstance(c,NativeCorrection) or c.kind!="residual_sky"
+                or c.grid_id!=grid or c.input_sha256!=f.native_input_sha256
+                or c.values.shape!=f.shape or not np.isfinite(c.values[support]).all()):
+            raise WorkflowBlocked("SKY_LINEAGE","Invalid aligned native residual-sky correction")
+    fine,cat=map(np.asarray,(fine_mask,catalogue_mask))
+    if (mask_grid_id!=grid or any(a.shape!=support.shape or a.dtype.kind!="b" for a in (fine,cat))
+            or type(profile_outer) is not bool):
+        raise WorkflowBlocked("RECIPE","Explicit native grouping masks and outer profile policy required")
+    # Make defensive snapshots of caller-owned arrays before building the recipe.
+    fine,cat=fine.copy(),cat.copy()
+    integer=lambda v:isinstance(v,(int,np.integer)) and not isinstance(v,(bool,np.bool_))
+    if (not integer(max_work_pixels) or not integer(max_response_elements)
+            or min(max_work_pixels,max_response_elements)<1
+            or support.size>max_work_pixels):
+        raise WorkflowBlocked("RESOURCE","Native scene exceeds explicit work-pixel budget")
+    if (isinstance(radial_step_arcsec,(bool,np.bool_,str))
+            or not isinstance(radial_step_arcsec,(int,float,np.integer,np.floating))
+            or not np.isfinite(radial_step_arcsec) or radial_step_arcsec<=0):
+        raise WorkflowBlocked("RECIPE","Positive radial step required")
+    step=float(radial_step_arcsec)
+    initial=np.asarray(start)
+    floor=np.asarray(coherent_floor_nMgy_pix)
+    if (initial.shape!=(2,3) or floor.shape!=(2,)
+            or any(v.dtype.kind not in "fiu" or not np.isfinite(v).all() for v in (initial,floor))
+            or np.any(initial<=[.0001,5.,.35]) or np.any(initial>=[2.,120.,4.])
+            or np.any(floor<0)):
+        raise WorkflowBlocked("RECIPE","Explicit interior Sersic start and nonnegative coherent scales required")
+    initial,floor=initial.astype(float,copy=True),floor.astype(float,copy=True)
+    grouping=_stage("GROUPING",native_hybrid_scene_groups,support,fine,cat,origin=origin,
+                     fine_tile_size=fine_tile_size,coarse_tile_size=coarse_tile_size,grid_id=grid)
+    counts=grouping["counts"]
+    if len(counts)<4:
+        raise WorkflowBlocked("GROUPING","Insufficient groups for fixed scene fit")
+    if profile_outer and not grouping["outer_profile_candidates"].any():
+        raise WorkflowBlocked("RECIPE","Requested outer nuisance has no eligible groups")
+    radius=_stage("GEOMETRY",_joint_reference_radius,inputs)
+    # Guard dense matrix allocation before allocating nodes or responses.
+    with np.errstate(over="ignore",divide="ignore"):
+        intervals=radius.max()/step
+    if not np.isfinite(intervals) or intervals>=max_response_elements:
+        raise WorkflowBlocked("RESOURCE","Radial response exceeds explicit element budget")
+    nnodes=int(np.ceil(intervals))+2
+    if len(bands)*len(counts)*nnodes>max_response_elements:
+        raise WorkflowBlocked("RESOURCE","Radial response exceeds explicit element budget")
+    nodes=np.arange(nnodes,dtype=float)*step
+    images={b:f.image_nMgy for b,f in zip(bands,frames)}
+    ivars={b:f.invvar_nMgy2 for b,f in zip(bands,frames)}
+    kernels={b:p.kernel for b,p in zip(bands,inputs.psfs)}
+    stats=_stage("GROUP_STATISTICS",native_hybrid_group_means,grouping,images,
+                  band_order=bands,grid_id=grid,ivars=ivars)
+    sky_stats=_stage("SKY_STATISTICS",native_hybrid_group_means,grouping,
+                      {b:c.values for b,c in zip(bands,skies)},band_order=bands,grid_id=grid)
+    raw=stats["mean"]
+    bg=sky_stats["mean"]
+    data=raw-bg
+    sigma=np.sqrt(stats["formal_mean_variance"]+floor[None,:]**2)
+    radial=_stage("RADIAL_RESPONSE",native_hybrid_radial_response,grouping,radius,nodes,
+                   kernels,band_order=bands,grid_id=grid)
+    profile=grouping["outer_profile_candidates"] if profile_outer else None
+    recipe=dict(schema="desidera.reviewed-fixed-scene-recipe/1",
+                input_review_sha256=inputs.review_sha256,
+                geometry_mode="FIXED_REFERENCE",compact_mode="GALAXY_ONLY",
+                sky_mode="EXPLICIT_NATIVE_RESIDUAL_SKY",
+                sky=[dict(kind=c.kind,source=c.source,sha256=c.sha256) for c in skies],
+                fine_mask_sha256=native_boolean_mask_sha256(fine),
+                catalogue_mask_sha256=native_boolean_mask_sha256(cat),
+                origin=list(grouping["origin"]),fine_tile_size=grouping["fine_tile_size"],
+                coarse_tile_size=grouping["coarse_tile_size"],radial_step_arcsec=step,
+                start=initial.tolist(),coherent_floor_nMgy_pix=floor.tolist(),
+                profile_outer=profile_outer,max_work_pixels=int(max_work_pixels),
+                max_response_elements=int(max_response_elements))
+    fit=_stage("FIXED_SCENE",fit_conditional_fixed_scene,data,sigma,radial["response"],
+                nodes,None,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
+                axis_ratio=inputs.reference_geometry.q,pixel_area_arcsec2=frames[0].local_pixel_area_arcsec2,
+                profile_rows=profile)
+    raw_flux=counts@raw
+    sky_flux=counts@bg
+    corrected_flux=counts@data
+    np.testing.assert_allclose(raw_flux,sky_flux+corrected_flux,rtol=1e-10,atol=1e-9)
+    np.testing.assert_allclose(corrected_flux,fit["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
+    admitted=fit["status"]==STATUS
+    return dict(status=STATUS if admitted else "BLOCKED_FIT",
+                stage="FIXED_SCENE_DIAGNOSTIC_COMPLETE" if admitted else "FIXED_SCENE_BLOCKED",
+                input_evidence=inputs.evidence(),recipe=recipe,recipe_sha256=_review_json_sha(recipe),
+                grouping=grouping,radial_response=radial,raw_mean_nMgy_pix=raw,
+                sky_mean_nMgy_pix=bg,corrected_mean_nMgy_pix=data,
+                formal_mean_variance=stats["formal_mean_variance"],conditional_scale_nMgy_pix=sigma,
+                observed_raw_support_nMgy=raw_flux,sky_support_nMgy=sky_flux,
+                observed_sky_corrected_support_nMgy=corrected_flux,fit=fit,
+                model_total_nMgy=fit["galaxy_total_nMgy"].copy() if admitted else None,
+                model_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
+                sky_estimated_in_workflow=False,sky_review_binding_caller_declared=True,
+                geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
+                conditional_covariance=None,independent_validation=False,
+                masked_flux_reconstructed=False)
