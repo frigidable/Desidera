@@ -774,13 +774,115 @@ def _joint_model_aperture_correction(inputs,growth,radius,keep,east,north,fit,gr
                 total_kind="UNTRUNCATED_MODEL_DEPENDENT_EXTRAPOLATION")
 
 
+
+def _joint_aperture_white_operands(inputs,growth,radius,keep,grouping,stats,
+                                  external,external_qa,sky_spec,max_response_elements):
+    """TOTAL-10b native overlap, before any fitted-parameter propagation.
+
+    White noise assumes independent native pixels and independent bands.
+    External blocks are disjoint from target groups within each band;
+    same sky pixels in different bands do not imply measured independence.
+    Prediction-only quadrant rows remain in the data order, with explicit
+    false training flags. Coherent fit scales are not noise covariance.
+    """
+    from .block_covariance import native_aperture_group_overlap
+    from .native_annular_diagnostic import numeric_sha256
+    bands=inputs.band_order
+    counts=grouping["counts"]
+    groups=grouping["groups"]
+    support=inputs.common_support
+    if not np.array_equal(groups>=0,support):
+        raise ValueError("Target group support differs from reviewed support")
+    if native_boolean_mask_sha256(keep)!=growth["support_sha256"]:
+        raise ValueError("Aperture support differs from measured growth")
+    edges=growth["edges_arcsec"]
+    nb=len(bands);nt=len(counts);nr=len(edges)-1
+    ext_var={};training=[np.ones(nb*nt,bool)]
+    ext_slices={};offset=nb*nt
+    ext_data=[]
+    for b in bands:
+        if external is None:
+            v=np.empty(0,float)
+            train=np.empty(0,bool)
+        else:
+            t=external[b]
+            ext=external_qa[b]["grouping"]
+            lab=ext["groups"]
+            selected=lab>=0
+            if (np.any(selected&inputs.region) or np.any(selected&support)
+                    or native_boolean_mask_sha256(selected)!=external_qa[b]["measured_support_sha256"]
+                    or not np.array_equal(np.bincount(lab[selected],minlength=len(ext["counts"])),
+                                          ext["counts"])):
+                raise ValueError("External white-noise footprint or census differs")
+            v=np.asarray(t["variance"],float)
+            if v.shape!=ext["counts"].shape or np.asarray(t["quadrant"]).shape!=v.shape:
+                raise ValueError("External variance or quadrant row order differs")
+            omit=sky_spec["omit_quadrant"]
+            train=np.ones(len(v),bool) if omit is None else t["quadrant"]!=omit
+            ext_data.append(np.asarray(t["data"],float))
+        ext_var[b]=v
+        training.append(train)
+        ext_slices[b]=[offset,offset+len(v)]
+        offset+=len(v)
+    # Bound V and the two rectangular matrices before allocation. No
+    # dense group-by-group covariance or combined joint matrix is needed.
+    n=nr*nb
+    if n*n+2*n*offset>max_response_elements:
+        raise ValueError("Aperture/group covariance operands exceed element budget")
+    z=native_aperture_group_overlap(radius,keep,groups,counts,
+              {f.band:f.invvar_nMgy2 for f in inputs.frames},edges,
+              band_order=bands,grid_id=inputs.grid_id,external_variances=ext_var)
+    expected=np.concatenate([stats["formal_mean_variance"].ravel(),
+                               *(ext_var[b] for b in bands)])
+    np.testing.assert_allclose(z["group_variance"],expected,rtol=1e-12,atol=0.)
+    V=z["raw_white"];W=z["raw_group_cross_white"];v=z["group_variance"]
+    for j,b in enumerate(bands):
+        np.testing.assert_array_equal(V[j::nb,j::nb],
+                            growth["formal_raw_cumulative_covariance_nMgy2"][b])
+    np.testing.assert_array_equal(W[:,nb*nt:],np.zeros((n,offset-nb*nt)))
+    np.testing.assert_array_equal(z["raw_group_response"][:,nb*nt:],np.zeros((n,offset-nb*nt)))
+    scaled=W/np.sqrt(v)[None,:]
+    gram=scaled@scaled.T
+    schur=V-gram
+    scale=max(float(np.max(np.abs(V))),float(np.max(np.abs(gram))),np.finfo(float).tiny)
+    minimum=float(np.linalg.eigvalsh((schur+schur.T)/2).min())
+    if minimum < -1e-12*scale:
+        raise ValueError("Joint white aperture/group covariance is not PSD")
+    data=np.concatenate([stats["mean"].ravel(),*ext_data])
+    train=np.concatenate(training)
+    z.update(kind="RAW_APERTURE_GROUP_WHITE_OPERANDS",
+             aperture_support_sha256=growth["support_sha256"],
+             row_order="APERTURE_MAJOR_BAND_MINOR",
+             column_order="TARGET_GROUP_MAJOR_BAND_MINOR_THEN_EXTERNAL_BAND_MAJOR",
+             target_column_count=nb*nt,external_column_slices=ext_slices,
+             raw_group_data_nMgy_pix=data,training_eligible_rows=train,
+             training_flags_are_recipe_not_fit_acceptance=True,
+             joint_white_schur_min_eigenvalue=minimum,joint_white_psd_verified=True,
+             independent_pixels_and_bands_assumed=True,
+             coherent_floor_used_as_noise_covariance=False,
+             fitted_parameter_response_available=False,
+             correction_uncertainty_propagated=False,conditional_covariance=None,
+             uncertainty_calibrated=False)
+    z["operand_sha256"]=_review_json_sha(dict(input_review_sha256=inputs.review_sha256,
+        aperture_support_sha256=z["aperture_support_sha256"],
+        band_order=bands,edges=edges.tolist(),external_column_slices=ext_slices,
+        training_flags=train.tolist(),group_data_sha256=numeric_sha256(data),
+        target_group_labels_sha256=numeric_sha256(groups),
+        external_group_labels_sha256={} if external is None else
+            {b:numeric_sha256(external_qa[b]["grouping"]["groups"]) for b in bands},
+        raw_white_sha256=numeric_sha256(V),cross_sha256=numeric_sha256(W),
+        group_variance_sha256=numeric_sha256(v),
+        group_offset_response_sha256=numeric_sha256(z["raw_group_response"])))
+    return z
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
                              compact=None,joint_sky=None,geometry_mode="FIXED_REFERENCE",
                              aperture_edges_arcsec=None,model_aperture_correction=False,
-                             max_work_pixels=2_000_000,max_response_elements=10_000_000):
+                             aperture_white_operands=False,max_work_pixels=2_000_000,max_response_elements=10_000_000):
     """14g.2a-d: reviewed scene, explicit or joint sky, optional compact source.
 
     SHARED_FREE requires joint_sky and the historical .25 arcsec model
@@ -792,6 +894,9 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     unchanged reviewed reference ellipse, even for a free geometry fit.
     Explicit model_aperture_correction enables model-only integrated
     missing light and conditional extrapolation, never pixel restoration.
+    aperture_white_operands binds the raw aperture/group white covariance
+    and group offset response to the same reviewed support and row order.
+    It does not propagate fitted parameters or calibrate errors.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
@@ -818,6 +923,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     inputs.require_review(expected_review_sha256)
     if type(model_aperture_correction) is not bool or (model_aperture_correction and aperture_edges_arcsec is None):
         raise WorkflowBlocked("APERTURE_RECIPE","Explicit Boolean model correction requires aperture edges")
+    if type(aperture_white_operands) is not bool or (aperture_white_operands and aperture_edges_arcsec is None):
+        raise WorkflowBlocked("COVARIANCE_RECIPE","Explicit Boolean white operands require aperture edges")
     if sky_review_sha256!=inputs.review_sha256:
         raise WorkflowBlocked("SKY_LINEAGE","Residual sky is not bound to current input review")
     bands=inputs.band_order
@@ -946,6 +1053,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 max_response_elements=int(max_response_elements))
     external_qa=None
     external=None
+    sky_spec=None
     if joint_sky is None:
         fit=_stage("FIXED_SCENE",fit_conditional_fixed_scene,data,sigma,radial["response"],
                     nodes,template,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
@@ -977,6 +1085,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     admitted=fit["status"]==STATUS
     growth=None
     aperture_total=None
+    white_operands=None
     if aperture_edges is not None:
         growth=_stage("APERTURE_GROWTH",_joint_observed_growth,inputs,radius,aperture_edges,
                       aperture_keep,skies,fit,compact_images,grouping,east,north)
@@ -988,6 +1097,11 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 inputs,growth,radius,aperture_keep,east,north,fit,grouping,radial,step,
                 free,max_response_elements)
             recipe["aperture_growth"]["model_correction"]="MODEL_ONLY_INTEGRATED"
+        if aperture_white_operands:
+            white_operands=_stage("APERTURE_WHITE_OPERANDS",_joint_aperture_white_operands,
+                    inputs,growth,radius,aperture_keep,grouping,stats,external,external_qa,
+                    sky_spec,max_response_elements)
+            recipe["aperture_growth"]["white_operands_sha256"]=white_operands["operand_sha256"]
     stage="JOINT_GEOMETRY_SKY" if free else ("FIXED_SCENE" if joint_sky is None else "JOINT_SKY")
     return dict(status=fit["status"],
                 stage=stage+("_DIAGNOSTIC_COMPLETE" if admitted else "_BLOCKED"),
@@ -1011,4 +1125,5 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 sky_estimated_in_workflow=bool(joint_sky is not None and admitted),sky_review_binding_caller_declared=True,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
-                aperture_growth=growth,aperture_total=aperture_total,masked_flux_reconstructed=False)
+                aperture_growth=growth,aperture_total=aperture_total,
+                aperture_white_operands=white_operands,masked_flux_reconstructed=False)

@@ -851,3 +851,84 @@ def test_reviewed_scene_model_aperture_padding_gate():
     out=_joint_model_aperture_correction(inp,growth,radius,np.zeros_like(radius,dtype=bool),
                  radius,radius,dict(status="DIAGNOSTIC_NOT_ADOPTED"),None,None,.25,False,100000)
     assert out["status"]=="BLOCKED_FULL_APERTURE_PSF_SUPPORT"
+
+@pytest.mark.parametrize("mode",["fixed","joint","free_holdout"])
+def test_reviewed_scene_white_overlap_operands(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,_joint_reference_coordinates
+    inp,args,_=_fixed_joint_scene_fixture(joint=mode!="fixed",
+                          reference=(0.,0.,.78,22.) if mode=="free_holdout" else None)
+    if mode=="free_holdout":
+        args["geometry_mode"]="SHARED_FREE"
+        args["joint_sky"]["omit_quadrant"]=3
+    edges=[0.,5.,10.,15.,20.]
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=edges,
+                                             aperture_white_operands=True))
+    z=out["aperture_white_operands"]
+    assert z["status"]=="DIAGNOSTIC_NOT_ADOPTED" and z["joint_white_psd_verified"]
+    assert not z["correction_uncertainty_propagated"] and not z["covariance_calibrated"]
+    assert not z["coherent_floor_used_as_noise_covariance"]
+    assert out["conditional_covariance"] is None
+    assert z["operand_sha256"]==out["recipe"]["aperture_growth"]["white_operands_sha256"]
+    _,_,r=_joint_reference_coordinates(inp)
+    group=out["grouping"];labels=group["groups"];counts=group["counts"];nt=len(counts)
+    # Direct pixel sums for one aperture/group pair, including an aperture
+    # smaller than the fitted support and masked pixels in both bands.
+    g=int(labels[inp.common_support&(r<10.)][0])
+    m=(labels==g)&(r<10.)
+    for j,b in enumerate(inp.band_order):
+        expected=np.sum(1./inp.frames[j].invvar_nMgy2[m])/counts[g]
+        np.testing.assert_allclose(z["raw_group_cross_white"][2+j,2*g+j],expected)
+        assert z["raw_group_response"][2+j,2*g+j]==m.sum()
+        assert z["raw_group_cross_white"][2+j,2*g+1-j]==0.
+        np.testing.assert_array_equal(z["raw_white"][j::2,j::2],
+                        out["aperture_growth"]["formal_raw_cumulative_covariance_nMgy2"][b])
+        lo,hi=z["external_column_slices"][b]
+        assert np.all(z["raw_group_cross_white"][:,lo:hi]==0)
+        if mode=="fixed":
+            assert lo==hi==2*nt
+        else:
+            ext=out["external_sky_operands"][b]
+            np.testing.assert_array_equal(z["group_variance"][lo:hi],ext["variance"])
+            np.testing.assert_array_equal(z["raw_group_data_nMgy_pix"][lo:hi],ext["data"])
+            expected=np.ones(hi-lo,bool) if mode=="joint" else ext["quadrant"]!=3
+            np.testing.assert_array_equal(z["training_eligible_rows"][lo:hi],expected)
+    np.testing.assert_array_equal(z["raw_group_data_nMgy_pix"][:2*nt],out["raw_mean_nMgy_pix"].ravel())
+    assert z["training_eligible_rows"][:2*nt].all()
+    if mode=="free_holdout":
+        assert not z["training_eligible_rows"].all()
+
+
+def test_reviewed_scene_white_operands_require_edges():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture()
+    with pytest.raises(WorkflowBlocked,match="COVARIANCE_RECIPE"):
+        run_reviewed_fixed_scene(inp,**dict(args,aperture_white_operands=True))
+
+
+def test_reviewed_scene_white_operands_budget():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,_joint_aperture_white_operands,_joint_reference_coordinates
+    inp,args,_=_fixed_joint_scene_fixture()
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.]))
+    growth=out["aperture_growth"]
+    _,_,r=_joint_reference_coordinates(inp)
+    with pytest.raises(ValueError,match="element budget"):
+        _joint_aperture_white_operands(inp,growth,r,inp.common_support&(r<20.),
+                out["grouping"],dict(mean=out["raw_mean_nMgy_pix"],
+                    formal_mean_variance=out["formal_mean_variance"]),None,None,None,1)
+
+
+def test_reviewed_scene_white_operands_survive_blocked_fit(monkeypatch):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry import spatial_inference as core
+    inp,args,_=_fixed_joint_scene_fixture(joint=True)
+    original=core.fit_conditional_joint_sky
+    def blocked(*a,**kw):
+        sky=dict(a[9]);sky["g"]=dict(sky["g"],full_target_hull=False)
+        return original(*a[:9],sky,*a[10:],**kw)
+    monkeypatch.setattr(core,"fit_conditional_joint_sky",blocked)
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                                             aperture_white_operands=True))
+    assert out["status"]=="BLOCKED_EXTERNAL_SKY_SUPPORT"
+    assert out["aperture_white_operands"]["joint_white_psd_verified"]
+    assert not out["aperture_white_operands"]["fitted_parameter_response_available"]
+    assert out["conditional_covariance"] is None
