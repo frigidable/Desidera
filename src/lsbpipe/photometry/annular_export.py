@@ -164,8 +164,148 @@ def export_annular_diagnostic(path, records, covariance, fit, *, render=False,
             raise IOError("Diagnostic archive failed CRC verification")
     return manifest
 
+
+def _reviewed_scene_spatial_audit(inputs,result,array):
+    """Signed native residual audit, not a new fit or independent validation.
+
+    All target pixels are training pixels. Tiles are visualization sums
+    on the native crop, with explicit counts (not interpolated images).
+    Sector measurements use the fixed reviewed reference ellipse even
+    for free geometry. No calibrated residual significance is claimed.
+    """
+    from scipy.signal import fftconvolve
+    from scipy.spatial import ConvexHull,QhullError
+    from .native_workflow import _joint_reference_coordinates,_joint_compact_template
+    from .radial_models import sersic_intensity
+    from .spatial_inference import native_hybrid_group_means
+    if result["status"]!=STATUS:
+        return dict(status="BLOCKED_SCENE_FIT",science_adopted=False,independent_validation=False)
+    fit=result["fit"];recipe=result["recipe"];bands=inputs.band_order
+    if recipe.get("joint_sky") is None or recipe["geometry_mode"]!="SHARED_FREE":
+        raise ValueError("Spatial audit currently requires shared-free joint sky")
+    if recipe["profile_outer"]:
+        raise ValueError("Spatial audit requires unprofiled signed residuals")
+    east,north,radius=_joint_reference_coordinates(inputs)
+    support=inputs.common_support
+    groups=result["grouping"];counts=groups["counts"]
+    step=recipe["radial_step_arcsec"]
+    node=np.asarray(fit["geometry_node"],float)
+    x=east-node[0];y=north-node[1];pa=np.deg2rad(node[3])
+    r=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/node[2])
+    nodes=np.arange(int(np.ceil(r.max()/step))+2)*step
+    kernels={b:p.kernel for b,p in zip(bands,inputs.psfs)}
+    compact_spec=recipe["compact_hypothesis"]
+    compact=None if compact_spec["mode"]=="GALAXY_ONLY" else compact_spec
+    templates,_,_=_joint_compact_template(inputs,compact,kernels)
+    coeff=np.asarray(fit["sky_coefficients_nMgy_pix"])
+    maps={key:{} for key in ("raw","galaxy","compact","sky","residual")}
+    for j,b in enumerate(bands):
+        maps["raw"][b]=inputs.frames[j].image_nMgy
+        maps["galaxy"][b]=fftconvolve(np.interp(r,nodes,sersic_intensity(nodes,*fit["parameters"][j])),
+                                      kernels[b],mode="same")
+        maps["compact"][b]=np.zeros_like(r) if templates is None else templates[b]*fit["compact_flux_nMgy"][j]
+        maps["sky"][b]=np.full_like(r,coeff[j,0])
+        if coeff.shape[1]==3:
+            maps["sky"][b]+=coeff[j,1]*east/100.+coeff[j,2]*north/100.
+        maps["residual"][b]=maps["raw"][b]-maps["galaxy"][b]-maps["compact"][b]-maps["sky"][b]
+    # Verify reconstructed pixel predictions against the actual fitted
+    # group predictions; a visualization must not silently change the model.
+    for key in maps:
+        got=native_hybrid_group_means(groups,maps[key],band_order=bands,grid_id=inputs.grid_id)["mean"]
+        expected=result["raw_mean_nMgy_pix"] if key=="raw" else fit["target_"+key+"_mean_nMgy_pix"]
+        np.testing.assert_allclose(got,expected,rtol=1e-10,atol=1e-12)
+    g=inputs.reference_geometry;pa=np.deg2rad(g.pa_deg)
+    x=east-g.east_arcsec;y=north-g.north_arcsec
+    major=x*np.sin(pa)+y*np.cos(pa);minor=(x*np.cos(pa)-y*np.sin(pa))/g.q
+    angle=np.mod(np.arctan2(minor,major),2*np.pi)
+    sector=np.minimum((angle*8/(2*np.pi)).astype(int),7)
+    edges=np.asarray(result["aperture_growth"]["edges_arcsec"])
+    nr=len(edges)-1
+    ring=np.searchsorted(edges,radius,side="right")-1
+    keep=support&(radius<edges[-1])
+    ix=8*ring[keep]+sector[keep]
+    n=np.bincount(ix,minlength=8*nr).reshape(nr,8)
+    array("spatial_sector_pixel_counts",n)
+    sector_rows={}
+    for key in maps:
+        v=np.stack([np.bincount(ix,weights=maps[key][b][keep],minlength=8*nr).reshape(nr,8)
+                    for b in bands],axis=-1)
+        array("spatial_sector_"+key+"_nMgy",v)
+        sector_rows[key]=v
+    np.testing.assert_allclose(sector_rows["residual"],
+        sector_rows["raw"]-sector_rows["galaxy"]-sector_rows["compact"]-sector_rows["sky"],
+        rtol=1e-10,atol=1e-9)
+    if result["aperture_total"] is not None and result["aperture_total"]["status"]==STATUS:
+        t=result["aperture_total"]
+        want=t["observed_diffuse_cumulative_nMgy"]-t["model_observed_support_cumulative_nMgy"]
+        np.testing.assert_allclose(np.cumsum(sector_rows["residual"].sum(axis=1),axis=0),want,rtol=1e-10,atol=1e-9)
+    # Native 8x8 tile maps, signed sums rather than smoothed residuals.
+    # Zero-count cells carry zero flux and are explicitly invalid for means.
+    tile=8;ny,nx=support.shape;ty=(ny+tile-1)//tile;tx=(nx+tile-1)//tile
+    yy,xx=np.nonzero(support)
+    idx=(yy//tile)*tx+xx//tile
+    array("spatial_tile_pixel_counts",np.bincount(idx,minlength=ty*tx).reshape(ty,tx))
+    for key in maps:
+        v=np.stack([np.bincount(idx,weights=maps[key][b][support],minlength=ty*tx).reshape(ty,tx)
+                    for b in bands],axis=-1)
+        array("spatial_tile_"+key+"_nMgy",v)
+        expected=(result["observed_raw_support_nMgy"] if key=="raw" else fit[
+                    {"galaxy":"galaxy_support_nMgy","compact":"compact_support_nMgy",
+                     "sky":"sky_support_nMgy","residual":"residual_signed_nMgy"}[key]])
+        np.testing.assert_allclose(v.sum(axis=(0,1)),expected,rtol=1e-10,atol=1e-9)
+    external=result["external_sky_operands"];qa={}
+    target=np.column_stack((east[support],north[support]))
+    omit=recipe["joint_sky"]["omit_quadrant"]
+    for j,b in enumerate(bands):
+        op=external[b];ext=fit["external"][b]
+        data=np.asarray(op["data"]);quad=np.asarray(op["quadrant"]);E=np.asarray(op["design"])
+        train=np.ones(len(data),bool) if omit is None else quad!=omit
+        np.testing.assert_array_equal(ext["training_indices"],np.flatnonzero(train))
+        np.testing.assert_array_equal(ext["test_indices"],np.flatnonzero(~train))
+        residual=data-ext["galaxy_mean_nMgy_pix"]-ext["sky_mean_nMgy_pix"]
+        np.testing.assert_allclose(residual,ext["residual_nMgy_pix"],rtol=1e-10,atol=1e-12)
+        sig=np.sqrt(op["variance"]+recipe["coherent_floor_nMgy_pix"][j]**2)
+        for key,value in (("observed",data),("galaxy",ext["galaxy_mean_nMgy_pix"]),
+             ("sky",ext["sky_mean_nMgy_pix"]),("residual",residual),("formal_variance",op["variance"]),
+             ("conditional_scale",sig),("quadrant",quad),("design",E),("training",train)):
+            array("spatial_external_"+b+"_"+key,value)
+        # Report fold hull separately. Do not change the frozen full-hull
+        # fit gate, or pretend extrapolated folds are interpolation tests.
+        try:
+            hull=ConvexHull(E[train,1:]*100.)
+            outside=np.zeros(len(target),bool)
+            for eq in hull.equations:outside|=target@eq[:2]+eq[2]>1e-9
+            outside_fraction=float(outside.mean())
+        except QhullError:
+            outside_fraction=None
+        test=~train
+        qa[b]=dict(n_train=int(train.sum()),n_test=int(test.sum()),
+            train_hull_target_outside_fraction=outside_fraction,
+            train_hull_contains_target=outside_fraction==0.,
+            test_signed_mean_nMgy_pix=float(residual[test].mean()) if test.any() else None,
+            test_mae_nMgy_pix=float(np.abs(residual[test]).mean()) if test.any() else None,
+            test_conditional_standardized_rms=float(np.sqrt(np.mean((residual[test]/sig[test])**2))) if test.any() else None,
+            test_formal_white_standardized_rms=float(np.sqrt(np.mean(residual[test]**2/op["variance"][test]))) if test.any() else None)
+        score=result["score_response"];white=result["aperture_white_operands"]
+        if score is not None and score["status"]=="CONDITIONAL_SCORE_RESPONSE":
+            lo,hi=white["external_column_slices"][b]
+            np.testing.assert_array_equal(white["training_eligible_rows"][lo:hi],train)
+            np.testing.assert_array_equal(score["influence"][:,lo:hi][:,test],0.)
+    return dict(status=STATUS,science_adopted=False,independent_validation=False,
+                covariance_calibrated=False,all_target_pixels_training=True,
+                sky_holdout_is_prediction_only=True,sky_omit_quadrant=omit,
+                sky_fold_hull_is_diagnostic_not_fit_gate=True,external=qa,
+                target_geometry="FIXED_REVIEWED_REFERENCE",
+                ring_edges_arcsec=edges.tolist(),sector_edges_deg=list(range(0,361,45)),
+                sector_angle_definition="atan2(minor/q,major) in fixed reference ellipse",
+                tile_size_native_pixels=tile,tile_shape=[ty,tx],native_crop_shape=[ny,nx],
+                tile_flux_kind="SIGNED_SUM_ON_OBSERVED_SUPPORT",zero_count_tiles_invalid_for_means=True,
+                wcs_header=inputs.frames[0].wcs.to_header().tostring(sep="\\n",endcard=False,padding=False),
+                band_order=list(bands))
+
+
 def build_reviewed_scene_diagnostic(inputs, result, *, expected_review_sha256,
-                                    expected_recipe_sha256):
+                                    expected_recipe_sha256,spatial_audit=False):
     """Compact portable result of ONE reviewed native scene diagnostic.
 
     Input and recipe digests are caller-retained identities, not signed
@@ -180,6 +320,8 @@ def build_reviewed_scene_diagnostic(inputs, result, *, expected_review_sha256,
     if not isinstance(inputs,ReviewedJointSceneInputs) or not isinstance(result,Mapping):
         raise ValueError("Reviewed scene inputs and result required")
     inputs.require_review(expected_review_sha256)
+    if type(spatial_audit) is not bool:
+        raise ValueError("Explicit Boolean spatial audit flag required")
     evidence=inputs.evidence()
     recipe=result["recipe"]
     if (result["input_evidence"]!=evidence
@@ -399,6 +541,10 @@ def build_reviewed_scene_diagnostic(inputs, result, *, expected_review_sha256,
                 entry.update(g_conditional_white_sigma_nMgy=float(sigma_by_curve[key][i,0]),
                              r_conditional_white_sigma_nMgy=float(sigma_by_curve[key][i,1]))
             rows.append(entry)
+    if spatial_audit:
+        if result["aperture_growth"] is None:
+            raise ValueError("Spatial audit requires explicit aperture edges")
+        summary["spatial_audit"]=_reviewed_scene_spatial_audit(inputs,result,array)
     # Canonical detached JSON snapshots; nonfinite optimizer diagnostics
     # become null, never invented zero. Numeric science arrays are finite.
     summary=_jsonable(summary)
@@ -409,11 +555,11 @@ def build_reviewed_scene_diagnostic(inputs, result, *, expected_review_sha256,
 
 
 def export_reviewed_scene_diagnostic(path,inputs,result,*,expected_review_sha256,
-                                     expected_recipe_sha256):
+                                     expected_recipe_sha256,spatial_audit=False):
     """Write one NEW diagnostic ZIP; no replacement or extra directories."""
     product=build_reviewed_scene_diagnostic(inputs,result,
               expected_review_sha256=expected_review_sha256,
-              expected_recipe_sha256=expected_recipe_sha256)
+              expected_recipe_sha256=expected_recipe_sha256,spatial_audit=spatial_audit)
     summary=product["summary"]
     contents={"result.json":json.dumps(summary,indent=2,allow_nan=False).encode("utf-8")}
     rows=product["rows"]

@@ -1357,3 +1357,43 @@ def test_reviewed_multibrick_sky_vetoes(case):
     with pytest.raises(WorkflowBlocked) as err:
         run_reviewed_fixed_scene(inp,**args)
     assert err.value.stage==("SKY_LINEAGE" if case=="fixed" else "EXTERNAL_SKY")
+
+@pytest.mark.parametrize("omit",[None,3])
+def test_reviewed_multibrick_spatial_audit(omit):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.annular_export import build_reviewed_scene_diagnostic
+    inp,args,_=_fixed_joint_scene_fixture("POINT",joint=True,reference=(0.,0.,.78,22.))
+    pieces=_multibrick_sky_fixture(inp)
+    args.update(geometry_mode="SHARED_FREE",external_sky_pieces=pieces,
+                expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces),
+                aperture_edges_arcsec=[0.,5.,10.,20.],model_aperture_correction=True,
+                aperture_white_operands=True,score_response=True,photometric_white_covariance=True)
+    args["joint_sky"]["omit_quadrant"]=omit
+    out=run_reviewed_fixed_scene(inp,**args)
+    p=build_reviewed_scene_diagnostic(inp,out,expected_review_sha256=inp.review_sha256,
+                       expected_recipe_sha256=out["recipe_sha256"],spatial_audit=True)
+    audit=p["summary"]["spatial_audit"];a=p["arrays"]
+    assert audit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    assert audit["sky_omit_quadrant"]==omit
+    assert audit["all_target_pixels_training"] and not audit["independent_validation"]
+    assert a["spatial_tile_pixel_counts"].sum()==inp.common_support.sum()
+    np.testing.assert_allclose(a["spatial_tile_residual_nMgy"].sum(axis=(0,1)),
+                         out["fit"]["residual_signed_nMgy"],atol=1e-9)
+    np.testing.assert_allclose(a["spatial_sector_residual_nMgy"].sum(axis=1),
+                np.diff(np.vstack([np.zeros(2),out["aperture_total"]["observed_diffuse_cumulative_nMgy"]-
+                     out["aperture_total"]["model_observed_support_cumulative_nMgy"]]),axis=0),atol=1e-9)
+    for b in inp.band_order:
+        train=a["spatial_external_"+b+"_training"]
+        assert np.array_equal(train,np.ones_like(train) if omit is None else a["spatial_external_"+b+"_quadrant"]!=omit)
+        assert audit["external"][b]["n_test"]==int((~train).sum())
+        if omit is not None:assert audit["external"][b]["n_test"]>0
+
+
+def test_spatial_audit_requires_explicit_apertures():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.annular_export import build_reviewed_scene_diagnostic
+    inp,args,_=_fixed_joint_scene_fixture()
+    out=run_reviewed_fixed_scene(inp,**args)
+    with pytest.raises(ValueError,match="requires explicit aperture edges"):
+        build_reviewed_scene_diagnostic(inp,out,expected_review_sha256=inp.review_sha256,
+                           expected_recipe_sha256=out["recipe_sha256"],spatial_audit=True)

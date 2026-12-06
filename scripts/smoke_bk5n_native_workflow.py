@@ -212,7 +212,11 @@ def main():
     p.add_argument("--directory",type=Path,required=True)
     p.add_argument("--preflight-only",action="store_true")
     p.add_argument("--joint-sky",choices=("constant","plane"),help="14g.6b joint two-brick sky and shared-free geometry")
+    p.add_argument("--omit-quadrant",type=int,choices=range(4),help="Exclude one external sky quadrant from fitting")
+    p.add_argument("--spatial-audit",action="store_true",help="Export signed native tile/sector and external prediction diagnostics")
     a=p.parse_args()
+    if (a.omit_quadrant is not None or a.spatial_audit) and not a.joint_sky:
+        p.error("Holdout and spatial audit require --joint-sky")
     root=a.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parents[1]
     def git(*args):
@@ -349,7 +353,7 @@ def main():
         baseline,base_summary,base_arrays=load_fixed_smoke(root,inp)
         pieces,sky_metadata,coordinate_pixels=prepare_sky_pieces(root,sc,entries,digests,inp,kernels)
         recipe.update(sky_corrections=None,geometry_mode="SHARED_FREE",
-            joint_sky=dict(degree=a.joint_sky,tile_size=64,omit_quadrant=None),
+            joint_sky=dict(degree=a.joint_sky,tile_size=64,omit_quadrant=a.omit_quadrant),
             external_sky_pieces=pieces,expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces),
             max_work_pixels=JOINT_MAX_PIXELS,max_response_elements=JOINT_MAX_ENTRIES)
         print(tag+"_SKY_PREFLIGHT",json.dumps(dict(pieces=sky_metadata,coordinate_pixels=coordinate_pixels,
@@ -374,11 +378,16 @@ def main():
         raise ValueError("Checkout changed")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     label=f"14g6b-{a.joint_sky}" if a.joint_sky else "14g6a"
+    if a.spatial_audit or a.omit_quadrant is not None:
+        tag="BK5N_14G6C"
+        label=f"14g6c-{a.joint_sky}-"+("full" if a.omit_quadrant is None else f"omit{a.omit_quadrant}")
     dest=root/f"bk5n-{label}-native-workflow-{stamp}.zip"
     manifest=export_reviewed_scene_diagnostic(dest,inp,out,expected_review_sha256=inp.review_sha256,
-                                               expected_recipe_sha256=out["recipe_sha256"])
+                                               expected_recipe_sha256=out["recipe_sha256"],spatial_audit=a.spatial_audit)
     with zipfile.ZipFile(dest) as z:
         summary=json.loads(z.read("result.json"))
+    if a.spatial_audit:
+        print(tag+"_SPATIAL_AUDIT",json.dumps(summary["spatial_audit"],allow_nan=False),flush=True)
     if comparison is not None:
         print(tag+"_COMPARISON",json.dumps(comparison,allow_nan=False),flush=True)
     print(tag+"_RESULT",json.dumps(dict(archive=str(dest),sha256=file_sha(dest),
