@@ -836,8 +836,9 @@ def fit_conditional_fixed_scene(data,sigma,response,nodes,template,start,counts,
 
 
 def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,core,X,sky,noise,degree,profile,*,
-                              band_order,grid_id,axis_ratio,pixel_area_arcsec2,omit=None):
-    """Fixed-geometry SKY-07a joint target and external sky fit.
+                              band_order,grid_id,axis_ratio,pixel_area_arcsec2,omit=None,
+                              geometry_operators=None,reference_node=None,geometry_start=None):
+    """SKY-07a fixed or GEOM-08c shared-free geometry joint sky fit.
 
     Target arrays follow fit_conditional_fixed_scene. X and each external
     design are ordered [1,east/100 arcsec,north/100 arcsec] in one reviewed
@@ -848,11 +849,24 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
     quadrant labels and full target hull. The historical support gate uses
     the FULL hull even when a quadrant is omitted; no fold-specific hull
     or independent-data claim is made. Excluded rows are prediction-only.
-    No free geometry, alternative sky design, calibration or adoption.
+    Optional geometry_operators maps ordered bands to target sparse native
+    adjoints; each external band supplies geometry_operators in the exact
+    order of its concatenated rows (separate reviewed native grids allowed).
+    All coordinates must be in the same tangent plane. In free mode the
+    fixed radial response/nodes are unused; reference_node is (east,north,q,PA).
+    Preserve original two geometry starts, bounds and solver scale. An
+    optional geometry_start is admitted only for full fits; holdout starts
+    must not import a full-data free geometry. Caller verifies provenance
+    of the diffuse starts, masks, support order and compact-tail exclusion.
+    No alternative loss, sky design, calibration or adoption.
     """
     from scipy.special import gammaincinv,gammaln
-    data,sigma,response,nodes,start,X,noise=map(lambda a:np.asarray(a,float),
-                                               (data,sigma,response,nodes,start,X,noise))
+    data,sigma,start,X,noise=map(lambda a:np.asarray(a,float),(data,sigma,start,X,noise))
+    free=geometry_operators is not None
+    if not free:
+        response,nodes=map(lambda a:np.asarray(a,float),(response,nodes))
+        if reference_node is not None or geometry_start is not None:
+            raise ValueError("Geometry starts require free geometry operators")
     counts,core,profile=map(np.asarray,(counts,core,profile))
     bands=tuple(band_order)
     q,area=float(axis_ratio),float(pixel_area_arcsec2)
@@ -860,21 +874,36 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
             or any(not isinstance(b,str) or not b.strip() for b in bands)
             or not isinstance(grid_id,str) or not grid_id.strip()
             or data.ndim!=2 or data.shape[1]!=2 or len(data)<4
-            or sigma.shape!=data.shape or nodes.ndim!=1 or len(nodes)<2
-            or response.shape!=(2,len(data),len(nodes))
+            or sigma.shape!=data.shape
             or counts.shape!=(len(data),) or counts.dtype.kind not in "iu" or np.any(counts<=0)
             or core.shape!=(len(data),) or core.dtype.kind!="b"
             or profile.shape!=(len(data),) or profile.dtype.kind!="b" or np.any(profile&core)
             or start.shape!=(2,3) or X.shape!=(len(data),3) or noise.shape!=(2,)
-            or not all(np.isfinite(v).all() for v in (data,sigma,response,nodes,start,X,noise))
-            or np.any(sigma<=0) or np.any(noise<0) or nodes[0]<0 or np.any(np.diff(nodes)<=0)
-            or np.any(response<0) or not np.allclose(response.sum(axis=2),1.,rtol=1e-10,atol=1e-10)
+            or not all(np.isfinite(v).all() for v in (data,sigma,start,X,noise))
+            or np.any(sigma<=0) or np.any(noise<0)
             or np.any(start<=[.0001,5.,.35]) or np.any(start>=[2.,120.,4.])
             or not np.isfinite(q) or not 0<q<=1 or not np.isfinite(area) or area<=0
             or not np.array_equal(X[:,0],np.ones(len(data)))
             or not isinstance(sky,Mapping) or set(sky)!=set(bands)
             or (omit is not None and (isinstance(omit,(bool,np.bool_)) or
                  not isinstance(omit,(int,np.integer)) or omit not in (0,1,2,3)))):
+        raise ValueError("Invalid aligned joint sky operands")
+    if free:
+        node=np.asarray(reference_node,float)
+        if (node.shape!=(4,) or not np.isfinite(node).all() or not .25<node[2]<.95
+                or node[2]!=q or not isinstance(geometry_operators,Mapping)
+                or set(geometry_operators)!=set(bands)):
+            raise ValueError("Invalid joint geometry operators or reference node")
+        ops=[_geometry_adjoint_operands(geometry_operators[b],grid_id,counts) for b in bands]
+        if geometry_start is not None:
+            gn=np.asarray(geometry_start,float)
+            if (omit is not None or gn.shape!=(4,) or not np.isfinite(gn).all()
+                    or not .25<=gn[2]<=.95):
+                raise ValueError("Invalid joint geometry start; holdout uses fixed perturbation")
+    elif (nodes.ndim!=1 or len(nodes)<2 or response.shape!=(2,len(data),len(nodes))
+            or not np.isfinite(nodes).all() or not np.isfinite(response).all()
+            or nodes[0]<0 or np.any(np.diff(nodes)<=0) or np.any(response<0)
+            or not np.allclose(response.sum(axis=2),1.,rtol=1e-10,atol=1e-10)):
         raise ValueError("Invalid aligned joint sky operands")
     if template is not None:
         template=np.asarray(template,float)
@@ -884,22 +913,36 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
     external={}
     for b in bands:
         raw=sky[b]
-        if not isinstance(raw,Mapping) or not {"data","variance","design","quadrant","nodes",
-                                               "response","full_target_hull"}<=set(raw):
+        required={"data","variance","design","quadrant","full_target_hull"}
+        required.update(("geometry_operators",) if free else ("nodes","response"))
+        if not isinstance(raw,Mapping) or not required<=set(raw):
             raise ValueError("Missing external sky operands")
-        t={key:np.asarray(raw[key],float) for key in ("data","variance","design","nodes","response")}
+        t={key:np.asarray(raw[key],float) for key in ("data","variance","design")}
         t["quadrant"]=np.asarray(raw["quadrant"])
         t["full_target_hull"]=raw["full_target_hull"]
-        y,v,E,x,R,quad=(t[key] for key in ("data","variance","design","nodes","response","quadrant"))
+        y,v,E,quad=(t[key] for key in ("data","variance","design","quadrant"))
         if (y.ndim!=1 or v.shape!=y.shape or E.shape!=(len(y),3)
-                or x.ndim!=1 or len(x)<2 or R.shape!=(len(y),len(x))
                 or quad.shape!=y.shape or quad.dtype.kind not in "iu"
                 or np.any((quad<0)|(quad>3)) or not isinstance(t["full_target_hull"],(bool,np.bool_))
-                or not all(np.isfinite(a).all() for a in (y,v,E,x,R))
-                or np.any(v<=0) or x[0]<0 or np.any(np.diff(x)<=0)
-                or np.any(R<0) or not np.allclose(R.sum(axis=1),1.,rtol=1e-10,atol=1e-10)
-                or not np.array_equal(E[:,0],np.ones(len(y)))):
+                or not all(np.isfinite(a).all() for a in (y,v,E))
+                or np.any(v<=0) or not np.array_equal(E[:,0],np.ones(len(y)))):
             raise ValueError("Invalid external sky operands")
+        if free:
+            extops=raw["geometry_operators"]
+            if not isinstance(extops,(list,tuple)) or not extops or any(not isinstance(op,Mapping) for op in extops):
+                raise ValueError("Invalid external geometry operators")
+            extops=[_geometry_adjoint_operands(op,op.get("grid_id")) for op in extops]
+            if sum(op[0].shape[0] for op in extops)!=len(y):
+                raise ValueError("External geometry row census mismatch")
+            t["geometry_operators"]=extops
+        else:
+            x,R=map(lambda a:np.asarray(a,float),(raw["nodes"],raw["response"]))
+            if (x.ndim!=1 or len(x)<2 or R.shape!=(len(y),len(x))
+                    or not np.isfinite(x).all() or not np.isfinite(R).all()
+                    or x[0]<0 or np.any(np.diff(x)<=0) or np.any(R<0)
+                    or not np.allclose(R.sum(axis=1),1.,rtol=1e-10,atol=1e-10)):
+                raise ValueError("Invalid external sky operands")
+            t.update(nodes=x,response=R)
         external[b]=t
     sky=external
     def total(i0,re,n,q,area):
@@ -914,6 +957,8 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
                   covariance_calibrated=False,independent_validation=False,
                   conditional_covariance=None,galaxy_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
                   compact_flux_kind="FINITE_COMPONENT_FLUX" if template is not None else "NO_COMPACT_COMPONENT")
+    if free:
+        metadata["geometry_adopted"]=False
     k=1 if degree=="constant" else 3
     if degree not in ("constant","plane"):
         raise ValueError("Invalid sky model")
@@ -935,22 +980,33 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
     ncomp=2 if has else 0
     base=6+ncomp
     end=base+2*k
-    lo=np.r_[np.log([.0001,5.,.35]*2),[0.]*ncomp,[-np.inf]*(2*k)]
-    hi=np.r_[np.log([2.,120.,4.]*2),[100.]*ncomp,[np.inf]*(2*k)]
+    lo=np.r_[np.log([.0001,5.,.35]*2),[0.]*ncomp,[-np.inf]*(2*k),
+             [-15.,-15.,.25,-90.] if free else []]
+    hi=np.r_[np.log([2.,120.,4.]*2),[100.]*ncomp,[np.inf]*(2*k),
+             [15.,15.,.95,90.] if free else []]
+    def geometry(z):
+        return np.array([node[0]+z[end],node[1]+z[end+1],z[end+2],node[3]+z[end+3]])
     coeff=np.zeros((2,k))
     for j,(t,m,sig) in enumerate(training):
         coeff[j]=np.linalg.lstsq(t["design"][m,:k],t["data"][m],rcond=None)[0]/units[j]
     def parts(z):
         p=np.exp(z[:6].reshape(2,3))
         c=z[base:end].reshape(2,k)*units[:,None]
-        gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
+        if free:
+            gn=geometry(z)
+            gal=np.column_stack([_variable_geometry_prediction(ops[j],p[j],gn) for j in range(2)])
+        else:
+            gal=np.column_stack([response[j]@sersic_intensity(nodes,*p[j]) for j in range(2)])
         comp=template*z[6:base] if has else np.zeros_like(gal)
         bg=X@c.T
         res=data-gal-comp-bg
         nuisance=np.zeros_like(res);nuisance[profile]=np.maximum(res[profile],0.)
         ext=[]
         for j,(t,m,sig) in enumerate(training):
-            g=t["response"]@sersic_intensity(t["nodes"],*p[j])
+            if free:
+                g=np.concatenate([_variable_geometry_prediction(op,p[j],gn) for op in t["geometry_operators"]])
+            else:
+                g=t["response"]@sersic_intensity(t["nodes"],*p[j])
             b=t["design"][:,:k]@c[j]
             ext.append((g,b,t["data"]-g-b))
         return p,c,gal,comp,bg,nuisance,res-nuisance,ext
@@ -961,10 +1017,23 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
             v.append(transformed(-r[m],sig[m],2*sig[m]))
         return np.concatenate(v)
     trials=[]
-    for a0 in ((.1,5.,20.) if has else (0.,)):
-        z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel()]
-        trials.append(least_squares(objective,z0,bounds=(lo,hi),max_nfev=300,
-                                    ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    if free:
+        g0=np.array([0.,0.,node[2],0.])
+        if geometry_start is None:
+            g1=np.array([3.,-3.,max(.3,node[2]-.07),12.])
+        else:
+            gn=np.asarray(geometry_start,float)
+            g1=np.array([gn[0]-node[0],gn[1]-node[1],gn[2],(gn[3]-node[3]+90)%180-90])
+        for a0,shift in ((5.,g0),(5.,g1)):
+            z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel(),shift]
+            z0=np.minimum(np.maximum(z0,lo+1e-8),hi-1e-8)
+            trials.append(least_squares(objective,z0,bounds=(lo,hi),x_scale="jac",max_nfev=300,
+                                        ftol=1e-8,xtol=1e-8,gtol=1e-8))
+    else:
+        for a0 in ((.1,5.,20.) if has else (0.,)):
+            z0=np.r_[np.log(start).ravel(),[a0]*ncomp,coeff.ravel()]
+            trials.append(least_squares(objective,z0,bounds=(lo,hi),max_nfev=300,
+                                        ftol=1e-8,xtol=1e-8,gtol=1e-8))
     f=min(trials,key=lambda v:v.cost)
     p,c,gal,comp,bg,nuisance,res,ext=parts(f.x)
     norm=np.linalg.norm(f.jac,axis=0)
@@ -972,8 +1041,10 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
     singular=np.linalg.svd(J,compute_uv=False)
     rank=int(np.linalg.matrix_rank(J))
     boundary=bool(np.any(f.active_mask[:6]) or np.any(np.minimum(f.x[:6]-lo[:6],hi[:6]-f.x[:6])<1e-5) or
-                  (has and np.any(100-f.x[6:base]<1e-5)))
-    flux=np.array([total(*v,q,area) for v in p])
+                  (has and np.any(100-f.x[6:base]<1e-5)) or
+                  (free and np.any((np.minimum(f.x[end:]-lo[end:],hi[end:]-f.x[end:])<1e-5)|(f.active_mask[end:]!=0))))
+    gn=geometry(f.x) if free else None
+    flux=np.array([total(*v,gn[2] if free else q,area) for v in p])
     obs=counts@data
     sums=[counts@v for v in (gal,comp,bg,nuisance,res)]
     np.testing.assert_allclose(sum(sums),obs,rtol=1e-10,atol=1e-9)
@@ -999,6 +1070,11 @@ def fit_conditional_joint_sky(data,sigma,response,nodes,template,start,counts,co
                 sky_support_nMgy=sums[2],nuisance_support_nMgy=sums[3],residual_signed_nMgy=sums[4],
                 target_sky_mean_nMgy_pix=bg,target_galaxy_mean_nMgy_pix=gal,target_compact_mean_nMgy_pix=comp,
                 target_nuisance_mean_nMgy_pix=nuisance,target_residual_nMgy_pix=res,external=ext_rows)
+    if free:
+        result.update(geometry_node=gn,
+                      geometry_delta=[gn[0]-node[0],gn[1]-node[1],gn[2]-node[2],(gn[3]-node[3]+90)%180-90],
+                      all_start_success=[bool(v.success) for v in trials],nfev=f.nfev,
+                      active_or_near_bounds=(np.minimum(f.x-lo,hi-f.x)<1e-5)|(f.active_mask!=0))
     result.update(metadata)
     return result
 
