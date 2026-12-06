@@ -1089,3 +1089,91 @@ def test_reviewed_free_scene_score_blocks_geometry_bound():
             np.asarray(args["coherent_floor_nMgy_pix"]),out["recipe"]["joint_sky"],
             out["corrected_mean_nMgy_pix"],10000000,geometry_operators=out["geometry_operators"])
     assert got["status"]=="BLOCKED_PARAMETER_BOUND" and "influence" not in got
+
+@pytest.mark.parametrize("mode",["fixed","joint_point","free_holdout"])
+def test_reviewed_scene_photometric_white_covariance(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,_joint_reference_coordinates
+    has=mode=="joint_point";free=mode=="free_holdout"
+    inp,args,_=_fixed_joint_scene_fixture("POINT" if has else None,joint=mode!="fixed",
+                                            reference=(0.,0.,.78,22.) if free else None)
+    if free:
+        args["geometry_mode"]="SHARED_FREE"
+        args["joint_sky"]["omit_quadrant"]=3
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                 model_aperture_correction=True,aperture_white_operands=True,score_response=True,
+                 photometric_white_covariance=True))
+    p=out["photometric_white_covariance"];w=out["aperture_white_operands"];a=out["score_response"]
+    assert p["status"]=="DIAGNOSTIC_NOT_ADOPTED",p
+    assert not p["covariance_calibrated"] and not p["correlated_noise_included"]
+    assert out["conditional_covariance"] is None
+    A=a["influence"];B=p["correction_parameter_response"];D=p["raw_direct_response"]
+    # Independent native-pixel noise oracle: derive each pixel's direct
+    # and fitted-parameter influence; do not use W or v for this check.
+    e,n,r=_joint_reference_coordinates(inp)
+    group=out["grouping"];labels=group["groups"];counts=group["counts"]
+    cov=np.zeros_like(p["joint_flux_parameter_covariance"])
+    edges=out["aperture_growth"]["edges_arcsec"]
+    for j,b in enumerate(inp.band_order):
+        sel=labels>=0
+        ids=labels[sel]
+        L=np.zeros((len(edges[1:])*2,len(ids)))
+        for i,limit in enumerate(edges[1:]):L[2*i+j]=r[sel]<limit
+        U=A[:,2*ids+j]/counts[ids]
+        R=np.vstack((D@L-B@U,U))
+        cov+=(R*(1./inp.frames[j].invvar_nMgy2[sel]))@R.T
+        if mode!="fixed":
+            ext=out["external_sky_qa"][b]["grouping"]
+            lab=ext["groups"];sel=lab>=0;ids=lab[sel]
+            lo,hi=w["external_column_slices"][b]
+            assert hi-lo==len(ext["counts"])
+            U=A[:,lo+ids]/ext["counts"][ids]
+            R=np.vstack((-B@U,U))
+            cov+=(R*(1./inp.frames[j].invvar_nMgy2[sel]))@R.T
+    np.testing.assert_allclose(p["joint_flux_parameter_covariance"],cov,rtol=1e-7,atol=1e-12)
+    L=p["magnitude_color_jacobian"]
+    np.testing.assert_allclose(p["magnitude_color_covariance"],L@p["flux_covariance_nMgy2"]@L.T)
+    assert np.all(np.isfinite(p["magnitude_color_sigma"]))
+    i=next(i for i,row in enumerate(p["magnitude_color_order"])
+           if row["curve"]=="conditional_hybrid_total" and row["aperture_index"]==2 and row["quantity"]=="g-r")
+    lo,hi=p["flux_curve_slices"]["conditional_hybrid_total"]
+    f=p["flux_nMgy"][lo:hi].reshape(-1,2)[2]
+    c=2.5/np.log(10.)
+    expected=np.array([-c/f[0],c/f[1]])
+    block=p["flux_covariance_nMgy2"][lo+4:lo+6,lo+4:lo+6]
+    np.testing.assert_allclose(p["magnitude_color_sigma"][i]**2,expected@block@expected)
+    assert p["relative_derivative_step_change"]<=.02
+
+
+def test_reviewed_scene_photometric_white_without_model_total():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture()
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+            aperture_white_operands=True,score_response=True,photometric_white_covariance=True))
+    p=out["photometric_white_covariance"]
+    assert p["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    assert list(p["flux_curve_slices"])==["raw_observed","sky_corrected_observed","conditional_diffuse_observed"]
+    assert p["relative_derivative_step_change"] is None
+    np.testing.assert_array_equal(p["correction_parameter_response"],0.)
+    V=out["aperture_white_operands"]["raw_white"]
+    np.testing.assert_allclose(p["flux_covariance_nMgy2"],np.tile(V,(3,3)))
+
+
+def test_reviewed_scene_photometric_white_requires_score():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture()
+    with pytest.raises(WorkflowBlocked,match="COVARIANCE_RECIPE"):
+        run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                aperture_white_operands=True,photometric_white_covariance=True))
+
+
+def test_reviewed_scene_photometric_white_blocks_unaccepted_score(monkeypatch):
+    from lsbpipe.photometry import native_workflow as wf
+    inp,args,_=_fixed_joint_scene_fixture()
+    monkeypatch.setattr(wf,"_joint_fixed_score_response",
+                       lambda *a,**kw:dict(status="BLOCKED_SCORE_HESSIAN"))
+    out=wf.run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                   aperture_white_operands=True,score_response=True,photometric_white_covariance=True))
+    p=out["photometric_white_covariance"]
+    assert p["status"]=="BLOCKED_SCORE_RESPONSE"
+    assert "flux_covariance_nMgy2" not in p
+    assert out["aperture_growth"]["raw_observed"] is not None

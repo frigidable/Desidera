@@ -1028,13 +1028,203 @@ def _joint_fixed_score_response(inputs,fit,white,radial,template,sigma,profile,
     return result
 
 
+
+def _joint_photometric_white_covariance(inputs,growth,aperture_total,white,score,
+                    radius,keep,east,north,radial,compact_images,step,free,
+                    max_response_elements):
+    """Conditional linearized white-noise propagation for one scene recipe.
+
+    All curves share one raw measured aperture vector. Pure model totals
+    have no direct raw term. Use a stacked TOTAL-10b joint propagation,
+    not independent parameter-error bars. Model correction derivatives
+    hold masks, reference apertures, PSF and compact shape/position fixed.
+    The same sampled radial model and analytic total are differentiated.
+    No correlated-noise, calibration or model-family uncertainty.
+    """
+    from scipy.signal import fftconvolve
+    from scipy.special import gammaincinv,gammaln
+    from .radial_models import sersic_intensity
+    from .uncertainty_budget import conditional_joint_aperture_parameter_covariance
+    from .native_annular_diagnostic import numeric_sha256
+    meta=dict(kind="CONDITIONAL_LINEARIZED_WHITE_PHOTOMETRY",
+              science_adopted=False,covariance_calibrated=False,
+              independent_validation=False,correlated_noise_included=False,
+              calibration_uncertainty_included=False,model_family_uncertainty_included=False,
+              fixed_support_and_psf=True,
+              white_operand_sha256=white["operand_sha256"])
+    if score["status"]!="CONDITIONAL_SCORE_RESPONSE":
+        return dict(meta,status="BLOCKED_SCORE_RESPONSE",upstream_status=score["status"])
+    if score["white_operand_sha256"]!=white["operand_sha256"]:
+        raise ValueError("Score response and white operands differ")
+    A=score["influence"]
+    if numeric_sha256(A)!=score["influence_sha256"]:
+        raise ValueError("Score influence digest differs")
+    if not np.array_equal(A[:,~white["training_eligible_rows"]],
+                          np.zeros_like(A[:,~white["training_eligible_rows"]])):
+        raise ValueError("Nonzero omitted-row influence")
+    if growth["support_sha256"]!=white["aperture_support_sha256"]:
+        raise ValueError("Photometric support and white operands differ")
+    if aperture_total is not None and aperture_total["status"]!=STATUS:
+        return dict(meta,status="BLOCKED_APERTURE_TOTAL",upstream_status=aperture_total["status"])
+    z=np.asarray(score["parameters_scaled"],float)
+    steps=np.asarray(score["requested_steps"],float)
+    bands=inputs.band_order
+    names=score["parameter_order"]
+    nr=len(growth["edges_arcsec"])-1; n=nr*2
+    has=compact_images is not None
+    units=score["sky_coefficient_units_nMgy_pix"]
+    base=6+2*has
+    end=len(z)-4 if free else len(z)
+    k=(end-base)//2
+    if (len(names)!=len(z) or A.shape!=(len(z),len(white["group_variance"]))
+            or steps.shape!=z.shape or np.any(steps<=0)
+            or k not in (0,1,3) or end!=base+2*k
+            or (units is None)!=(k==0)):
+        raise ValueError("Photometric derivative parameter order differs")
+    edges=growth["edges_arcsec"]
+    ring=np.searchsorted(edges,radius,side="right")-1
+    geom=radius<edges[-1]
+    def cumulative(im,mask):
+        return np.cumsum(np.bincount(ring[mask],weights=im[mask],minlength=nr))
+    curves=["raw_observed","sky_corrected_observed","conditional_diffuse_observed"]
+    values=[growth[key]["cumulative_flux_nMgy"].ravel() for key in curves]
+    direct=[np.eye(n)]*3
+    if aperture_total is not None:
+        curves+=["conditional_hybrid_reference_aperture","conditional_hybrid_total","pure_model_total"]
+        values += [aperture_total[key].ravel() for key in
+                    ("conditional_hybrid_reference_aperture_nMgy","conditional_hybrid_total_nMgy",
+                     "pure_model_total_nMgy")]
+        direct += [np.eye(n),np.eye(n),np.zeros((2,n))]
+    nf=sum(len(v) for v in values); ng=A.shape[1]; np_=len(z)
+    # Bound the stacked covariance and rectangular work, including the
+    # magnitude/color transform below. This is not a process-memory cap.
+    if 8*nf*ng+12*(2*nf+np_)**2>max_response_elements:
+        return dict(meta,status="BLOCKED_PHOTOMETRIC_COVARIANCE_RESOURCE")
+    D=np.vstack(direct)
+    sky_B=np.zeros((n,len(z)))
+    comp_B=np.zeros_like(sky_B)
+    if k:
+        for j in range(2):
+            for m,im in enumerate((np.ones_like(radius),east/100.,north/100.)[:k]):
+                sky_B[j::2,base+j*k+m]=cumulative(im,keep)*units[j]
+        np.testing.assert_allclose(sky_B@z,np.cumsum(growth["sky_ring_flux_nMgy"],axis=0).ravel(),
+                                   rtol=1e-10,atol=1e-9)
+    if has:
+        for j,b in enumerate(bands):
+            comp_B[j::2,6+j]=cumulative(compact_images[b],keep)
+        np.testing.assert_allclose(comp_B@z,np.cumsum(growth["compact_ring_flux_nMgy"],axis=0).ravel(),
+                                   rtol=1e-10,atol=1e-9)
+    B=[np.zeros_like(sky_B),sky_B,sky_B+comp_B]
+    derivative_change=None
+    if aperture_total is not None:
+        g=inputs.reference_geometry
+        reference=score["geometry_reference_node"]
+        area=inputs.frames[0].local_pixel_area_arcsec2
+        def model_terms(t):
+            pars=np.exp(t[:6].reshape(2,3))
+            if free:
+                gn=[reference[0]+t[end],reference[1]+t[end+1],t[end+2],reference[3]+t[end+3]]
+                x,y=east-gn[0],north-gn[1];pa=np.deg2rad(gn[3])
+                r=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/gn[2])
+                intervals=r.max()/step
+                if not np.isfinite(intervals) or intervals+2>max_response_elements:
+                    raise ValueError("Photometric derivative radial grid exceeds budget")
+                nodes=np.arange(int(np.ceil(intervals))+2,dtype=float)*step
+                q=gn[2]
+            else:
+                r=radius;nodes=radial["radial_nodes_arcsec"];q=g.q
+            valid=[];missing=[]
+            for j,psf in enumerate(inputs.psfs):
+                im=fftconvolve(np.interp(r,nodes,sersic_intensity(nodes,*pars[j])),
+                               psf.kernel,mode="same")
+                valid.append(cumulative(im,keep))
+                missing.append(cumulative(im,geom&~keep))
+            i0,re,index=pars.T
+            bn=gammaincinv(2*index,.5)
+            total=2*np.pi*q*i0/area*index*re**2*np.exp(gammaln(2*index)-2*index*np.log(bn))
+            return np.column_stack(valid).ravel(),np.column_stack(missing).ravel(),total
+        valid,missing,total=model_terms(z)
+        np.testing.assert_allclose(valid,aperture_total["model_observed_support_cumulative_nMgy"].ravel(),
+                                   rtol=1e-10,atol=1e-9)
+        np.testing.assert_allclose(missing,aperture_total["model_missing_cumulative_nMgy"].ravel(),
+                                   rtol=1e-10,atol=1e-9)
+        np.testing.assert_allclose(total,aperture_total["pure_model_total_nMgy"],rtol=1e-10,atol=1e-9)
+        def derivative(h):
+            Jv=np.zeros((n,len(z)));Jm=np.zeros_like(Jv);Jt=np.zeros((2,len(z)))
+            for i in list(range(6))+list(range(end,len(z))):
+                d=np.zeros_like(z);d[i]=h[i]
+                a=model_terms(z+d);b=model_terms(z-d)
+                for J,u,v in zip((Jv,Jm,Jt),a,b):J[:,i]=(u-v)/(2*h[i])
+            return Jv,Jm,Jt
+        a=derivative(steps);b=derivative(steps/2)
+        # Compare columns in physical flux units. Tiny derivatives are
+        # assessed against a small absolute flux-scale floor, not divided
+        # by an almost-zero derivative alone.
+        changes=[]
+        for big,small,scale in zip(a,b,(valid,missing,total)):
+            floor=max(float(np.linalg.norm(scale)),1e-12)*1e-6
+            changes.extend((np.linalg.norm(big-small,axis=0)/
+                            np.maximum(np.linalg.norm(small,axis=0),floor)).tolist())
+        derivative_change=float(max(changes))
+        if not np.isfinite(derivative_change) or derivative_change>.02:
+            return dict(meta,status="BLOCKED_PHOTOMETRIC_DERIVATIVE",
+                        relative_derivative_step_change=derivative_change)
+        Jv,Jm,Jt=b
+        B += [sky_B+comp_B-Jm,sky_B+comp_B+Jv-np.tile(Jt,(nr,1)),-Jt]
+    B=np.vstack(B)
+    V=D@white["raw_white"]@D.T
+    W=D@white["raw_group_cross_white"]
+    M=D@white["raw_group_response"]
+    p=conditional_joint_aperture_parameter_covariance(
+        V,W,white["group_variance"],A,B,M,parameter_indices=np.arange(len(z)))
+    result=p["cases"]["corrected_white"]
+    C=result["aperture_covariance"]
+    flux=np.concatenate(values)
+    # Magnitudes only for positive signed flux; colors require both bands.
+    # Preserve explicit index mapping rather than NaN-filled covariance.
+    jac=[];mag_order=[];mag_values=[];slices={};offset=0
+    c=2.5/np.log(10.)
+    for name,value in zip(curves,values):
+        slices[name]=[offset,offset+len(value)]
+        for i,row in enumerate(value.reshape(-1,2)):
+            for j,b in enumerate(bands):
+                if row[j]>0:
+                    v=np.zeros(nf);v[offset+2*i+j]=-c/row[j]
+                    jac.append(v);mag_order.append(dict(curve=name,aperture_index=None if name=="pure_model_total" else i,quantity=b+"_AB"))
+                    mag_values.append(float(22.5-2.5*np.log10(row[j])))
+            if np.all(row>0):
+                v=np.zeros(nf);v[offset+2*i]=-c/row[0];v[offset+2*i+1]=c/row[1]
+                jac.append(v);mag_order.append(dict(curve=name,aperture_index=None if name=="pure_model_total" else i,quantity="g-r"))
+                mag_values.append(float(-2.5*np.log10(row[0]/row[1])))
+        offset+=len(value)
+    L=np.asarray(jac,float).reshape(-1,nf)
+    mag_cov=L@C@L.T
+    mag_cov=(mag_cov+mag_cov.T)/2
+    return dict(meta,status=STATUS,score_influence_sha256=score["influence_sha256"],
+                parameter_order=list(names),parameters_scaled=z.copy(),
+                flux_curve_slices=slices,flux_order="CURVE_MAJOR_APERTURE_MAJOR_BAND_MINOR",
+                band_order=bands,flux_nMgy=flux,flux_covariance_nMgy2=C,
+                parameter_covariance_scaled=result["selected_parameter_covariance"],
+                flux_parameter_cross_covariance=result["flux_parameter_cross"],
+                joint_flux_parameter_covariance=result["joint_covariance"],
+                raw_direct_response=D,correction_parameter_response=B,
+                covariance_components=p["covariance_components"],
+                relative_derivative_step_change=derivative_change,
+                magnitude_color_order=mag_order,magnitude_color_values=np.asarray(mag_values),
+                magnitude_color_jacobian=L,magnitude_color_covariance=mag_cov,
+                magnitude_color_sigma=np.sqrt(np.maximum(0.,np.diag(mag_cov))),
+                magnitude_color_parameter_cross=L@result["flux_parameter_cross"],
+                fixed_explicit_sky_uncertainty_included=False,
+                uncertainty_kind="CONDITIONAL_WHITE_NOISE_NOT_CALIBRATED")
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
                              compact=None,joint_sky=None,geometry_mode="FIXED_REFERENCE",
                              aperture_edges_arcsec=None,model_aperture_correction=False,
-                             aperture_white_operands=False,score_response=False,max_work_pixels=2_000_000,max_response_elements=10_000_000):
+                             aperture_white_operands=False,score_response=False,photometric_white_covariance=False,max_work_pixels=2_000_000,max_response_elements=10_000_000):
     """14g.2a-d: reviewed scene, explicit or joint sky, optional compact source.
 
     SHARED_FREE requires joint_sky and the historical .25 arcsec model
@@ -1050,7 +1240,9 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     and group offset response to the same reviewed support and row order.
     It does not propagate fitted parameters or calibrate errors.
     score_response explicitly requests robust-score influence;
-    requires white operands, no fitted covariance or calibrated errors.
+    requires white operands. photometric_white_covariance explicitly
+    requests conditional linearized white covariance of fluxes and fitted
+    parameters, not calibrated errors.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
@@ -1081,6 +1273,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
         raise WorkflowBlocked("COVARIANCE_RECIPE","Explicit Boolean white operands require aperture edges")
     if type(score_response) is not bool or (score_response and not aperture_white_operands):
         raise WorkflowBlocked("COVARIANCE_RECIPE","Explicit score response requires white operands")
+    if type(photometric_white_covariance) is not bool or (photometric_white_covariance and not score_response):
+        raise WorkflowBlocked("COVARIANCE_RECIPE","Explicit photometric white covariance requires score response")
     if sky_review_sha256!=inputs.review_sha256:
         raise WorkflowBlocked("SKY_LINEAGE","Residual sky is not bound to current input review")
     bands=inputs.band_order
@@ -1244,6 +1438,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     aperture_total=None
     white_operands=None
     score=None
+    photometric_cov=None
     if aperture_edges is not None:
         growth=_stage("APERTURE_GROWTH",_joint_observed_growth,inputs,radius,aperture_edges,
                       aperture_keep,skies,fit,compact_images,grouping,east,north)
@@ -1266,6 +1461,11 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                     geometry_operators=geometry_ops)
             recipe["aperture_growth"]["score_response_policy"]=(
                 "SHARED_FREE_GEOMETRY_ROBUST_SCORE_TWO_STEPS" if free else "FIXED_GEOMETRY_ROBUST_SCORE_TWO_STEPS")
+        if photometric_white_covariance:
+            photometric_cov=_stage("PHOTOMETRIC_WHITE_COVARIANCE",_joint_photometric_white_covariance,
+                    inputs,growth,aperture_total,white_operands,score,radius,aperture_keep,
+                    east,north,radial,compact_images,step,free,max_response_elements)
+            recipe["aperture_growth"]["photometric_covariance_policy"]="CONDITIONAL_WHITE_SCORE_TWO_STEPS"
     stage="JOINT_GEOMETRY_SKY" if free else ("FIXED_SCENE" if joint_sky is None else "JOINT_SKY")
     return dict(status=fit["status"],
                 stage=stage+("_DIAGNOSTIC_COMPLETE" if admitted else "_BLOCKED"),
@@ -1290,4 +1490,5 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
                 aperture_growth=growth,aperture_total=aperture_total,
-                aperture_white_operands=white_operands,score_response=score,masked_flux_reconstructed=False)
+                aperture_white_operands=white_operands,score_response=score,
+                photometric_white_covariance=photometric_cov,masked_flux_reconstructed=False)
