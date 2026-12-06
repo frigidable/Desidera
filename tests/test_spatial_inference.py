@@ -1043,3 +1043,19 @@ def test_joint_geometry_sky_vetoes():
         fit_conditional_joint_sky(*b,**kw)
     b[9]=dict(a[9],g=dict(a[9]["g"],full_target_hull=False))
     assert fit_conditional_joint_sky(*b,**kw)["status"]=="BLOCKED_EXTERNAL_SKY_SUPPORT"
+
+def test_geom08c_replay_parent_contract():
+    import importlib.util
+    import sys
+    path=Path(__file__).resolve().parents[1]/"scripts"/"replay_scene06e_native_core.py"
+    spec=importlib.util.spec_from_file_location("geom08c_replay_test",path)
+    mod=importlib.util.module_from_spec(spec)
+    sys.path.insert(0,str(path.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.pop(0)
+    assert len(mod.GEOM08C_PARENT_NAMES)==len(set(mod.GEOM08C_PARENT_NAMES))==15
+    assert mod.GEOM08C_PARENT_NAMES[:13]==mod.GEOM08A_PARENT_NAMES
+    assert set(mod.GEOM08C_PARENT_NAMES)<=set(mod.PARENTS)
+    assert {"geom08c_fits","sky07_external","geom08c_reference_node"}<=set(mod.GEOM08C_HISTORY_FIELDS)

@@ -81,11 +81,14 @@ def main():
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument("--sky07",action="store_true",help="Replay frozen SKY-07a instead of SCENE-06e")
     mode.add_argument("--geom08a",action="store_true",help="Replay frozen GEOM-08a instead of SCENE-06e")
+    mode.add_argument("--geom08c",action="store_true",help="Replay frozen GEOM-08c instead of SCENE-06e")
     args=parser.parse_args()
     if args.sky07:
         return replay_sky07(args)
     if args.geom08a:
         return replay_geom08a(args)
+    if args.geom08c:
+        return replay_geom08c(args)
     root=args.directory.resolve(strict=True)
     repo=Path(__file__).resolve().parents[1]
     def git(*a):
@@ -641,6 +644,228 @@ def replay_geom08a(args):
           json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
                           historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
                           historical_sha256=GEOM08A_ARCHIVE_SHA,science_adopted=False,
+                          covariance_calibrated=False,independent_validation=False),
+                     allow_nan=False),flush=True)
+    return 2 if hold else 0
+
+
+GEOM08C_ARCHIVE_SHA="a4d35acfa24e6f4ac2f2849a580be80c07f52fcb13db9d0471843bd66503fb11"
+GEOM08C_PARENT_NAMES=GEOM08A_PARENT_NAMES+("free-geometry-report","geometry-recovery-report")
+GEOM08C_HISTORY_FIELDS=("parent_sha256","support_sha256","observed_pixels","candidate_source",
+                         "group_keys","counts","formal_mean_variance","raw_mean_nMgy_pix",
+                         "compact_response","scales","skies","sky07_external","sky07_target_design",
+                         "geom08c_self_test_pass","geom08c_response_replay_pass","geom08c_status",
+                         "geom08c_reference_node","geom08c_fits","n_geom08c_attempts")
+
+
+def replay_geom08c(args):
+    """Pair original joint geometry/sky recipes on native target and sky grids."""
+    from lsbpipe.photometry.spatial_inference import (
+        build_native_geometry_adjoint,native_variable_geometry_prediction,
+        fit_conditional_joint_sky)
+    from lsbpipe.photometry.uncertainty_budget import STATUS
+    import benchmark_bk5n_joint_scene as driver
+    import benchmark_bk5n_scene_sky as screening
+    root=args.directory.resolve(strict=True)
+    repo=Path(__file__).resolve().parents[1]
+    def git(*a):
+        return subprocess.check_output(["git","-C",str(repo),*a],text=True).strip()
+    head=git("rev-parse","HEAD")
+    if (git("status","--porcelain") or
+            git("rev-parse","HEAD:scripts/benchmark_bk5n_joint_scene.py")!=DRIVER_BLOB or
+            git("rev-parse","HEAD:scripts/benchmark_bk5n_scene_sky.py")!="630848079afb694f834e47ba7bf36266b0ed804f"):
+        raise ValueError("Clean checkout and frozen drivers required")
+    if file_sha(args.receipt)!=GEOM08C_ARCHIVE_SHA:
+        raise ValueError("Unexpected immutable GEOM-08c receipt")
+    hist=read_zip(args.receipt,"joint-scene.json")
+    digests={k:getattr(driver,PARENTS[k]) for k in GEOM08C_PARENT_NAMES}
+    parents=resolve_parents(root,digests)
+    lineage={k:digests[k+"-report"] for k in ("download","scene","aperture",
+                  "moffat","geometry","target","injection","central")}
+    lineage.update(joint_scene=digests["scene-baseline-report"],
+                   scene_morphology=digests["scene-morphology-report"],
+                   target_scene=digests["target-scene-report"],
+                   joint_sky=digests["joint-sky-report"],
+                   sky_recovery=digests["sky-recovery-report"],
+                   free_geometry=digests["free-geometry-report"],
+                   geometry_recovery=digests["geometry-recovery-report"])
+    if (hist["parent_sha256"]!=lineage or hist["git_dirty"] or not hist["originals_unchanged"]
+            or hist["git_commit"]!="1354a400567adad4b21f10b39fa0779cd8b54eaf"
+            or hist["science_adopted"] or hist["covariance_calibrated"]
+            or hist["geometry_adopted"] or hist["masked_flux_reconstructed"]
+            or hist["independent_validation"] or not hist["geom08c_self_test_pass"]
+            or not hist["geom08c_response_replay_pass"] or hist["geom08c_status"]!="DIAGNOSTIC_NOT_ADOPTED"
+            or hist["n_geom08c_attempts"]!=16 or hist["observed_pixels"]!=171884
+            or tuple(hist["target"])!=driver.TARGET
+            or (hist["release"],hist["region"],hist["brick"])!=(driver.RELEASE,driver.REGION,driver.BRICK)):
+        raise ValueError("Inadmissible historical GEOM-08c")
+    recipes=hist["geom08c_fits"]
+    expected_recipes={name+":"+profile+":"+degree:
+                     {"full","0","1","2","3"} if name=="elliptical_dev" and profile=="outer_profile" else {"full"}
+                     for name in ("elliptical_exp","elliptical_dev")
+                     for profile in ("symmetric","outer_profile") for degree in ("constant","plane")}
+    if ({key:set(rows) for key,rows in recipes.items()}!=expected_recipes or any(
+            row["fit"]["status"]!="DIAGNOSTIC_NOT_ADOPTED"
+            for rows in recipes.values() for row in rows.values())):
+        raise ValueError("Historical joint geometry recipe census differs")
+    bands=tuple(driver.FIT_BANDS)
+    bricks=tuple(screening.BRICKS)
+    if bands!=("g","r") or bricks!=("1508p682","1515p682"):
+        raise ValueError("Unexpected band or brick order")
+    grid=read_zip(parents["aperture-report"],"aperture-report.json")["native_grid"]
+    print("GEOM08C_PREFLIGHT_PASS",json.dumps(dict(parents={k:str(v) for k,v in parents.items()},
+             fits=16,git_commit=head)),flush=True)
+    if args.preflight_only:
+        return 0
+    same=dict(float_values=0,discrete_values=0,max_abs=0.)
+    archive=dict(float_values=0,discrete_values=0,violations=0)
+    fields,issues={},[]
+    counts=dict(target_adjoints=0,external_adjoints=0,reference_predictions=0,
+                external_blocks=0,external_pixels=0,fits=0,full_fits=0,holdout_fits=0)
+    matrices={}
+    operators={}
+    old_adj,old_predict,old_fit=driver.native_geometry_adjoint,driver.variable_geometry_prediction,driver.joint_sky_fit
+    old_run,old_test=driver.run_geom08c,driver.geom08c_self_test
+    old_external,old_load=driver.sky_native_blocks,driver.load_native_legacy_quartet
+
+    def run(out,previous,geom,scene,root,sc,kernels,node,entries,groups,n,core,nodes,response,
+            data,formal,scales,area,east,north,noise):
+        in_external=False
+        last={}
+        def load(*a,**kw):
+            frame=old_load(*a,**kw)
+            last.update(band=kw["band"],brick=kw["brick"],grid=frame.native_grid_fingerprint)
+            return frame
+
+        def adj(g,ng,k,e,nn):
+            if in_external:
+                b,brick,gid=last["band"],last["brick"],last["grid"]
+                if b not in bands or brick not in bricks or gid!=sc["bands"][b]["bricks"][brick]["native_grid"]:
+                    raise RuntimeError("External adjoint native grid mismatch")
+                label="external/"+b+"/"+brick
+                counter="external_adjoints"
+            else:
+                j=counts["target_adjoints"]
+                if j>=2:
+                    raise RuntimeError("Unexpected target adjoint call")
+                np.testing.assert_array_equal(g,groups)
+                np.testing.assert_array_equal(ng,n)
+                gid=grid
+                label="target/"+bands[j]
+                counter="target_adjoints"
+            if label in matrices:
+                raise RuntimeError("Duplicate geometry operator: "+label)
+            grouping=dict(status=STATUS,science_adopted=False,covariance_calibrated=False,
+                          grid_id=gid,groups=g,counts=ng)
+            ref=old_adj(g,ng,k,e,nn)
+            got=build_native_geometry_adjoint(grouping,k,e,nn,grid_id=gid)
+            matrices[label]=compare_geometry_adjoint(got,ref)
+            counts[counter]+=1
+            tup=(got["matrix"],got["east_arcsec"],got["north_arcsec"])
+            operators[id(tup[0])]=got
+            return tup
+
+        def predict(op,p,g):
+            ref=old_predict(op,p,g)
+            obj=operators[id(op[0])]
+            got=native_variable_geometry_prediction(obj,p,g,grid_id=obj["grid_id"])
+            np.testing.assert_array_equal(got,ref)
+            counts["reference_predictions"]+=1
+            return got
+
+        def external(root,sc,kernels,node,entries,*,geometry_operators=False):
+            nonlocal in_external
+            if geometry_operators is not True:
+                raise RuntimeError("Missing external geometry operators")
+            in_external=True
+            try:
+                with patch.object(driver,"load_native_legacy_quartet",load):
+                    result=old_external(root,sc,kernels,node,entries,geometry_operators=True)
+            finally:
+                in_external=False
+                last.clear()
+            for b,nb,npix,qc in (("g",226,681275,[48,63,55,60]),("r",266,860802,[60,73,65,68])):
+                t=result[b]
+                if (len(t["records"])!=nb or sum(v["n"] for v in t["records"])!=npix
+                        or not t["full_target_hull"]
+                        or np.bincount(t["quadrant"],minlength=4).tolist()!=qc
+                        or len(t["geometry_operators"])!=2):
+                    raise RuntimeError("External geometry support census changed: "+b)
+                cursor=0
+                for brick,op in zip(bricks,t["geometry_operators"]):
+                    obj=operators[id(op[0])]
+                    rows=[v for v in t["records"] if v["brick"]==brick]
+                    end=cursor+len(rows)
+                    if t["records"][cursor:end]!=rows:
+                        raise RuntimeError("External row ordering differs")
+                    np.testing.assert_array_equal(obj["counts"],[v["n"] for v in rows])
+                    cursor=end
+                if cursor!=nb:
+                    raise RuntimeError("External row census incomplete")
+                counts["external_blocks"]+=nb
+                counts["external_pixels"]+=npix
+            return result
+
+        def fit(d,s,R,x,t,start,ng,c,g,pixel_area,X,sky,noise,degree,profile,omit=None,*,
+                geometry_operators=None,geometry_start=None):
+            if geometry_operators is None or (omit is not None and geometry_start is not None):
+                raise RuntimeError("Unexpected joint geometry mode or holdout start")
+            ext={b:dict(sky[b],geometry_operators=[operators[id(op[0])]
+                       for op in sky[b]["geometry_operators"]]) for b in bands}
+            ops={b:operators[id(op[0])] for b,op in zip(bands,geometry_operators)}
+            with patch.object(driver,"variable_geometry_prediction",old_predict):
+                ref=old_fit(d,s,R,x,t,start,ng,c,g,pixel_area,X,sky,noise,degree,profile,
+                            omit=omit,geometry_operators=geometry_operators,geometry_start=geometry_start)
+            got=fit_conditional_joint_sky(d,s,R,x,t,start,ng,c,X,ext,noise,degree,profile,
+                        band_order=bands,grid_id=grid,axis_ratio=g[2],pixel_area_arcsec2=pixel_area,
+                        omit=omit,geometry_operators=ops,reference_node=g,geometry_start=geometry_start)
+            val={k:got[k] for k in ref}
+            compare_tree(val,ref,"fit/"+str(counts["fits"]),same,exact=True)
+            if val["status"]!="DIAGNOSTIC_NOT_ADOPTED":
+                raise RuntimeError("Historical joint geometry fit eligibility changed")
+            counts["fits"]+=1
+            counts["full_fits" if omit is None else "holdout_fits"]+=1
+            return val
+
+        def self_test():
+            with patch.object(driver,"native_geometry_adjoint",old_adj), \
+                 patch.object(driver,"variable_geometry_prediction",old_predict), \
+                 patch.object(driver,"joint_sky_fit",old_fit):
+                return old_test()
+
+        with patch.object(driver,"native_geometry_adjoint",adj), \
+             patch.object(driver,"variable_geometry_prediction",predict), \
+             patch.object(driver,"joint_sky_fit",fit), \
+             patch.object(driver,"sky_native_blocks",external), \
+             patch.object(driver,"geom08c_self_test",self_test):
+            old_run(out,previous,geom,scene,root,sc,kernels,node,entries,groups,n,core,nodes,response,
+                    data,formal,scales,area,east,north,noise)
+        expected=dict(target_adjoints=2,external_adjoints=4,reference_predictions=100,
+                      external_blocks=492,external_pixels=1542077,fits=16,full_fits=8,holdout_fits=8)
+        if counts!=expected or out["n_geom08c_attempts"]!=16 or len(matrices)!=6:
+            raise RuntimeError("Incomplete GEOM-08c native replay: "+str(counts))
+        for key in GEOM08C_HISTORY_FIELDS:
+            audit_complete(out[key],hist[key],key,archive,fields,issues)
+
+    argv=[str(repo/"scripts"/"benchmark_bk5n_joint_scene.py"),"--directory",str(root)]
+    for name,path in parents.items():
+        argv.extend(["--"+name,str(path)])
+    with patch.object(driver,"run_geom08c",run),patch.object(sys,"argv",argv):
+        code=driver.main()
+    if code!=0 or counts["fits"]!=16:
+        raise RuntimeError("Incomplete frozen GEOM-08c driver")
+    for k,path in parents.items():
+        if file_sha(path)!=digests[k]:
+            raise RuntimeError("Parent changed: "+k)
+    if file_sha(args.receipt)!=GEOM08C_ARCHIVE_SHA or git("status","--porcelain") or git("rev-parse","HEAD")!=head:
+        raise RuntimeError("Historical archive or checkout changed")
+    print("GEOM08C_CURRENT_CORE_PARITY_PASS",json.dumps(dict(counts=counts,adjoint=matrices,
+                      same_run=same),allow_nan=False),flush=True)
+    hold=bool(archive["violations"] or issues)
+    print("GEOM08C_HISTORICAL_HOLD" if hold else "GEOM08C_NATIVE_CORE_PARITY_PASS",
+          json.dumps(dict(counts=counts,archive=archive,fields=fields,issues=issues,
+                          historical_status="HOLD_INCOMPLETE" if issues else "HOLD_NUMERIC" if hold else "PASS",
+                          historical_sha256=GEOM08C_ARCHIVE_SHA,science_adopted=False,
                           covariance_calibrated=False,independent_validation=False),
                      allow_nan=False),flush=True)
     return 2 if hold else 0
