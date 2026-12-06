@@ -1465,7 +1465,8 @@ def test_radial_holdout_family_profiles_and_integrals(family):
     assert np.all(np.diff(v)<=1e-14)
     total=radial_holdout_family_total(p,spec,axis_ratio=.7,pixel_area_arcsec2=1.)
     # Independent fine-grid numerical integral; not the fitted quadrature.
-    approx=2*np.pi*.7*np.trapz(r*v,r)
+    integrand=r*v
+    approx=2*np.pi*.7*np.sum(.5*(integrand[1:]+integrand[:-1])*np.diff(r))
     np.testing.assert_allclose(total,approx,rtol=2e-5)
     if family=="MONOTONE_LOG_SPLINE":
         p[1:]=1.5
