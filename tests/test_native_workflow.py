@@ -778,3 +778,76 @@ def test_reviewed_scene_blocked_joint_growth_retains_raw(monkeypatch):
     assert g["raw_observed"] is not None
     assert g["sky_corrected_observed"] is None and g["conditional_diffuse_observed"] is None
     assert out["model_total_nMgy"] is None
+
+@pytest.mark.parametrize("mode",["fixed","joint","free"])
+def test_reviewed_scene_conditional_aperture_total(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture("POINT",joint=mode!="fixed",
+                         reference=(0.,0.,.78,22.) if mode=="free" else None)
+    if mode=="free":args["geometry_mode"]="SHARED_FREE"
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,15.,20.],
+                                             model_aperture_correction=True))
+    t=out["aperture_total"]
+    assert t["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    assert t["model_missing_light_integrated_only"] and not t["masked_flux_reconstructed"]
+    assert not t["empirical_asymptote_verified"] and t["conditional_covariance"] is None
+    assert np.all(t["model_missing_cumulative_nMgy"][-1]>0)
+    np.testing.assert_allclose(t["model_full_reference_aperture_cumulative_nMgy"],
+                  t["model_observed_support_cumulative_nMgy"]+t["model_missing_cumulative_nMgy"])
+    np.testing.assert_allclose(t["conditional_hybrid_reference_aperture_nMgy"],
+                  t["observed_diffuse_cumulative_nMgy"]+t["model_missing_cumulative_nMgy"])
+    expected=np.broadcast_to(out["model_total_nMgy"],(4,2))
+    np.testing.assert_allclose(t["intrinsic_enclosed_at_own_geometry_nMgy"]+
+                  t["intrinsic_outer_tail_at_own_geometry_nMgy"],expected)
+    np.testing.assert_allclose(t["conditional_hybrid_total_nMgy"],expected,rtol=1e-4,atol=1e-7)
+    np.testing.assert_allclose(t["conditional_hybrid_total_nMgy"],
+                  t["conditional_hybrid_reference_aperture_nMgy"]+
+                  t["model_transfer_nMgy"]+t["intrinsic_outer_tail_at_own_geometry_nMgy"])
+    assert t["aperture_support_sha256"]==out["aperture_growth"]["support_sha256"]
+    if mode=="free":
+        assert t["model_geometry_node"][2]!=inp.reference_geometry.q
+    assert t["analytic_enclosed_geometry"]=="MODEL_OWN_ELLIPSE"
+    assert out["recipe"]["aperture_growth"]["model_correction"]=="MODEL_ONLY_INTEGRATED"
+
+
+def test_reviewed_scene_conditional_aperture_requires_explicit_edges():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture()
+    with pytest.raises(WorkflowBlocked,match="APERTURE_RECIPE"):
+        run_reviewed_fixed_scene(inp,**dict(args,model_aperture_correction=True))
+
+
+def test_reviewed_scene_blocked_total_retains_observed_growth(monkeypatch):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry import spatial_inference as core
+    inp,args,_=_fixed_joint_scene_fixture(joint=True)
+    original=core.fit_conditional_joint_sky
+    def blocked(*a,**kw):
+        sky=dict(a[9]);sky["g"]=dict(sky["g"],full_target_hull=False)
+        return original(*a[:9],sky,*a[10:],**kw)
+    monkeypatch.setattr(core,"fit_conditional_joint_sky",blocked)
+    out=run_reviewed_fixed_scene(inp,**dict(args,aperture_edges_arcsec=[0.,5.,10.,20.],
+                                             model_aperture_correction=True))
+    assert out["aperture_total"]["status"]=="BLOCKED_SCENE_FIT"
+    assert "conditional_hybrid_total_nMgy" not in out["aperture_total"]
+    assert out["aperture_growth"]["raw_observed"] is not None
+    assert out["aperture_growth"]["conditional_diffuse_observed"] is None
+
+
+def test_reviewed_scene_model_aperture_padding_gate():
+    from lsbpipe.photometry.native_workflow import _joint_model_aperture_correction
+    inp,_,_=_fixed_joint_scene_fixture()
+    # Geometry one pixel from edge with a 5x5 kernel; supported pixels can
+    # still be interior but full model aperture must not use truncated PSF.
+    from dataclasses import replace
+    from lsbpipe.photometry.contracts import PSFDescription
+    psfs=tuple(PSFDescription("EMPIRICAL_KERNEL",np.ones((5,5))/25.,{"fixture":b})
+               for b in inp.band_order)
+    inp=replace(inp,psfs=psfs)
+    radius=np.full(inp.frames[0].shape,100.)
+    radius[1,1]=1.
+    growth=dict(edges_arcsec=np.array([0.,2.]),support_sha256="fixture",
+                conditional_diffuse_observed={})
+    out=_joint_model_aperture_correction(inp,growth,radius,np.zeros_like(radius,dtype=bool),
+                 radius,radius,dict(status="DIAGNOSTIC_NOT_ADOPTED"),None,None,.25,False,100000)
+    assert out["status"]=="BLOCKED_FULL_APERTURE_PSF_SUPPORT"

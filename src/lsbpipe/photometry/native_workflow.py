@@ -664,12 +664,123 @@ def _joint_observed_growth(inputs,radius,edges,keep,skies,fit,compact_images,gro
                 masked_flux_reconstructed=False,empirical_asymptote_verified=False)
 
 
+
+def _joint_model_aperture_correction(inputs,growth,radius,keep,east,north,fit,grouping,
+                                    radial,step,free,max_response_elements):
+    """Conditional model-only missing light and untruncated total.
+
+    Measured apertures remain on the reviewed reference ellipse. Analytic
+    intrinsic enclosed/tail terms refer to the fitted model's own ellipse
+    at the same numerical semimajor axis. Their transfer to the full
+    reference aperture includes geometry, sampling and finite PSF effects.
+    No donor assignment, infilled image, empirical asymptote or covariance.
+    """
+    from scipy.signal import fftconvolve
+    from scipy.special import gammaincinv,gammainc,gammaincc
+    from .radial_models import sersic_intensity
+    from .spatial_inference import native_hybrid_group_means
+    meta=dict(kind="CONDITIONAL_MODEL_ONLY_APERTURE_AND_TOTAL",
+              band_order=inputs.band_order,grid_id=inputs.grid_id,
+              aperture_support_sha256=growth["support_sha256"],
+              science_adopted=False,covariance_calibrated=False,
+              masked_flux_reconstructed=False,independent_validation=False,
+              empirical_asymptote_verified=False,conditional_covariance=None)
+    if fit["status"]!=STATUS or growth["conditional_diffuse_observed"] is None:
+        return dict(meta,status="BLOCKED_SCENE_FIT")
+    edges=growth["edges_arcsec"]
+    geom=radius<edges[-1]
+    yy,xx=np.nonzero(geom)
+    for psf in inputs.psfs:
+        hy,hx=np.asarray(psf.kernel.shape)//2
+        if (yy.min()<hy or xx.min()<hx or yy.max()+hy>=geom.shape[0]
+                or xx.max()+hx>=geom.shape[1]):
+            return dict(meta,status="BLOCKED_FULL_APERTURE_PSF_SUPPORT")
+    g=inputs.reference_geometry
+    node=np.asarray(fit["geometry_node"] if free else
+                    [g.east_arcsec,g.north_arcsec,g.q,g.pa_deg],float)
+    if free:
+        x,y=east-node[0],north-node[1]
+        pa=np.deg2rad(node[3])
+        r=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/node[2])
+        intervals=r.max()/step
+        if not np.isfinite(intervals) or intervals+2>max_response_elements:
+            return dict(meta,status="BLOCKED_MODEL_RADIAL_BUDGET")
+        nodes=np.arange(int(np.ceil(intervals))+2,dtype=float)*step
+    else:
+        r=radius
+        nodes=radial["radial_nodes_arcsec"]
+    pars=np.asarray(fit["parameters"],float)
+    totals=np.asarray(fit["galaxy_total_nMgy"],float)
+    bands=inputs.band_order
+    # Render the same sampled radial model as the solver, not a newly
+    # integrated pixel model. Full aperture padding is checked above.
+    maps={}
+    for j,(b,p) in enumerate(zip(bands,inputs.psfs)):
+        intrinsic=np.interp(r,nodes,sersic_intensity(nodes,*pars[j]))
+        maps[b]=fftconvolve(intrinsic,p.kernel,mode="same")
+    means=native_hybrid_group_means(grouping,maps,band_order=bands,
+                                    grid_id=inputs.grid_id)["mean"]
+    np.testing.assert_allclose(grouping["counts"]@means,fit["galaxy_support_nMgy"],
+                               rtol=1e-10,atol=1e-9)
+    if "target_galaxy_mean_nMgy_pix" in fit:
+        np.testing.assert_allclose(means,fit["target_galaxy_mean_nMgy_pix"],
+                                   rtol=1e-10,atol=1e-12)
+    else:
+        predicted=np.column_stack([radial["response"][j]@sersic_intensity(nodes,*pars[j])
+                                   for j in range(len(bands))])
+        np.testing.assert_allclose(means,predicted,rtol=1e-10,atol=1e-12)
+    ring=np.searchsorted(edges,radius,side="right")-1
+    k=len(edges)-1
+    def cumulative(mask):
+        return np.cumsum(np.column_stack([
+            np.bincount(ring[mask],weights=maps[b][mask],minlength=k)
+            for b in bands]),axis=0)
+    valid=cumulative(keep)
+    full=cumulative(geom)
+    missing=cumulative(geom&~keep)
+    np.testing.assert_allclose(full,valid+missing,rtol=1e-10,atol=1e-9)
+    if np.any(missing < -1e-9):
+        raise ValueError("Negative missing diffuse model light")
+    # Stable analytic tail in the model's OWN constant ellipse.
+    re=pars[:,1];index=pars[:,2]
+    z=gammaincinv(2*index,.5)[None,:]*(edges[1:,None]/re[None,:])**(1/index[None,:])
+    enclosed=totals[None,:]*gammainc(2*index[None,:],z)
+    tail=totals[None,:]*gammaincc(2*index[None,:],z)
+    np.testing.assert_allclose(enclosed+tail,np.broadcast_to(totals,enclosed.shape),rtol=1e-10,atol=1e-9)
+    observed=growth["conditional_diffuse_observed"]["cumulative_flux_nMgy"]
+    hybrid_aperture=observed+missing
+    transfer=enclosed-full
+    hybrid_total=hybrid_aperture+transfer+tail
+    np.testing.assert_allclose(hybrid_total,observed+totals[None,:]-valid,rtol=1e-10,atol=1e-9)
+    def photometry(v):
+        return dict(AB=[[float(22.5-2.5*np.log10(x)) if x>0 else None for x in row] for row in v],
+                    gr=[float(-2.5*np.log10(row[0]/row[1])) if np.all(row>0) else None for row in v])
+    return dict(meta,status=STATUS,edges_arcsec=edges.copy(),model_geometry_node=node.copy(),
+                aperture_geometry="FIXED_REVIEWED_REFERENCE",
+                analytic_enclosed_geometry="MODEL_OWN_ELLIPSE",
+                transfer_kind="REFERENCE_CONVOLVED_TO_OWN_INTRINSIC_INCLUDES_GEOMETRY_SAMPLING_PSF",
+                observed_diffuse_cumulative_nMgy=observed.copy(),
+                model_observed_support_cumulative_nMgy=valid,
+                model_full_reference_aperture_cumulative_nMgy=full,
+                model_missing_cumulative_nMgy=missing,
+                conditional_hybrid_reference_aperture_nMgy=hybrid_aperture,
+                intrinsic_enclosed_at_own_geometry_nMgy=enclosed,
+                intrinsic_outer_tail_at_own_geometry_nMgy=tail,
+                model_transfer_nMgy=transfer,pure_model_total_nMgy=totals.copy(),
+                conditional_hybrid_total_nMgy=hybrid_total,
+                conditional_hybrid_total_photometry=photometry(hybrid_total),
+                full_aperture_finite_psf_padding_verified=True,
+                nuisance_subtracted=False,model_missing_light_integrated_only=True,
+                total_kind="UNTRUNCATED_MODEL_DEPENDENT_EXTRAPOLATION")
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
                              compact=None,joint_sky=None,geometry_mode="FIXED_REFERENCE",
-                             aperture_edges_arcsec=None,max_work_pixels=2_000_000,max_response_elements=10_000_000):
+                             aperture_edges_arcsec=None,model_aperture_correction=False,
+                             max_work_pixels=2_000_000,max_response_elements=10_000_000):
     """14g.2a-d: reviewed scene, explicit or joint sky, optional compact source.
 
     SHARED_FREE requires joint_sky and the historical .25 arcsec model
@@ -679,6 +790,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     no full-data fitted geometry can enter an omitted-quadrant fit.
     Optional aperture edges request signed pixel-center growth on the
     unchanged reviewed reference ellipse, even for a free geometry fit.
+    Explicit model_aperture_correction enables model-only integrated
+    missing light and conditional extrapolation, never pixel restoration.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
@@ -703,6 +816,8 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     if not isinstance(inputs,ReviewedJointSceneInputs):
         raise WorkflowBlocked("INPUT_REVIEW","Reviewed joint scene inputs required")
     inputs.require_review(expected_review_sha256)
+    if type(model_aperture_correction) is not bool or (model_aperture_correction and aperture_edges_arcsec is None):
+        raise WorkflowBlocked("APERTURE_RECIPE","Explicit Boolean model correction requires aperture edges")
     if sky_review_sha256!=inputs.review_sha256:
         raise WorkflowBlocked("SKY_LINEAGE","Residual sky is not bound to current input review")
     bands=inputs.band_order
@@ -861,12 +976,18 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                                    fit["observed_support_nMgy"],rtol=1e-10,atol=1e-9)
     admitted=fit["status"]==STATUS
     growth=None
+    aperture_total=None
     if aperture_edges is not None:
         growth=_stage("APERTURE_GROWTH",_joint_observed_growth,inputs,radius,aperture_edges,
                       aperture_keep,skies,fit,compact_images,grouping,east,north)
         recipe["aperture_growth"]=dict(edges_arcsec=aperture_edges.tolist(),
                          geometry="FIXED_REVIEWED_REFERENCE",weighting="PIXEL_CENTER",
                          support_sha256=growth["support_sha256"])
+        if model_aperture_correction:
+            aperture_total=_stage("APERTURE_TOTAL",_joint_model_aperture_correction,
+                inputs,growth,radius,aperture_keep,east,north,fit,grouping,radial,step,
+                free,max_response_elements)
+            recipe["aperture_growth"]["model_correction"]="MODEL_ONLY_INTEGRATED"
     stage="JOINT_GEOMETRY_SKY" if free else ("FIXED_SCENE" if joint_sky is None else "JOINT_SKY")
     return dict(status=fit["status"],
                 stage=stage+("_DIAGNOSTIC_COMPLETE" if admitted else "_BLOCKED"),
@@ -890,4 +1011,4 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 sky_estimated_in_workflow=bool(joint_sky is not None and admitted),sky_review_binding_caller_declared=True,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
-                aperture_growth=growth,masked_flux_reconstructed=False)
+                aperture_growth=growth,aperture_total=aperture_total,masked_flux_reconstructed=False)
