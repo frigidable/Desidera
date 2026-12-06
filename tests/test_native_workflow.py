@@ -379,7 +379,7 @@ def test_reviewed_joint_inputs_vetoes(change,stage):
         ReviewedJointSceneInputs(**a)
     assert e.value.stage==stage
 
-def _fixed_joint_scene_fixture():
+def _fixed_joint_scene_fixture(compact_mode=None):
     from astropy.wcs import WCS
     from astropy.coordinates import SkyCoord
     from astropy import units as u
@@ -408,11 +408,35 @@ def _fixed_joint_scene_fixture():
     kernels=(np.array([[0.,.1,0.],[.2,.4,.1],[0.,.2,0.]]),
              np.array([[1.,2.,1.],[2.,4.,2.],[1.,2.,1.]])/16.)
     region=radius<25.
+    compact_flux=np.array([.4,.7])
+    compact_images=None
+    xy=(36.3,34.8)
+    source=dict(shape_r_arcsec=2.,shape_e1=.23,shape_e2=.17)
+    if compact_mode=="POINT":
+        # Independent bilinear source deposit and direct convolution.
+        impulse=np.zeros(shape)
+        for iy in (34,35):
+            for ix in (36,37):
+                impulse[iy,ix]=(1-abs(ix-xy[0]))*(1-abs(iy-xy[1]))
+        compact_images=[fftconvolve(impulse,k,mode="same") for k in kernels]
+    elif compact_mode in ("ELLIPTICAL_EXP","ELLIPTICAL_DEV"):
+        from lsbpipe.photometry.radial_models import native_finite_elliptical_template
+        c=w.pixel_to_world([xy[0]-.5,xy[0]+.5,xy[0],xy[0]],
+                           [xy[1],xy[1],xy[1]-.5,xy[1]+.5]).icrs
+        d=anchor.separation(c).arcsec;theta=anchor.position_angle(c).rad
+        ce=d*np.sin(theta);cn=d*np.cos(theta)
+        jac=np.column_stack(([ce[1]-ce[0],cn[1]-cn[0]],[ce[3]-ce[2],cn[3]-cn[2]]))
+        qa,compact_images=native_finite_elliptical_template(shape,*xy,jac,source,
+                        1. if compact_mode=="ELLIPTICAL_EXP" else 4.,dict(zip(("g","r"),kernels)),
+                        band_order=("g","r"),grid_id="fixture")
+        assert qa["status"]=="FINITE_CATALOGUE_HYPOTHESIS"
     for j,band in enumerate(("g","r")):
         sky=(.001+j*.002)+e*.00002-n*.00003
         gal=fftconvolve(np.interp(radius,nodes,sersic_intensity(nodes,*truth[j])),
                        kernels[j],mode="same")
         im=gal+sky
+        if compact_images is not None:
+            im+=compact_flux[j]*compact_images[j]
         mask=region & ((x+2*y+j)%23==0)
         im[mask]=99.  # excluded contaminant; never influences group statistics
         f=NativeBandFrame(im,np.full(shape,1e8),np.ones(shape),np.zeros(shape,np.uint32),w,
@@ -432,6 +456,11 @@ def _fixed_joint_scene_fixture():
               fine_tile_size=2,coarse_tile_size=5,radial_step_arcsec=step,
               start=truth*np.array([.9,1.1,1.05]),coherent_floor_nMgy_pix=(.0002,.0003),
               profile_outer=False)
+    if compact_mode is not None:
+        args["compact"]=dict(mode=compact_mode,source_id="fixture-source",center_xy=xy,
+                              grid_id=grid,input_review_sha256=inp.review_sha256)
+        if compact_mode!="POINT":
+            args["compact"].update(source)
     return inp,args,truth
 
 
@@ -504,3 +533,47 @@ def test_reviewed_fixed_scene_blocked_fit_preserves_only_diagnostic_total(monkey
     assert out["model_total_nMgy"] is None
     assert out["fit"]["status"]=="BLOCKED_FIT"
     assert np.isfinite(out["observed_sky_corrected_support_nMgy"]).all()
+
+@pytest.mark.parametrize("mode",["POINT","ELLIPTICAL_EXP","ELLIPTICAL_DEV"])
+def test_reviewed_fixed_scene_compact_recovery(mode):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.radial_models import sersic_intensity
+    inp,args,truth=_fixed_joint_scene_fixture(mode)
+    out=run_reviewed_fixed_scene(inp,**args)
+    assert out["stage"]=="FIXED_SCENE_DIAGNOSTIC_COMPLETE"
+    np.testing.assert_allclose(out["fit"]["parameters"],truth,rtol=2e-5,atol=1e-7)
+    np.testing.assert_allclose(out["compact_finite_flux_nMgy"],[.4,.7],rtol=2e-5,atol=1e-7)
+    assert out["recipe"]["compact_mode"]==mode
+    assert not out["compact_membership_inferred"]
+    m=out["compact_observed_mass_fraction"]
+    assert np.all((m>0)&(m<=1.+1e-10))
+    np.testing.assert_allclose(out["compact_observed_support_nMgy"],m*out["compact_finite_flux_nMgy"])
+    p=out["radial_response"]
+    for j in range(2):
+        gal=p["response"][j]@sersic_intensity(p["radial_nodes_arcsec"],*truth[j])
+        np.testing.assert_allclose(gal+out["compact_mean_response"][:,j]*[.4,.7][j],
+                            out["corrected_mean_nMgy_pix"][:,j],rtol=1e-10,atol=1e-12)
+    if mode=="POINT":
+        assert out["compact_template_qa"]["status"]=="FINITE_POINT_HYPOTHESIS"
+    else:
+        assert out["compact_template_qa"]["cutoff_re"]==12.
+    np.testing.assert_allclose(out["fit"]["galaxy_support_nMgy"]+
+                out["compact_observed_support_nMgy"]+out["fit"]["residual_signed_nMgy"],
+                out["observed_sky_corrected_support_nMgy"],rtol=1e-10,atol=1e-9)
+
+
+@pytest.mark.parametrize("change",["stale","grid","edge","unknown","missing_shape","extra_field","invalid_center"])
+def test_reviewed_fixed_scene_compact_vetoes(change):
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    inp,args,_=_fixed_joint_scene_fixture("POINT")
+    c=args["compact"]
+    if change=="stale":c["input_review_sha256"]="old"
+    elif change=="grid":c["grid_id"]="wrong"
+    elif change=="edge":c["center_xy"]=(0.,0.)
+    elif change=="unknown":c["mode"]="AUTO"
+    elif change=="missing_shape":c["mode"]="ELLIPTICAL_DEV"
+    elif change=="extra_field":c["flux"]=1.
+    elif change=="invalid_center":c["center_xy"]=(np.nan,1.)
+    with pytest.raises(WorkflowBlocked) as err:
+        run_reviewed_fixed_scene(inp,**args)
+    assert err.value.stage=="COMPACT_TEMPLATE"

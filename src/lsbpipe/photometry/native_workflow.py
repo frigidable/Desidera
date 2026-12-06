@@ -370,17 +370,91 @@ def _joint_reference_radius(inputs):
     return radius
 
 
+
+def _joint_compact_template(inputs,compact,kernels):
+    """Explicit finite compact hypothesis in the reviewed native crop."""
+    from scipy.signal import fftconvolve
+    from astropy.coordinates import SkyCoord
+    from astropy import units as u
+    from .radial_models import native_finite_elliptical_template
+    if compact is None:
+        return None,None,dict(mode="GALAXY_ONLY")
+    if not isinstance(compact,Mapping):
+        raise ValueError("Explicit compact hypothesis mapping required")
+    mode=compact.get("mode")
+    base={"mode","source_id","center_xy","grid_id","input_review_sha256"}
+    morph={"shape_r_arcsec","shape_e1","shape_e2"}
+    if mode not in ("POINT","ELLIPTICAL_EXP","ELLIPTICAL_DEV"):
+        raise ValueError("Unknown compact hypothesis")
+    if (set(compact)!=(base if mode=="POINT" else base|morph)
+            or compact["grid_id"]!=inputs.grid_id
+            or compact["input_review_sha256"]!=inputs.review_sha256
+            or not isinstance(compact["source_id"],str) or not compact["source_id"].strip()):
+        raise ValueError("Compact hypothesis identity or fields differ")
+    xy=np.asarray(compact["center_xy"])
+    shape=inputs.frames[0].shape
+    if (xy.shape!=(2,) or xy.dtype.kind not in "fiu" or not np.isfinite(xy).all()
+            or not 0<=xy[0]<shape[1] or not 0<=xy[1]<shape[0]):
+        raise ValueError("Invalid compact native center")
+    cx,cy=map(float,xy)
+    ix,iy=int(np.floor(cx)),int(np.floor(cy))
+    # The center is in the reviewed grid; no automatic recentering.
+    spec=dict(mode=mode,source_id=compact["source_id"],center_xy=[cx,cy],
+              grid_id=inputs.grid_id,input_review_sha256=inputs.review_sha256)
+    if mode=="POINT":
+        point=np.zeros(shape)
+        for k in kernels.values():
+            hy,hx=np.asarray(k.shape)//2
+            if ix-hx<0 or iy-hy<0 or ix+1+hx>=shape[1] or iy+1+hy>=shape[0]:
+                raise ValueError("Point template lacks full finite PSF padding")
+        for dy in (0,1):
+            for dx in (0,1):
+                point[iy+dy,ix+dx]=(1-abs(cy-iy-dy))*(1-abs(cx-ix-dx))
+        images=[fftconvolve(point,kernels[b],mode="same") for b in inputs.band_order]
+        qa=dict(status="FINITE_POINT_HYPOTHESIS",amplitude_kind="FINITE_INTRINSIC_COMPONENT_FLUX",
+                science_adopted=False,covariance_calibrated=False,independent_validation=False)
+    else:
+        values=np.asarray([compact[k] for k in ("shape_r_arcsec","shape_e1","shape_e2")])
+        if values.shape!=(3,) or values.dtype.kind not in "fiu" or not np.isfinite(values).all():
+            raise ValueError("Invalid catalogue compact morphology")
+        source=dict(zip(("shape_r_arcsec","shape_e1","shape_e2"),map(float,values)))
+        spec.update(source)
+        center=SkyCoord(ra=inputs.anchor_icrs[0]*u.deg,
+                        dec=inputs.anchor_icrs[1]*u.deg,frame="icrs")
+        coords=inputs.frames[0].wcs.pixel_to_world(
+            np.array([cx-.5,cx+.5,cx,cx]),np.array([cy,cy,cy-.5,cy+.5])).icrs
+        sep=center.separation(coords)
+        if not np.isfinite(sep.deg).all() or np.max(sep.deg)>.5:
+            raise ValueError("Compact WCS outside small-field diagnostic")
+        pa=center.position_angle(coords).rad
+        e,n=sep.arcsec*np.sin(pa),sep.arcsec*np.cos(pa)
+        jac=np.array([[e[1]-e[0],e[3]-e[2]],[n[1]-n[0],n[3]-n[2]]])
+        qa,images=native_finite_elliptical_template(shape,cx,cy,jac,source,
+                  1. if mode=="ELLIPTICAL_EXP" else 4.,kernels,
+                  band_order=inputs.band_order,grid_id=inputs.grid_id)
+        if images is None:
+            raise ValueError("Compact template blocked: "+qa["status"])
+    for im in images:
+        if (im.shape!=shape or not np.isfinite(im).all() or im.min()<-1e-12
+                or not np.isclose(im.sum(),1.,rtol=1e-10,atol=1e-12)):
+            raise ValueError("Incomplete finite compact response")
+    return dict(zip(inputs.band_order,images)),qa,spec
+
+
 def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                              sky_review_sha256,fine_mask,catalogue_mask,mask_grid_id,
                              origin,fine_tile_size,coarse_tile_size,radial_step_arcsec,
                              start,coherent_floor_nMgy_pix,profile_outer,
-                             max_work_pixels=2_000_000,max_response_elements=10_000_000):
-    """14g.2a: opt-in fixed-geometry, externally supplied sky, galaxy only.
+                             compact=None,max_work_pixels=2_000_000,max_response_elements=10_000_000):
+    """14g.2a/b: fixed geometry, explicit sky, optional finite compact source.
 
     The sky corrections must be native residual-sky rasters, one per
     ordered band, with explicit caller-declared binding to this review.
-    No zero-sky default, stellar-halo subtraction, compact component,
-    external sky fitting, PSF selection, or calibrated covariance.
+    No zero-sky default, stellar-halo subtraction, external sky fitting,
+    PSF selection, or calibrated covariance. Compact=None is galaxy-only;
+    explicit POINT/ELLIPTICAL_EXP/ELLIPTICAL_DEV uses a single shared
+    native position, separate nonnegative band fluxes, and finite support.
+    Source membership is not inferred.
     A review digest is not an authenticated sky receipt. Grouping masks
     are explicitly provided on the same grid and are never exclusions.
     Origin denotes parent tile alignment, not a WCS translation.
@@ -464,9 +538,20 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
     radial=_stage("RADIAL_RESPONSE",native_hybrid_radial_response,grouping,radius,nodes,
                    kernels,band_order=bands,grid_id=grid)
     profile=grouping["outer_profile_candidates"] if profile_outer else None
+    compact_images,compact_qa,compact_spec=_stage("COMPACT_TEMPLATE",_joint_compact_template,
+                                                 inputs,compact,kernels)
+    template=None
+    compact_mass=None
+    if compact_images is not None:
+        template=_stage("COMPACT_STATISTICS",native_hybrid_group_means,grouping,compact_images,
+                        band_order=bands,grid_id=grid)["mean"]
+        compact_mass=counts@template
+        if np.any(compact_mass<=0) or np.any(compact_mass>1.+1e-10):
+            raise WorkflowBlocked("COMPACT_SUPPORT","Compact response has no measured mass or exceeds unity")
     recipe=dict(schema="desidera.reviewed-fixed-scene-recipe/1",
                 input_review_sha256=inputs.review_sha256,
-                geometry_mode="FIXED_REFERENCE",compact_mode="GALAXY_ONLY",
+                geometry_mode="FIXED_REFERENCE",compact_mode=compact_spec["mode"],
+                compact_hypothesis=compact_spec,
                 sky_mode="EXPLICIT_NATIVE_RESIDUAL_SKY",
                 sky=[dict(kind=c.kind,source=c.source,sha256=c.sha256) for c in skies],
                 fine_mask_sha256=native_boolean_mask_sha256(fine),
@@ -477,7 +562,7 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 profile_outer=profile_outer,max_work_pixels=int(max_work_pixels),
                 max_response_elements=int(max_response_elements))
     fit=_stage("FIXED_SCENE",fit_conditional_fixed_scene,data,sigma,radial["response"],
-                nodes,None,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
+                nodes,template,initial,counts,grouping["core"],band_order=bands,grid_id=grid,
                 axis_ratio=inputs.reference_geometry.q,pixel_area_arcsec2=frames[0].local_pixel_area_arcsec2,
                 profile_rows=profile)
     raw_flux=counts@raw
@@ -496,6 +581,11 @@ def run_reviewed_fixed_scene(inputs,*,expected_review_sha256,sky_corrections,
                 observed_sky_corrected_support_nMgy=corrected_flux,fit=fit,
                 model_total_nMgy=fit["galaxy_total_nMgy"].copy() if admitted else None,
                 model_total_kind="UNTRUNCATED_MODEL_EXTRAPOLATION",
+                compact_template_qa=compact_qa,compact_mean_response=template,
+                compact_observed_mass_fraction=compact_mass,
+                compact_finite_flux_nMgy=np.asarray(fit["compact_flux_nMgy"]).copy() if admitted and template is not None else None,
+                compact_observed_support_nMgy=fit["compact_support_nMgy"].copy() if admitted and template is not None else None,
+                compact_membership_inferred=False,
                 sky_estimated_in_workflow=False,sky_review_binding_caller_declared=True,
                 geometry_adopted=False,science_adopted=False,covariance_calibrated=False,
                 conditional_covariance=None,independent_validation=False,
