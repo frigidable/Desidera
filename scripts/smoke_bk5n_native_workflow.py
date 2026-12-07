@@ -219,7 +219,11 @@ def main():
                    default="SERSIC",help="One alternative family against the frozen radial control")
     p.add_argument("--grouping-audit",action="store_true",help="14g.6d.1 full-support grouping stress audit")
     p.add_argument("--audit-coarse-sizes",type=int,nargs="+",default=[16,32,64,128])
+    p.add_argument("--sbf-inputs",action="store_true",help="SBF-01: export reviewed native pixels and spectrum diagnostics")
     a=p.parse_args()
+    if a.sbf_inputs and (a.joint_sky!="plane" or a.radial_family!="SERSIC"
+            or a.radial_holdout or a.grouping_audit or a.spatial_audit or a.omit_quadrant is not None):
+        p.error("SBF inputs require full plane Sersic scene without other audits")
     if a.grouping_audit and (a.radial_holdout or a.spatial_audit or a.omit_quadrant is not None
             or a.joint_sky!="plane" or a.radial_family not in ("SERSIC","TYPE_II")):
         p.error("Grouping audit requires full plane sky and SERSIC or TYPE_II")
@@ -379,6 +383,23 @@ def main():
             sky=sky.tolist(),start=start.tolist(),aperture_edges=edges)),flush=True)
     if a.preflight_only:return 0
     out=run_reviewed_fixed_scene(inp,**recipe)
+    sbf_inputs=None
+    if a.sbf_inputs:
+        from lsbpipe.photometry.sbf_diagnostic import build_reviewed_sbf_inputs
+        spatial_parent=root/"bk5n-14g6c-plane-full-native-workflow-20261206T214602682929Z.zip"
+        spatial_sha="69d4cecb7c98942dfeb8cab9cc50f523bc4d154533795f56ce38f697311e470d"
+        if file_sha(spatial_parent)!=spatial_sha:
+            raise ValueError("Exact admitted spatial parent required")
+        with zipfile.ZipFile(spatial_parent) as z:
+            if z.testzip() is not None:raise ValueError("Spatial parent CRC failure")
+            prior=json.loads(z.read("result.json"))
+        if prior["input_evidence"]!=inp.evidence() or prior["recipe_sha256"]!=out["recipe_sha256"]:
+            raise ValueError("SBF parent recipe or target differs")
+        np.testing.assert_allclose(out["fit"]["parameters"],prior["fit"]["parameters"],rtol=1e-10,atol=1e-12)
+        sbf_inputs=build_reviewed_sbf_inputs(inp,out,pieces,union,expected_review_sha256=inp.review_sha256,
+                         expected_recipe_sha256=out["recipe_sha256"])
+        if file_sha(spatial_parent)!=spatial_sha:raise ValueError("Spatial parent changed")
+        sbf_inputs[0].update(parent_archive_sha256=spatial_sha,git_commit=head)
     radial_audit=None
     radial_parent=None
     grouping_audit=None
@@ -446,6 +467,27 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=head:
         raise ValueError("Checkout changed")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    if sbf_inputs is not None:
+        summary,arrays=sbf_inputs;summary["originals_unchanged"]=True
+        dest=root/f"bk5n-sbf01-native-inputs-{stamp}.zip"
+        payload=json.dumps(summary,sort_keys=True,allow_nan=False,separators=(",",":")).encode("utf-8")
+        data=io.BytesIO();np.savez_compressed(data,**arrays);raw=data.getvalue()
+        hashes={"result.json":hashlib.sha256(payload).hexdigest(),"arrays.npz":hashlib.sha256(raw).hexdigest()}
+        manifest=dict(schema="desidera.reviewed-sbf-inputs-manifest/1",status=summary["status"],
+                      files_sha256=hashes,parent_recipe_sha256=summary["parent_recipe_sha256"])
+        with zipfile.ZipFile(dest,"x",compression=zipfile.ZIP_STORED) as z:
+            z.writestr("result.json",payload);z.writestr("arrays.npz",raw)
+            z.writestr("manifest.json",json.dumps(manifest,sort_keys=True))
+        with zipfile.ZipFile(dest) as z:
+            if z.testzip() is not None or any(hashlib.sha256(z.read(k)).hexdigest()!=v for k,v in hashes.items()):
+                raise ValueError("SBF inputs ZIP integrity failure")
+        print("BK5N_SBF01_RESULT",json.dumps(dict(archive=str(dest),sha256=file_sha(dest),
+              status=summary["status"],size_bytes=dest.stat().st_size,
+              apertures={b:{k:v["pixels"] for k,v in a.items()} for b,a in summary["aperture_spectra"].items()},
+              sky_pieces=[dict(band=v["band"],brick=v["brick"],safe=v["requested_safe_pixels"])
+                          for v in summary["sky_pieces"]],distance_measured=False,originals_unchanged=True),
+              allow_nan=False),flush=True)
+        return 0
     if grouping_audit is not None:
         dest=root/f"bk5n-14g6d1-{a.radial_family.lower()}-grouping-audit-{stamp}.zip"
         grouping_audit["originals_unchanged"]=True

@@ -1549,3 +1549,29 @@ def test_reviewed_grouping_audit_synthetic():
         np.testing.assert_allclose(sum(row["area_weights"]),len(out["grouping"]["counts"]),rtol=1e-12)
     assert {r["weight_policy"] for r in audit["trials"]}=={"UNIT_GROUP","STRATUM_AREA"}
     assert len(audit["trials"])== (6 if k==args["coarse_tile_size"] else 8)
+
+def test_reviewed_sbf_native_input_receipt():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene
+    from lsbpipe.photometry.sbf_diagnostic import build_reviewed_sbf_inputs
+    inp,args,_=_fixed_joint_scene_fixture("POINT",joint=True,reference=(0.,0.,.78,22.))
+    pieces=_multibrick_sky_fixture(inp)
+    args.update(geometry_mode="SHARED_FREE",external_sky_pieces=pieces,
+                expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces))
+    out=run_reviewed_fixed_scene(inp,**args)
+    kw=dict(expected_review_sha256=inp.review_sha256,expected_recipe_sha256=out["recipe_sha256"])
+    s,a=build_reviewed_sbf_inputs(inp,out,pieces,args["catalogue_mask"],**kw)
+    assert s["status"]=="INPUT_DIAGNOSTIC_NOT_ADOPTED"
+    assert not s["distance_measured"] and not s["external_controls_independent"]
+    np.testing.assert_array_equal(a["target_common_support"],inp.common_support)
+    for j,b in enumerate(inp.band_order):
+        p="target_"+b+"_";mask=inp.common_support
+        res=a[p+"image_nMgy"]-a[p+"convolved_model_nMgy"]-a[p+"compact_model_nMgy"]-a[p+"sky_model_nMgy"]
+        np.testing.assert_allclose(res[mask],0.,atol=1e-7)
+        assert s["aperture_spectra"][b]["5_20_reviewed"]["pixels"]>0
+        np.testing.assert_array_equal(a[p+"psf_kernel"],inp.psfs[j].kernel)
+    for v in s["sky_pieces"]:
+        p=v["prefix"];mask=a[p+"safe"];lab=a[p+"fit_group_labels"]
+        assert not np.any((lab>=0)&~mask)
+        np.testing.assert_allclose(a[p+"residual_nMgy"][mask],0.,atol=1e-7)
+    with pytest.raises(ValueError,match="catalogue stratum"):
+        build_reviewed_sbf_inputs(inp,out,pieces,~args["catalogue_mask"],**kw)
