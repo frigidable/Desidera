@@ -27,6 +27,40 @@ BRICKS = ("1508p682", "1515p682")
 BANDS = ("g", "r")
 MAX_CROP_PIXELS = 8_000_000
 
+# SBF01 archive names are a separate contract from NativeBandFrame attributes.
+PARENT_PIXEL_KEYS = {
+    "image_nMgy": "image_nMgy",
+    "invvar_nMgy2": "ivar_nMgy2",
+    "nexp": "nexp",
+}
+
+
+def verify_parent_pixel_values(arrays, old, prefix, safe):
+    """Compare the exact archived samples, including the IVAR name translation."""
+    for native_key, archived_key in PARENT_PIXEL_KEYS.items():
+        parent_key = prefix + archived_key
+        original = np.asarray(arrays[native_key])
+        archived = old[parent_key]
+        if original.shape != safe.shape or archived.shape != safe.shape:
+            raise ValueError("Pixel shape differs: " + parent_key)
+        np.testing.assert_array_equal(original[safe], archived[safe],
+                                      err_msg="SBF01 pixel mismatch: " + parent_key)
+
+
+def validate_parent_inventory(old, pieces):
+    """Fail before exporting if any required SBF01 array name is absent."""
+    required = {"target_group_labels", "target_common_support",
+                "target_catalogue_stratum"}
+    for v in pieces:
+        prefix = v["prefix"]
+        required.update(prefix + k for k in PARENT_PIXEL_KEYS.values())
+        suffixes = ("valid", "maskbits") if v["role"] == "target" else (
+            "safe", "fit_group_labels")
+        required.update(prefix + k for k in suffixes)
+    missing = required - set(old.files)
+    if missing:
+        raise ValueError("Missing SBF01 arrays: " + ", ".join(sorted(missing)))
+
 
 def sha(path):
     h = hashlib.sha256()
@@ -118,6 +152,7 @@ def main():
     try:
         with np.load(io.BytesIO(data), allow_pickle=False) as old, zipfile.ZipFile(
                 temporary, "x", compression=zipfile.ZIP_STORED, allowZip64=True) as out:
+            validate_parent_inventory(old, pieces)
 
             def put(name, payload):
                 out.writestr(name, payload)
@@ -168,8 +203,7 @@ def main():
                             np.testing.assert_array_equal(old[prefix+"maskbits"], f.maskbits[sl])
                         arrays = {k: np.asarray(getattr(f, k)[sl]) for k in
                                   ("image_nMgy", "invvar_nMgy2", "nexp", "maskbits", "valid")}
-                        for k in ("image_nMgy", "invvar_nMgy2", "nexp"):
-                            np.testing.assert_array_equal(arrays[k][safe], old[prefix+k][safe])
+                        verify_parent_pixel_values(arrays, old, prefix, safe)
                         arrays["prior_safe"] = safe
                         arrays["owned"] = ~f.mask_reasons["NPRIMARY"][sl]
                         if is_target:
