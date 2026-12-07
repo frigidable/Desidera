@@ -1357,7 +1357,7 @@ def native_radial_family_prediction(operator,pars,node,spec,*,grid_id):
 
 
 def fit_conditional_radial_family(data,sigma,operators,template,counts,X,external,
-                                  start,floor,node,area,bands,degree,*,grid_id,family):
+                                  start,floor,node,area,bands,degree,*,grid_id,family,target_loss_weights=None):
     """Experimental alternative profile fit on supplied training rows only.
 
     Same standardized joint target soft-L1 and scalar external soft-L1,
@@ -1367,7 +1367,20 @@ def fit_conditional_radial_family(data,sigma,operators,template,counts,X,externa
     is returned separately. No calibrated likelihood or covariance.
     """
     from .radial_models import radial_holdout_family_spec,radial_holdout_family_total
-    spec=radial_holdout_family_spec(family,start)
+    # Separate experimental Sersic path for weighted discretization
+    # audits. The historical solver remains unchanged.
+    sersic=family=="SERSIC"
+    if sersic:
+        p0=np.asarray(start,float)
+        if (p0.shape!=(2,3) or not np.isfinite(p0).all() or np.any(p0<=[.0001,5.,.35])
+                or np.any(p0>=[2.,120.,4.])):
+            raise ValueError("Interior original Sersic starts required")
+        spec=dict(parameter_names=["I0","Re","n"],lower=[.0001,5.,.35],upper=[2.,120.,4.],
+                  starts=[p0.tolist(),p0.tolist()])
+    else:
+        spec=radial_holdout_family_spec(family,start)
+    def prediction(op,p,gn):
+        return _variable_geometry_prediction(op,p,gn) if sersic else _radial_family_prediction(op,p,gn,spec)
     data,sigma,X,floor,node=map(lambda v:np.asarray(v,float),(data,sigma,X,floor,node))
     counts=np.asarray(counts);bands=tuple(bands)
     if (len(bands)!=2 or len(set(bands))!=2 or data.ndim!=2 or data.shape[1]!=2
@@ -1379,6 +1392,10 @@ def fit_conditional_radial_family(data,sigma,operators,template,counts,X,externa
             or not np.isfinite(area) or area<=0 or degree not in ("constant","plane")
             or set(operators)!=set(bands) or set(external)!=set(bands)):
         raise ValueError("Invalid aligned alternative radial training operands")
+    weights=np.ones(len(data)) if target_loss_weights is None else np.asarray(target_loss_weights,float)
+    if weights.shape!=(len(data),) or not np.isfinite(weights).all() or np.any(weights<=0):
+        raise ValueError("Positive aligned target loss weights required")
+    root_weights=np.repeat(np.sqrt(weights),2)
     ops=[_geometry_adjoint_operands(operators[b],grid_id,counts) for b in bands]
     has=template is not None
     if has:
@@ -1415,11 +1432,11 @@ def fit_conditional_radial_family(data,sigma,operators,template,counts,X,externa
         p=np.exp(z[:base].reshape(2,np_))
         c=z[end:gstart].reshape(2,k)*units[:,None]
         gn=np.array([node[0]+z[gstart],node[1]+z[gstart+1],z[gstart+2],node[3]+z[gstart+3]])
-        gal=np.column_stack([_radial_family_prediction(ops[j],p[j],gn,spec) for j in range(2)])
+        gal=np.column_stack([prediction(ops[j],p[j],gn) for j in range(2)])
         comp=template*z[base:end] if has else np.zeros_like(gal)
         bg=X[:,:k]@c.T
         pred=np.concatenate([(gal+comp+bg).ravel(),*[
-            np.concatenate([_radial_family_prediction(op,p[j],gn,spec) for op in eo])+E@c[j]
+            np.concatenate([prediction(op,p[j],gn) for op in eo])+E@c[j]
             for j,(_,_,E,eo) in enumerate(ext)]])
         return p,c,gn,gal,comp,bg,pred
     def penalty(z):
@@ -1427,7 +1444,11 @@ def fit_conditional_radial_family(data,sigma,operators,template,counts,X,externa
             return np.empty(0)
         return np.sqrt(spec["spline_log_slope_penalty_weight"])*np.diff(z[:base].reshape(2,np_)[:,1:],axis=1).ravel()
     def data_residual(pred):
-        return conditional_profiled_residuals(pred,yall,sigall,no_profile,band_order=bands)
+        rr=conditional_profiled_residuals(pred,yall,sigall,no_profile,band_order=bands)
+        # Multiply the already transformed loss: do not change the
+        # standardized residual or the soft-L1 transition scale.
+        rr[:2*len(data)]*=root_weights
+        return rr
     def objective(z):
         return np.r_[data_residual(parts(z)[-1]),penalty(z)]
     shifts=([0.,0.,node[2],0.],[3.,-3.,max(.3,node[2]-.07),12.])
@@ -1459,7 +1480,12 @@ def fit_conditional_radial_family(data,sigma,operators,template,counts,X,externa
                 science_adopted=False,covariance_calibrated=False,independent_validation=False)
     if result["status"]!=STATUS:return result
     try:
-        flux=np.array([radial_holdout_family_total(row,spec,axis_ratio=gn[2],pixel_area_arcsec2=area) for row in p])
+        if sersic:
+            from scipy.special import gammaincinv,gammaln
+            flux=np.array([2*np.pi*gn[2]*i0/area*n*re**2*
+                        np.exp(gammaln(2*n)-2*n*np.log(gammaincinv(2*n,.5))) for i0,re,n in p])
+        else:
+            flux=np.array([radial_holdout_family_total(row,spec,axis_ratio=gn[2],pixel_area_arcsec2=area) for row in p])
     except ValueError:
         return dict(result,status="BLOCKED_MODEL_INTEGRAL")
     result.update(parameters=p,geometry_node=gn,sky_coefficients_nMgy_pix=c,

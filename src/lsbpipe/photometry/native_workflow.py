@@ -1949,3 +1949,197 @@ def run_reviewed_radial_holdout(inputs,result,*,expected_review_sha256,expected_
                 correlated_noise_not_excluded=True,full_data_fit_used_as_start=False,
                 outermost_interval_open_ended_on_reviewed_support=True)
 
+def _stratum_area_weights(reference_counts,reference_strata,counts,strata):
+    """Preserve the original total unit-group weight per support stratum.
+
+    Constant area density within each stratum. Weight the transformed
+    robust loss, not sigma; external sky weights remain unity. This is
+    a sensitivity hypothesis, not a covariance model or calibrated likelihood.
+    """
+    a,b,c,e=map(np.asarray,(reference_counts,reference_strata,counts,strata))
+    if (a.ndim!=1 or c.ndim!=1 or a.shape!=b.shape or c.shape!=e.shape
+            or any(v.dtype.kind not in "iu" for v in (a,b,c,e))
+            or np.any(a<=0) or np.any(c<=0) or set(b)!=set(e)):
+        raise ValueError("Invalid stratum-area weight census")
+    weights=np.zeros(len(c),float)
+    for k in np.unique(b):
+        before=b==k;after=e==k
+        if a[before].sum()!=c[after].sum():
+            raise ValueError("Stratum measured area changed")
+        weights[after]=c[after]*float(before.sum())/a[before].sum()
+        np.testing.assert_allclose(weights[after].sum(),before.sum(),rtol=1e-12,atol=1e-12)
+    return weights
+
+
+def run_reviewed_grouping_audit(inputs,result,*,expected_review_sha256,expected_recipe_sha256,
+                                fine_mask,catalogue_mask,coarse_sizes,boundaries_arcsec,
+                                radial_family="SERSIC",max_response_elements=30_000_000):
+    """Full-support discretization stress test on identical native pixels.
+
+    Unit group and area-normalized loss hypotheses, original frozen starts,
+    same finite PSFs and external sky operands. Evaluate every admitted fit
+    on ONE fixed ring-split native group partition, not on its training
+    partition. This is an in-sample sensitivity test, not cross-validation.
+    No scientific adoption or calibrated covariance.
+    """
+    from scipy.signal import fftconvolve
+    from .spatial_inference import (native_hybrid_scene_groups,native_hybrid_group_means,
+        build_native_geometry_adjoint,fit_conditional_joint_sky,fit_conditional_radial_family,
+        conditional_profiled_residuals)
+    from .radial_models import sersic_intensity,radial_holdout_family_spec,radial_holdout_family_intensity
+    from .native_annular_diagnostic import numeric_sha256
+    if not isinstance(inputs,ReviewedJointSceneInputs):
+        raise ValueError("Reviewed input required")
+    inputs.require_review(expected_review_sha256)
+    recipe=result["recipe"]
+    if (result["input_evidence"]!=inputs.evidence() or result["recipe_sha256"]!=expected_recipe_sha256
+            or _review_json_sha(recipe)!=expected_recipe_sha256 or result["status"]!=STATUS
+            or recipe["geometry_mode"]!="SHARED_FREE" or recipe["profile_outer"]
+            or recipe["sky_mode"]!="JOINT_REVIEWED_NATIVE_SKY_PIECES"
+            or recipe["joint_sky"]["omit_quadrant"] is not None):
+        raise ValueError("Admitted full multibrick reference required")
+    if (radial_family not in ("SERSIC","TYPE_II") or not isinstance(coarse_sizes,(list,tuple))
+            or not coarse_sizes or any(type(k) is not int or k<2*recipe["fine_tile_size"]
+                   or k%(2*recipe["fine_tile_size"]) for k in coarse_sizes)
+            or len(set(coarse_sizes))!=len(coarse_sizes)
+            or type(max_response_elements) is not int or max_response_elements<=0):
+        raise ValueError("Explicit family, aligned coarse grids and response budget required")
+    support=inputs.common_support
+    fine,cat=map(np.asarray,(fine_mask,catalogue_mask))
+    if (fine.shape!=support.shape or cat.shape!=support.shape or fine.dtype.kind!="b" or cat.dtype.kind!="b"
+            or native_boolean_mask_sha256(fine)!=recipe["fine_mask_sha256"]
+            or native_boolean_mask_sha256(cat)!=recipe["catalogue_mask_sha256"]):
+        raise ValueError("Grouping audit masks differ from original reviewed recipe")
+    east,north,radius=_joint_reference_coordinates(inputs)
+    bands=inputs.band_order;grid=inputs.grid_id
+    origin=tuple(recipe["origin"]);ft=recipe["fine_tile_size"];ct=recipe["coarse_tile_size"]
+    original=result["grouping"]
+    replay=native_hybrid_scene_groups(support,fine,cat,origin=origin,fine_tile_size=ft,
+                       coarse_tile_size=ct,grid_id=grid)
+    np.testing.assert_array_equal(original["groups"],replay["groups"])
+    ref,ref_keys=_split_radial_groups(original,support,radius,boundaries_arcsec)
+    # Physical strata are fixed masks, not a property inferred from data.
+    strata_image=np.where(fine,0,1+cat.astype(int))
+    def strata(g):
+        ids=g["groups"][support];n=g["counts"]
+        val=np.bincount(ids,weights=strata_image[support],minlength=len(n))/n
+        v=val.astype(int)
+        np.testing.assert_array_equal(strata_image[support],v[ids])
+        return v
+    reference_strata=strata(original)
+    kernels={b:p.kernel for b,p in zip(bands,inputs.psfs)}
+    floor=np.asarray(recipe["coherent_floor_nMgy_pix"]);start=np.asarray(recipe["start"])
+    external=result["external_sky_operands"];degree=recipe["joint_sky"]["degree"]
+    area=inputs.frames[0].local_pixel_area_arcsec2
+    gn0=inputs.reference_geometry;node=np.array([gn0.east_arcsec,gn0.north_arcsec,gn0.q,gn0.pa_deg])
+    compact_spec=recipe["compact_hypothesis"]
+    compact=None if compact_spec["mode"]=="GALAXY_ONLY" else compact_spec
+    templates,_,_=_joint_compact_template(inputs,compact,kernels)
+    imgs={f.band:f.image_nMgy for f in inputs.frames};ivars={f.band:f.invvar_nMgy2 for f in inputs.frames}
+    def means(g,m):
+        return native_hybrid_group_means(g,m,band_order=bands,grid_id=grid)["mean"]
+    def stats(g):
+        v=native_hybrid_group_means(g,imgs,band_order=bands,grid_id=grid,ivars=ivars)
+        raw=v["mean"];formal=v["formal_mean_variance"]
+        np.testing.assert_allclose(g["counts"]@raw,result["observed_raw_support_nMgy"],rtol=1e-10,atol=1e-9)
+        return raw,formal,np.sqrt(formal+floor[None,:]**2)
+    eval_raw,eval_var,eval_sigma=stats(ref)
+    spec=None if radial_family=="SERSIC" else radial_holdout_family_spec(radial_family,start)
+    retained=recipe["joint_sky"]["combined_response_entry_bound"]
+    rows=[]
+    def evaluate(fit,g):
+        p=fit["parameters"];gn=fit["geometry_node"];c=fit["sky_coefficients_nMgy_pix"]
+        x=east-gn[0];y=north-gn[1];pa=np.deg2rad(gn[3])
+        r=np.hypot(x*np.sin(pa)+y*np.cos(pa),(x*np.cos(pa)-y*np.sin(pa))/gn[2])
+        nodes=np.arange(0,np.ceil(r.max()*4)/4+.251,.25)
+        gal={};comp={};sky={};res={}
+        for j,b in enumerate(bands):
+            intensity=(sersic_intensity(nodes,*p[j]) if spec is None else
+                            radial_holdout_family_intensity(nodes,p[j],spec))
+            gal[b]=fftconvolve(np.interp(r,nodes,intensity),kernels[b],mode="same")
+            comp[b]=np.zeros_like(r) if templates is None else templates[b]*fit["compact_flux_nMgy"][j]
+            sky[b]=np.full_like(r,c[j,0])
+            if c.shape[1]==3:sky[b]+=c[j,1]*east/100.+c[j,2]*north/100.
+            res[b]=imgs[b]-gal[b]-comp[b]-sky[b]
+        for m,k in ((gal,"galaxy_mean"),(comp,"compact_mean"),(sky,"sky_mean"),(res,"residual")):
+            np.testing.assert_allclose(means(g,m),fit["target_"+k+"_nMgy_pix"],rtol=1e-10,atol=1e-12)
+        rr=means(ref,res);gg=means(ref,gal);cc=means(ref,comp);ss=means(ref,sky)
+        np.testing.assert_allclose(rr,eval_raw-gg-cc-ss,rtol=1e-10,atol=1e-12)
+        v=conditional_profiled_residuals(rr.ravel(),np.zeros(rr.size),eval_sigma.ravel(),
+                     np.zeros(len(rr),bool),band_order=bands)
+        rings=[]
+        for k in np.unique(ref_keys[:,1]):
+            keep=ref_keys[:,1]==k;n=ref["counts"][keep]
+            rings.append(dict(interval=int(k),pixels=int(n.sum()),residual_nMgy=(n@rr[keep]).tolist(),
+                diffuse_observed_nMgy=(n@(eval_raw-cc-ss)[keep]).tolist(),model_nMgy=(n@gg[keep]).tolist()))
+        return dict(common_evaluation_data_loss=float(v@v),
+                    common_evaluation_conditional_rms=np.sqrt(np.mean((rr/eval_sigma)**2,axis=0)).tolist(),
+                    common_group_residual_nMgy_pix=rr.tolist(),rings=rings)
+    configs=[("ORIGINAL",ct,0,original),("RADIAL_SPLIT",ct,0,ref)]
+    # Build candidate partitions lazily, not all image-sized labels at once.
+    configs.extend(("GRID",k,shift,None) for k in coarse_sizes for shift in (0,k//2)
+                   if (k,shift)!=(ct,0))
+    for kind,k,shift,given in configs:
+        group=given if given is not None else native_hybrid_scene_groups(support,fine,cat,
+            origin=(origin[0]+shift,origin[1]+shift),fine_tile_size=ft,coarse_tile_size=k,grid_id=grid)
+        n=group["counts"];st=strata(group)
+        # Since shifts are multiples of fine tile size, the fine pixel
+        # partition itself must remain unchanged (IDs may be renumbered).
+        ids=group["groups"][support&fine];old=original["groups"][support&fine]
+        if len(np.unique(np.column_stack((ids,old)),axis=0))!=len(np.unique(old)) and kind!="RADIAL_SPLIT":
+            raise ValueError("Candidate changed fine partition")
+        weights=_stratum_area_weights(original["counts"],reference_strata,n,st)
+        entry=sum(_joint_geometry_entry_bound(group,kernels[b]) for b in bands)
+        base=dict(kind=kind,coarse_tile_size=k,origin_shift_xy=[shift,shift],n_groups=len(n),
+              n_pixels=int(n.sum()),group_labels_sha256=numeric_sha256(group["groups"]),
+              group_pixel_counts=n.tolist(),group_strata=st.tolist(),response_entry_bound=entry,
+              area_weights=weights.tolist())
+        if retained+entry>max_response_elements:
+            rows.append(dict(base,status="BLOCKED_RESPONSE_BUDGET",weight_policy=None));continue
+        raw,formal,sigma=stats(group)
+        base.update(group_data_sha256=numeric_sha256(raw),group_formal_variance_sha256=numeric_sha256(formal))
+        X=native_hybrid_group_means(group,{"e":east/100.,"n":north/100.},
+                            band_order=("e","n"),grid_id=grid)["mean"]
+        X=np.column_stack((np.ones(len(n)),X))
+        template=None if templates is None else means(group,templates)
+        ops={b:build_native_geometry_adjoint(group,kernels[b],east,north,grid_id=grid) for b in bands}
+        for policy,weight in (("UNIT_GROUP",None),("STRATUM_AREA",weights)):
+            if radial_family=="SERSIC" and weight is None:
+                fit=fit_conditional_joint_sky(raw,sigma,None,None,template,start,n,group["core"],
+                    X,external,floor,degree,np.zeros(len(n),bool),band_order=bands,grid_id=grid,
+                    axis_ratio=node[2],pixel_area_arcsec2=area,geometry_operators=ops,reference_node=node)
+            else:
+                fit=fit_conditional_radial_family(raw,sigma,ops,template,n,X,external,start,floor,node,
+                            area,bands,degree,grid_id=grid,family=radial_family,target_loss_weights=weight)
+            row=dict(base,weight_policy=policy,status=fit["status"],
+                fit_diagnostics={v:fit[v] for v in ("success","boundary","jacobian_rank","data_jacobian_rank",
+                    "n_parameters","scaled_condition","objective","all_start_objectives",
+                    "all_start_success","nfev") if v in fit})
+            if fit["status"]==STATUS:
+                row.update(parameters=fit["parameters"].tolist(),geometry_node=fit["geometry_node"].tolist(),
+                    compact_flux_nMgy=np.asarray(fit["compact_flux_nMgy"]).tolist(),
+                    sky_coefficients_nMgy_pix=fit["sky_coefficients_nMgy_pix"].tolist(),
+                    model_total_nMgy=fit["galaxy_total_nMgy"].tolist(),model_AB=fit["galaxy_AB"].tolist(),
+                    **evaluate(fit,group))
+            rows.append(row)
+        del ops
+    audit_recipe=dict(input_review_sha256=expected_review_sha256,parent_recipe_sha256=expected_recipe_sha256,
+        family=radial_family,coarse_sizes=list(coarse_sizes),shifts="ZERO_AND_HALF_TILE_BOTH_AXES",
+        reference_fine_tile=ft,reference_coarse_tile=ct,reference_origin=list(origin),
+        evaluation_boundaries_arcsec=list(map(float,boundaries_arcsec)),
+        evaluation_group_labels_sha256=numeric_sha256(ref["groups"]),
+        evaluation_data_sha256=numeric_sha256(eval_raw),evaluation_variance_sha256=numeric_sha256(eval_var),
+        reference_group_labels_sha256=numeric_sha256(original["groups"]),
+        weighting="UNIT_GROUP_VS_STRATUM_AREA_AFTER_ROBUST_TRANSFORM",
+        max_response_elements=max_response_elements,retained_response_entry_bound=retained,
+        start=recipe["start"],reference_geometry=node.tolist(),family_spec=spec)
+    return dict(schema="desidera.grouping-audit/1",status=STATUS if all(v["status"]==STATUS for v in rows)
+                    else "PARTIAL_DIAGNOSTIC_NOT_ADOPTED",
+        recipe=audit_recipe,recipe_sha256=_review_json_sha(audit_recipe),input_evidence=inputs.evidence(),
+        band_order=list(bands),reference_counts=original["counts"].tolist(),reference_strata=reference_strata.tolist(),
+        evaluation_group_counts=ref["counts"].tolist(),evaluation_group_radial_interval=ref_keys[:,1].tolist(),
+        evaluation_raw_mean_nMgy_pix=eval_raw.tolist(),evaluation_formal_variance=eval_var.tolist(),
+        evaluation_conditional_scale=eval_sigma.tolist(),trials=rows,
+        science_adopted=False,covariance_calibrated=False,independent_validation=False,
+        all_target_pixels_training=True,common_evaluation_is_in_sample=True,
+        external_sky_loss_unchanged=True,area_weight_is_not_covariance=True)

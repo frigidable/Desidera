@@ -1515,3 +1515,37 @@ def test_conditional_radial_family_synthetic(family):
     np.testing.assert_allclose(fit["galaxy_total_nMgy"],
         [radial_holdout_family_total(p,spec,axis_ratio=node[2],pixel_area_arcsec2=1.) for p in truth],rtol=1e-4)
     assert fit["objective"]<1e-5 and not fit["science_adopted"]
+
+def test_stratum_area_weights_preserve_subdivision_loss():
+    from lsbpipe.photometry.native_workflow import _stratum_area_weights
+    n=np.array([4,8,20]);s=np.array([0,1,1])
+    m=np.array([1,3,2,6,10,10]);v=np.array([0,0,1,1,1,1])
+    w=_stratum_area_weights(n,s,m,v)
+    np.testing.assert_allclose(w,[.25,.75,1./7,3./7,5./7,5./7])
+    old=_stratum_area_weights(n,s,n,s)
+    loss=np.array([5.,12.,3.])
+    np.testing.assert_allclose(w@np.repeat(loss,2),old@loss,rtol=1e-12)
+    with pytest.raises(ValueError,match="area changed"):
+        _stratum_area_weights(n,s,m+1,v)
+
+
+def test_reviewed_grouping_audit_synthetic():
+    from lsbpipe.photometry.native_workflow import run_reviewed_fixed_scene,run_reviewed_grouping_audit
+    inp,args,truth=_fixed_joint_scene_fixture("POINT",joint=True,reference=(0.,0.,.78,22.))
+    pieces=_multibrick_sky_fixture(inp)
+    args.update(geometry_mode="SHARED_FREE",external_sky_pieces=pieces,
+                expected_external_sky_sha256=tuple(p.review_sha256 for p in pieces))
+    out=run_reviewed_fixed_scene(inp,**args)
+    k=2*args["fine_tile_size"]
+    audit=run_reviewed_grouping_audit(inp,out,expected_review_sha256=inp.review_sha256,
+        expected_recipe_sha256=out["recipe_sha256"],fine_mask=args["fine_mask"],
+        catalogue_mask=args["catalogue_mask"],coarse_sizes=[k],boundaries_arcsec=[10.,15.,20.])
+    assert audit["status"]=="DIAGNOSTIC_NOT_ADOPTED"
+    assert audit["all_target_pixels_training"] and not audit["independent_validation"]
+    for row in audit["trials"]:
+        assert row["n_pixels"]==inp.common_support.sum()
+        np.testing.assert_allclose(row["parameters"],truth,rtol=1e-4,atol=1e-7)
+        np.testing.assert_allclose(row["common_group_residual_nMgy_pix"],0.,atol=1e-7)
+        np.testing.assert_allclose(sum(row["area_weights"]),len(out["grouping"]["counts"]),rtol=1e-12)
+    assert {r["weight_policy"] for r in audit["trials"]}=={"UNIT_GROUP","STRATUM_AREA"}
+    assert len(audit["trials"])== (6 if k==args["coarse_tile_size"] else 8)

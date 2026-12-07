@@ -217,8 +217,13 @@ def main():
     p.add_argument("--radial-holdout",action="store_true",help="14g.6c.2a: split-group radial prediction audit")
     p.add_argument("--radial-family",choices=("SERSIC","TYPE_II","TYPE_III","TRUNCATED_SERSIC","MONOTONE_LOG_SPLINE"),
                    default="SERSIC",help="One alternative family against the frozen radial control")
+    p.add_argument("--grouping-audit",action="store_true",help="14g.6d.1 full-support grouping stress audit")
+    p.add_argument("--audit-coarse-sizes",type=int,nargs="+",default=[16,32,64,128])
     a=p.parse_args()
-    if a.radial_family!="SERSIC" and not a.radial_holdout:
+    if a.grouping_audit and (a.radial_holdout or a.spatial_audit or a.omit_quadrant is not None
+            or a.joint_sky!="plane" or a.radial_family not in ("SERSIC","TYPE_II")):
+        p.error("Grouping audit requires full plane sky and SERSIC or TYPE_II")
+    if a.radial_family!="SERSIC" and not (a.radial_holdout or a.grouping_audit):
         p.error("--radial-family requires --radial-holdout")
     if a.radial_holdout and (a.joint_sky!="plane" or a.omit_quadrant is not None or a.spatial_audit):
         p.error("Radial holdout requires full --joint-sky plane without other audit flags")
@@ -376,6 +381,28 @@ def main():
     out=run_reviewed_fixed_scene(inp,**recipe)
     radial_audit=None
     radial_parent=None
+    grouping_audit=None
+    if a.grouping_audit:
+        from lsbpipe.photometry.native_workflow import run_reviewed_grouping_audit
+        radial_parent=root/"bk5n-14g6c2a-radial-holdout-20261206T222809820565Z.zip"
+        parent_sha="3f9d0f4f66f9ed5953f903a16b8f1b4418518dc20e55056429c9fd76c5f60e73"
+        if file_sha(radial_parent)!=parent_sha:raise ValueError("Exact radial control required")
+        with zipfile.ZipFile(radial_parent) as z:
+            if z.testzip() is not None:raise ValueError("Radial control CRC failure")
+            prior=json.loads(z.read("result.json"))
+        if (prior["input_evidence"]!=inp.evidence() or prior["recipe"]["parent_recipe_sha256"]!=out["recipe_sha256"]):
+            raise ValueError("Grouping control differs from reviewed full scene")
+        grouping_audit=run_reviewed_grouping_audit(inp,out,expected_review_sha256=inp.review_sha256,
+            expected_recipe_sha256=out["recipe_sha256"],fine_mask=fine,catalogue_mask=union,
+            coarse_sizes=a.audit_coarse_sizes,boundaries_arcsec=[30.,40.,50.,60.],
+            radial_family=a.radial_family,max_response_elements=30_000_000)
+        np.testing.assert_array_equal(grouping_audit["evaluation_group_counts"],prior["group_pixel_counts"])
+        np.testing.assert_array_equal(grouping_audit["evaluation_raw_mean_nMgy_pix"],prior["group_raw_mean_nMgy_pix"])
+        np.testing.assert_array_equal(grouping_audit["evaluation_formal_variance"],prior["group_formal_variance_nMgy_pix2"])
+        if grouping_audit["recipe"]["evaluation_group_labels_sha256"]!=prior["recipe"]["group_labels_sha256"]:
+            raise ValueError("Common evaluation partition differs")
+        if file_sha(radial_parent)!=parent_sha:raise ValueError("Radial control changed")
+        grouping_audit.update(parent_archive_sha256=parent_sha,git_commit=head)
     if a.radial_holdout:
         from lsbpipe.photometry.native_workflow import run_reviewed_radial_holdout
         radial_parent=root/"bk5n-14g6c-plane-full-native-workflow-20261206T214602682929Z.zip"
@@ -419,6 +446,24 @@ def main():
     if git("status","--porcelain") or git("rev-parse","HEAD")!=head:
         raise ValueError("Checkout changed")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    if grouping_audit is not None:
+        dest=root/f"bk5n-14g6d1-{a.radial_family.lower()}-grouping-audit-{stamp}.zip"
+        grouping_audit["originals_unchanged"]=True
+        payload=json.dumps(grouping_audit,sort_keys=True,allow_nan=False,separators=(",",":")).encode("utf-8")
+        digest=hashlib.sha256(payload).hexdigest()
+        manifest=dict(schema="desidera.grouping-audit-manifest/1",result_sha256=digest,
+                      recipe_sha256=grouping_audit["recipe_sha256"],status=grouping_audit["status"])
+        with zipfile.ZipFile(dest,"x",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("result.json",payload);z.writestr("manifest.json",json.dumps(manifest,sort_keys=True))
+        with zipfile.ZipFile(dest) as z:
+            if z.testzip() is not None or hashlib.sha256(z.read("result.json")).hexdigest()!=digest:
+                raise ValueError("Grouping audit ZIP integrity failure")
+        print("BK5N_14G6D1_RESULT",json.dumps(dict(archive=str(dest),sha256=file_sha(dest),
+            status=grouping_audit["status"],recipe_sha256=grouping_audit["recipe_sha256"],
+            trials=[{k:v[k] for k in ("kind","coarse_tile_size","origin_shift_xy","weight_policy","status",
+               "n_groups","model_AB","common_evaluation_data_loss") if k in v} for v in grouping_audit["trials"]],
+            originals_unchanged=True),allow_nan=False),flush=True)
+        return 0 if grouping_audit["status"]=="DIAGNOSTIC_NOT_ADOPTED" else 2
     if radial_audit is not None:
         label="14g6c2a" if a.radial_family=="SERSIC" else "14g6c2b-"+a.radial_family.lower()
         dest=root/f"bk5n-{label}-radial-holdout-{stamp}.zip"
