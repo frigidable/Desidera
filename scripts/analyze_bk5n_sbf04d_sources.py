@@ -62,6 +62,63 @@ def census(cat, support, x0, y0):
                 hist5=np.histogram(mag[sn >= 5], EDGES)[0].tolist())
 
 
+def point_recovery(data, kernel):
+    """Conditional r-only recovery near an already specified position.
+
+    Nonoverlapping control stamps, independent train/test subsets, local
+    plane projection, 25 centroid hypotheses, empirical 99th-percentile
+    null maximum. No actual full-field source detector or catalogue refit.
+    """
+    from scipy.ndimage import binary_erosion, shift
+
+    k = np.asarray(kernel, float)
+    if k.shape != (31, 31) or not np.isfinite(k).all() or not np.isclose(k.sum(), 1):
+        raise ValueError("Expected normalized empirical 31x31 PSF")
+    rng = np.random.default_rng(1904)
+    yy, xx = np.mgrid[-15:16, -15:16]
+    b = np.stack([np.ones_like(xx), xx, yy], -1).reshape(-1, 3)
+    templates = np.array([shift(k, (y, x), order=1, mode="constant").ravel()
+                          for y in range(-2, 3) for x in range(-2, 3)])
+    q = np.linalg.qr(b)[0]
+    t = templates - (templates @ q) @ q.T
+    t /= np.sum(t*t, axis=1)[:, None]
+    rows = []
+    for i in range(2):
+        a, g = data[f"sky_r_{i}.npz"], data[f"sky_g_{i}.npz"]
+        m = a["prior_safe"] & g["prior_safe"]
+        eligible = binary_erosion(m, structure=np.ones((31, 31)))
+        ny, nx = m.shape
+        dy, dx = rng.integers(0, 31, size=2)
+        pts = [(y,x) for y in range(15+dy, ny-15, 31)
+               for x in range(15+dx, nx-15, 31) if eligible[y,x]]
+        rng.shuffle(pts)
+        v = np.array([a["image_nMgy"][y-15:y+16,x-15:x+16].ravel() for y,x in pts])
+        n = len(v)
+        if n < 40:
+            raise ValueError("Insufficient disjoint control stamps")
+        split = n//2
+        null = v @ t.T
+        threshold = np.quantile(null[:split].max(axis=1), .99)
+        test = null[split:]
+        baseline = test.max(axis=1) > threshold
+        mags = np.arange(21, 25.01, .5)
+        recovery = []
+        for mag in mags:
+            flux = 10**(.4*(22.5-mag))
+            sim = []
+            for j in range(len(test)):
+                dy, dx = rng.uniform(-.5,.5,2)
+                inj = shift(k,(dy,dx),order=1,mode="constant")
+                inj /= inj.sum()
+                sim.append((test[j]+flux*(t@inj.ravel())).max() > threshold)
+            recovery.append(float(np.mean(sim)))
+        rows.append(dict(brick=i, stamps=n, train=split, test=n-split,
+                         threshold_nMgy=float(threshold),
+                         null_rate=float(baseline.mean()), magnitudes=mags.tolist(),
+                         fraction=recovery))
+    return rows
+
+
 def main():
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -143,8 +200,11 @@ def main():
             row.update(brick=brick, pixels=int(support.sum()), area_arcmin2=float(support.sum()*.068644/3600),
                        max_bxby_offset_pix=float(delta.max()))
             rows.append(row)
+        kernels = read_npz(ps, "kernels.npz")
+        recovery = point_recovery(data, kernels["r_empirical"])
     out = dict(status="SOURCE_CENSUS_NOT_ADOPTED", archive_sha256=SOURCE_SHA,
                safe_counts=counts, matches=matches, mag_edges=EDGES.tolist(), census=rows,
+               conditional_point_recovery=recovery,
                completeness_measured=False, distance_measured=False, science_adopted=False)
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(out, f, indent=2, allow_nan=False)
