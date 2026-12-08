@@ -345,3 +345,13 @@ moments; exact nonnegative distance/noise profiling, 1542 synthetic
 spectrum/policy fits. Raw library minima weakly discriminate injected
 libraries. No calibrated composite model test or actual BK5N fit.
 External receipt SHA256 ef816a05154759535940df34b3343346f218930c13314b23ff7d9b219f46862c.
+
+## 2026-12-08 — SBF11B integrated-color feasibility
+
+See [SBF11B color audit](../validation/BK5N_SBF11B_COLORS.md).
+All nonnegative mixtures of strict PARSEC rows fail the HSC color box;
+MIST hybrid can match both colors, but not within the selected old
+metal-support interval. 809 finite MIST templates pass the two color
+boxes, 143 additionally pass the V-light condition. Their central
+SBF ratios still differ; no statistical rejection or distance adoption.
+External receipt SHA256 9d4dfca30ee50ef98e244060915fea15293a885597230c6499158a633f6fb15b.
