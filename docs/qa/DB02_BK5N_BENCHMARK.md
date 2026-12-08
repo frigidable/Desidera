@@ -326,3 +326,13 @@ true noise excess, nominal 5% false positive rate is 96.423% fixed noise
 versus 10.706% profiled; grid-envelope profiled 5.188% on the five tested
 noise scales only. No astronomical detection, confidence interval or
 science adoption. Real SBF10A evidence still missing.
+
+## 2026-12-08 — SBF10E discrete confidence sets
+
+See [SBF10E joint confidence sets](../validation/BK5N_SBF10E_CONFIDENCE.md).
+121 signal nodes, five noise scales, 77440 calibration and 77440 test
+fits completed. Nominal 95% mean coverage at +20% noise .9031, envelope
+.9579. Finite discrete grid only; conditional on synthetic training model.
+Weak-g example rejects zero but retains all five nonzero auto-ratio grid
+values at 95%. No BK5N or population-model rejection. External full banks
+and summary hashes in the stage document. No science adoption.
