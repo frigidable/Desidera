@@ -293,3 +293,15 @@ Off-repository execution on the preserved source bytes: SBF06C synthetic invaria
 New opt-in numerical module `src/lsbpipe/photometry/sbf_closure.py` complements the existing `sbf_moments.py`. It does not replace the historical estimator, change the fitting objective, or modify production/GUI/CLI outputs. It implements distance-independent conservative auto/cross-ratio bounds for all nonnegative SSP mixtures, exact coherence extrema, relative PSD/constraint diagnostics and signed unconstrained estimates. Shared selection, filter system, and first/second-moment normalization are required; model-bound comparisons are not a calibrated likelihood. Boundary estimates are flagged, never interpreted as an intrinsic coherence measurement. No distance, correction, or p-value is returned.
 
 Verified on exact new source bytes in an isolated local Python environment: 11/11 tests in tests/test_sbf_closure.py passed, including randomized mixture and scaling invariants, exact interior mixture extremum, zero-cross case, invalid moments and PSD-boundary separation. Independently reproduced all 13 archived PARSEC/MIST groups from original moment arrays with maximum absolute difference 3.331e-16 in dimensionless bounds; all 12/16 constrained/PSD-boundary cases reproduced from original SBF05A rows. These are direct numerical tests, not full-repository tests. Full CI and exact-source replay of covariance exports remain pending. MIST hybrid and all earlier science limitations retained.
+
+## 2026-12-08 — SBF10A/B conditional statistical calibration
+
+See [SBF10A joint evidence](../validation/BK5N_SBF10A_JOINT_EVIDENCE.md)
+and [SBF10B calibration](../validation/BK5N_SBF10B_CALIBRATION.md).
+Full synthetic grid: 121 truths, 968 rows, 123904 attempted test fits;
+signed 0/61952 failures, legacy PSD 1006/61952 failures, ten additional
+returned solutions fail a stricter scaled PSD diagnostic. Synthetic noise
+is not a BK5N coadd noise model. Evidence export is implemented but the
+real archive replay has not been performed. No correction, detection
+significance or distance adopted. External synthetic grid SHA256
+aa464b4e3dd1678c05236fd4e17d768a7a33d28154677d48b428bf4630cbeda2.
