@@ -422,3 +422,12 @@ nearly coincide; source-only PSD fits slightly better in all eight
 rows when amplitudes unbounded. No empirical source-amplitude
 constraint or model-selection significance. Avoid double counting
 source power already included in external sky PSD. Science HOLD.
+
+## 2026-12-08 — SBF13D matched catalogue receipt audit
+
+See [SBF13D catalogue audit](../validation/BK5N_SBF13D_CATALOGUE_AUDIT.md).
+15 observed sources in 5–35 arcsec, 10.776/14.229 expected after depth
+matching; eight S/N>=5 and one PSF S/N>=5. Gross 22–26 flux-squared
+excess strongly control-dependent and not residual contamination.
+36 matched cell entries and 288 arrays verified. No adopted amplitude
+bound or distance. Science HOLD.
