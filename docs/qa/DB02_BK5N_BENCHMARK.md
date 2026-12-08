@@ -431,3 +431,12 @@ matching; eight S/N>=5 and one PSF S/N>=5. Gross 22–26 flux-squared
 excess strongly control-dependent and not residual contamination.
 36 matched cell entries and 288 arrays verified. No adopted amplitude
 bound or distance. Science HOLD.
+
+## 2026-12-08 — SBF13F individual source retention
+
+See [SBF13F audit](../validation/BK5N_SBF13F_RETENTION_AUDIT.md).
+22 unique sources, all centers excluded, frozen POINT 3541 negligible
+in fixed windows. Phase-independent bounds on saved point proxies
+are tiny except an unphysical point representation of central SER.
+Extended morphology, missing-source completeness and photon noise
+remain unconstrained; no correction or distance adoption.
