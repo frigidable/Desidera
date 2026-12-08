@@ -52,3 +52,18 @@ SBF12E grid automatically based on min/max fold ratios. First audit
 number of usable groups, residual spectral shape, spatial coverage,
 and correlation, then determine what nuisance hypotheses are supported
 by external sky and what target-transfer error is still unbounded.
+
+## Windows serialization correction
+
+The user executed SBF12F at 1291e6c. Both numerical sky-piece audits
+returned to main; JSON serialization then raised TypeError for a NumPy
+int64 in training_eligible (sum of NumPy boolean comparisons). The
+partially written output must be preserved under a different filename.
+Convert comparisons to Python bool before summing. Serialize the entire
+report with allow_nan=False before exclusively opening the output.
+Regression tests now exercise serialization of the full synthetic blocked
+result, failure before file creation, and refusal to overwrite existing
+files. No numerical method, selection, or science status changed.
+Both CI workflows for 1291e6c passed; corrected commit CI pending.
+Real sky results have not yet been received; do not interpret the failed
+write as a completed measurement. Rerun with the same frozen input.

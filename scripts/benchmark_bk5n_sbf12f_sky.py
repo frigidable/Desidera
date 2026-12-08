@@ -111,7 +111,7 @@ def blocked(x,m):
     for gi,gj in sorted({(t['i']//2,t['j']//2) for t in items}):
         held=[t for t in items if (t['i']//2,t['j']//2)==(gi,gj) and t['common']>=.1*T*T]
         train=[t for t in items if not (2*gi-1<=t['i']<=2*gi+2 and 2*gj-1<=t['j']<=2*gj+2)]
-        usable=[sum(t['den'][ch,L,L]>=.1*T*T for t in train) for ch in range(3)]
+        usable=[sum(bool(t['den'][ch,L,L]>=.1*T*T) for t in train) for ch in range(3)]
         rec=dict(group=[gi,gj],heldout_tiles=[[t['i'],t['j']] for t in held],training_tiles=[[t['i'],t['j']] for t in train],training_eligible=usable)
         if not held or min(usable)<4:
             folds.append(dict(rec,status='INSUFFICIENT_SUPPORT'));continue
@@ -151,6 +151,12 @@ def audit_arrays(d,summary):
     return result
 
 
+def write_report(out, report):
+    """Validate complete JSON before creating the exclusive output file."""
+    payload=json.dumps(report,indent=2,allow_nan=False)
+    with out.open('x',encoding='utf8') as f:f.write(payload)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--sbf-inputs',type=Path,required=True);p.add_argument('--output-dir',type=Path,required=True);a=p.parse_args()
     out=a.output_dir/'BK5N_SBF12F_sky_audit.json'
@@ -163,7 +169,7 @@ def main():
             d={k:ar[k] for k in ar.files if k.startswith(('sky_g_','sky_r_'))}
     result=audit_arrays(d,summary)
     report=dict(status='SPATIAL_SKY_TRANSFER_DIAGNOSTIC_NOT_ADOPTED',science_adopted=False,distance_measured=False,input_sha256=sha,frequency_centers=MID[SEL].tolist(),tile_size=T,group_size=2*T,guard=T,bricks=result,limitations=['Sky pixels already used in global scene fit; holdout only from noise PSD estimation.','Spatial folds share training data; neither tiles nor bricks asserted independent.','Pooled NEXP 3/4, fixed IVAR and safe masks; no additional target photon noise or contamination.','Ratios are descriptive out-of-block residual diagnostics, not calibrated nuisance bounds at galaxy.','No extrapolation from external sky to target or automatic restriction of p-value grid.'])
-    with out.open('x',encoding='utf8') as f:json.dump(report,f,indent=2,allow_nan=False)
+    write_report(out,report)
     print(out,hashlib.sha256(out.read_bytes()).hexdigest(),flush=True)
 
 if __name__=='__main__':main()
