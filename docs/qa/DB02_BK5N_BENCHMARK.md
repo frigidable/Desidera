@@ -395,3 +395,12 @@ bin shows systematic positive cross residual and auto shape mismatch.
 Exploratory deletion of that bin: 193544 GLS fits, nominal p<=.05 in
 all eight free-noise rows, differential 10% envelope only 1/8.
 No calibrated target nuisance bounds; no detection or distance adoption.
+
+## 2026-12-08 — SBF12I returned PSD variants
+
+See [SBF12I audit](../validation/BK5N_SBF12I_PSD_AUDIT.md).
+All 8 PSDs and 124 folds verified; 32 cosine has lowest descriptive
+heldout RMS in both bricks, reduces low-frequency residuals, increases
+target predicted low-frequency noise. 64 fixed-metric fits show lower
+SBF amplitudes and higher conditional distances. No new calibrated
+significance, no adoption. Source and evidence hashes documented.
