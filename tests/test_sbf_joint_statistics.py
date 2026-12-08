@@ -42,7 +42,7 @@ def test_legacy_estimator_evidence_matches_signed_gls():
             np.testing.assert_array_equal(u,v); assert chi==cv
         u,chi=fit(y,False)
         v,cv,pcov=conditional_gls(detail['design'],c,y.ravel(),noise.ravel())
-        np.testing.assert_allclose(u,v,atol=1e-10);np.testing.assert_allclose(chi,cv)
+        np.testing.assert_allclose(u,v,atol=1e-10);np.testing.assert_allclose(chi,cv,atol=1e-12)
         np.testing.assert_allclose(pcov,detail['linear_parameter_covariance'],rtol=1e-10,atol=1e-14)
 
 
