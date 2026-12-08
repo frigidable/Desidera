@@ -355,3 +355,10 @@ metal-support interval. 809 finite MIST templates pass the two color
 boxes, 143 additionally pass the V-light condition. Their central
 SBF ratios still differ; no statistical rejection or distance adoption.
 External receipt SHA256 9d4dfca30ee50ef98e244060915fea15293a885597230c6499158a633f6fb15b.
+
+## 2026-12-08 — SBF12A observational replay preflight
+
+See [SBF12A frozen replay](../validation/BK5N_SBF12A_REPLAY.md).
+Historical JSON verified, two original archive hashes missing in accessible
+files. Replay wrapper and scanner tests added. No real covariance recovered;
+status BLOCKED_MISSING_FROZEN_INPUTS. No science adoption.
