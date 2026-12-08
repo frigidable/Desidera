@@ -48,3 +48,27 @@ brick at each configuration (minimum finite rank 1/65); no calibrated
 significance or joint nuisance/selection correction yet. No adopted
 distance or continuous confidence set. Real image-level signal-dependent
 calibration remains required.
+
+## Local Windows preflight, 2026-12-08
+
+Both exact-commit CI workflows for 9999075 completed successfully.
+The user-provided terminal record confirms a fast-forward from f0d074a
+to 9999075 (19 commits), with no merge conflict. The subsequent local
+preflight scanned 2321 files with zero scan errors. Two frozen inputs
+matched exactly: bk5n-sbf01-native-inputs-20261207T113216610453Z.zip
+(arrays.npz) and BK5N_SBF05A_joint.json (historical reference).
+The sole missing input is the PSF archive with SHA256
+59166b2ecb6628f8782a090e89f86148f8e19f6600a36dd60885b7c40390662a.
+No replay was performed. Status remains BLOCKED_MISSING_FROZEN_INPUTS.
+
+Prior chat history identifies two plausible December 7 research archives,
+BK5N_SBF04A_diagnostic.zip and BK5N_SBF04BC_diagnostic.zip, as containing
+empirical PSF material. Neither archive's actual bytes or required
+SHA256 were recovered in this session; these are retrieval leads only.
+Retrieve and hash the original archive, not a repacked version. If
+neither matches, locate the exact input from the SBF04F/05A conversation.
+Earlier November PSF products are not verified substitutes. No need
+to repeat the broad local scan until a new candidate is retrieved.
+For a successful retry use a new output tag (e.g. BK5N_SBF12A_retry1)
+to preserve the previous blocked receipt. No new images, PSF selection,
+or science adoption.
