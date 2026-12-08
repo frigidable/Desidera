@@ -385,3 +385,13 @@ are not composite libraries. Noise grid is hypothetical, real-sky
 exchangeability remains unverified. Standalone audit rerun produced
 byte-identical JSON. Source/evidence hashes in stage documentation.
 Science HOLD.
+
+## 2026-12-08 — SBF12G real sky and frequency sensitivity
+
+See [SBF12G sky transfer](../validation/BK5N_SBF12G_SKY_TRANSFER.md).
+82 eligible sky tiles and 31 spatial groups audited. 26/31 groups
+within independent 10% scale box, all within 20%; lowest frequency
+bin shows systematic positive cross residual and auto shape mismatch.
+Exploratory deletion of that bin: 193544 GLS fits, nominal p<=.05 in
+all eight free-noise rows, differential 10% envelope only 1/8.
+No calibrated target nuisance bounds; no detection or distance adoption.
