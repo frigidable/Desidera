@@ -12,7 +12,7 @@ POINT_SHA='093446cb46584c999ae0d6c975a91c3020239c691d87696548c145c5b568cb37'
 
 def profile_pixels(shape,x,y,jac,re,e1,e2,n,order):
     jac=np.asarray(jac,float);e=np.hypot(e1,e2)
-    if not (0<re and 0<=e<.95 and .2<=n<=8) or not np.isfinite(jac).all() or abs(np.linalg.det(jac))<=0:
+    if not np.isfinite([re,e1,e2,n]).all() or not (0<re and 0<=e<.95 and .2<=n<=8) or not np.isfinite(jac).all() or abs(np.linalg.det(jac))<=0:
         raise ValueError('Invalid profile geometry')
     q=(1-e)/(1+e);pa=-.5*np.arctan2(e2,e1);bn=gammaincinv(2*n,.5)
     lognorm=2*n*np.log(bn)-np.log(2*np.pi*q*n*re**2)-gammaln(2*n)+np.log(abs(np.linalg.det(jac)))
@@ -102,7 +102,7 @@ def run(d,summary,meta,cat,ev,w,prior):
                 neighbor=w.pixel_to_world(np.array([x-.5,x+.5,x,x]),np.array([y,y,y-.5,y+.5]))
                 east,north=center.spherical_offsets_to(neighbor);E=east.arcsec;H=north.arcsec
                 jac=np.array([[E[1]-E[0],E[3]-E[2]],[H[1]-H[0],H[3]-H[2]]])
-                row.update(sersic_index=float(n),axis_ratio=float((1-np.hypot(e1,e2))/(1+np.hypot(e1,e2))) if np.isfinite([e1,e2]).all() else None,jacobian=jac.tolist())
+                row.update(sersic_index=fr(n),axis_ratio=float((1-np.hypot(e1,e2))/(1+np.hypot(e1,e2))) if np.isfinite([e1,e2]).all() else None,jacobian=jac.tolist())
                 p,checks,ok=render((N,N),u,v,jac,re,e1,e2,n,kernels,masks);row['quadrature_checks']=checks
                 if not ok:row['status']='BLOCKED_QUADRATURE';rows.append(row);continue
             else:row['status']='UNSUPPORTED_MORPHOLOGY';rows.append(row);continue
@@ -157,7 +157,6 @@ def main():
     with zipfile.ZipFile(a.sources) as z:
         s=json.loads(z.read('result.json'));pieces={v['member']:v for v in s['pieces']};meta=pieces['target_g.npz']
         if s['parent_sha256']!=PARENT or meta['window_xyxy']!=pieces['target_r.npz']['window_xyxy']:raise ValueError('Source grid identity differs')
-        g,r=[arrays(z.read('target_'+b+'.npz')) for b in ('g','r')]
         member=next(v['member'] for v in s['catalogues'] if v['brick']==meta['brick'])
         with fits.open(io.BytesIO(z.read(member)),memmap=False) as h:
             t=next(t for t in h if isinstance(t,fits.BinTableHDU)).data
@@ -168,7 +167,7 @@ def main():
     report=dict(status='EXTENDED_SOURCE_HYPOTHESIS_DIAGNOSTIC_NOT_ADOPTED',science_adopted=False,distance_measured=False,
         input_sha256=PARENT,source_sha256=SOURCE,recovery_sha256=RECOVERY,point_sha256=POINT_SHA,**run(d,summary,meta,cat,ev,w,json.loads(a.point_audit.read_text(encoding='utf8'))),
         limitations=['Analytic infinite Sersic hypotheses with local affine WCS and frozen finite PSF; not exact Tractor renderer or measured residual flux.',
-        'Additional primary-source candidates screened at 24 Re using conservative diagnostic pixel scale .20 arcsec/pixel, not an exhaustive tail bound; other bricks and undetected sources not included.',
+        'Additional primary-source candidates screened at 24 Re using diagnostic pixel scale .20 arcsec/pixel, not an exhaustive tail bound; other bricks and undetected sources not included.',
         'Nonpositive or invalid band flux set to zero only in diagnostic sum; blocked morphology or quadrature excluded and enumerated. No upper bound on missing power.',
         'Central SER 3540 retained separately as possible diffuse counterpart, not subtracted; DEV 3541 replacement subtracts existing POINT once. No actual refit, subtraction, new masks or science adoption.'])
     payload=json.dumps(report,indent=2,allow_nan=False)
