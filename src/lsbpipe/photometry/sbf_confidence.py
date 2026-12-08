@@ -8,7 +8,7 @@ from .sbf_detection import monte_carlo_p
 def profile_statistics(design, covariance, observations, offset, candidates):
     """Profile common nonnegative noise scale for each fixed PSD candidate.
 
-    Design columns gg,rr,gr,noise-minus-one. Output arrays (draw,candidate)
+    Columns gg,rr,gr,noise-minus-one. Output arrays (draw,candidate)
     bound the fixed-metric objective excess over the convex alternative.
     Bounds are numerical, not interval-arithmetic certificates.
     """
