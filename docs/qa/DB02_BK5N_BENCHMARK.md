@@ -404,3 +404,12 @@ heldout RMS in both bricks, reduces low-frequency residuals, increases
 target predicted low-frequency noise. 64 fixed-metric fits show lower
 SBF amplitudes and higher conditional distances. No new calibrated
 significance, no adoption. Source and evidence hashes documented.
+
+## 2026-12-08 — SBF12K finite PSD/scale null audit
+
+See [SBF12K null audit](../validation/BK5N_SBF12K_NULL_AUDIT.md).
+10240 base null draws verified; 2048008 certified GLS fits completed.
+All eight free-noise rows pass nominal and common scale envelopes,
+6/8 pass independent 10% and 0/8 independent 20% over all PSDs.
+No post-hoc selection of rows, no target transfer guarantee, no
+new distance coverage. Science HOLD. Reproducibility hashes recorded.
