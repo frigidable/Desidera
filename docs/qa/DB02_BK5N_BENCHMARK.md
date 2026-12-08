@@ -413,3 +413,12 @@ All eight free-noise rows pass nominal and common scale envelopes,
 6/8 pass independent 10% and 0/8 independent 20% over all PSDs.
 No post-hoc selection of rows, no target transfer guarantee, no
 new distance coverage. Science HOLD. Reproducibility hashes recorded.
+
+## 2026-12-08 — SBF13B response-identifiability audit
+
+See [SBF13B audit](../validation/BK5N_SBF13B_IDENTIFIABILITY.md).
+All eight response rows checked. Source and stellar spectral spans
+nearly coincide; source-only PSD fits slightly better in all eight
+rows when amplitudes unbounded. No empirical source-amplitude
+constraint or model-selection significance. Avoid double counting
+source power already included in external sky PSD. Science HOLD.
