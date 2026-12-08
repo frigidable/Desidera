@@ -336,3 +336,12 @@ fits completed. Nominal 95% mean coverage at +20% noise .9031, envelope
 Weak-g example rejects zero but retains all five nonzero auto-ratio grid
 values at 95%. No BK5N or population-model rejection. External full banks
 and summary hashes in the stage document. No science adoption.
+
+## 2026-12-08 — SBF11A joint population profiling
+
+See [SBF11A population profile](../validation/BK5N_SBF11A_POPULATION.md).
+19320 finite population rays from archived strict PARSEC and MIST hybrid
+moments; exact nonnegative distance/noise profiling, 1542 synthetic
+spectrum/policy fits. Raw library minima weakly discriminate injected
+libraries. No calibrated composite model test or actual BK5N fit.
+External receipt SHA256 ef816a05154759535940df34b3343346f218930c13314b23ff7d9b219f46862c.
