@@ -373,3 +373,15 @@ null ranks saturate at 1/65; no calibrated detection. MIST hybrid has
 lower finite-library profiled objective than PARSEC in every row; no
 population rejection or distance adoption. Evidence and source hashes
 recorded in the stage document.
+
+## 2026-12-08 — SBF12E independent image-bank audit
+
+See [SBF12E fixed-scene bank audit](../validation/BK5N_SBF12E_BANK_AUDIT.md).
+All 7424 base simulations and 1484816 convex fits audited. Nominal
+null rank 1/2049 for all 16 rows; independent 10% scale envelope
+15/16 p<=.05, independent 20% only 1/16. Free-noise rows all pass
+10% envelope. No population rejection: fixed injected references
+are not composite libraries. Noise grid is hypothetical, real-sky
+exchangeability remains unverified. Standalone audit rerun produced
+byte-identical JSON. Source/evidence hashes in stage documentation.
+Science HOLD.
