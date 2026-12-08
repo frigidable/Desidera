@@ -49,3 +49,65 @@ def test_legacy_estimator_evidence_matches_signed_gls():
 def test_unknown_evidence_schema():
     with pytest.raises(ValueError,match='schema'):
         audit_evidence({'schema':np.array('wrong')},{})
+
+
+def test_complete_conditional_receipt_and_corruption(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+    from benchmark_bk5n_sbf05a_joint import estimator
+    rng=np.random.default_rng(47)
+    half=40
+    truth=np.array([.003,.012,.0045])
+    tm=rng.uniform(.4,1.,(16,2,3,8))
+    e=tm.mean(0)
+    obs=e*truth[None,:,None]+.01
+    pixels=[19248,16925]
+    ev=dict(schema=np.array('DESIDERA_SBF05A_EVIDENCE_V1'),
+            channel_order=np.array(['gg','rr','gr']),truth=truth,
+            seed=np.array(70501),training_draws=np.array(half),
+            selected_bins=np.arange(2,10),mask_pixels=np.array(pixels),
+            templates=tm,observed=obs,input_sha256=np.array(['a'*64,'b'*64]))
+    report=dict(status='JOINT_CONDITIONAL_PSD_GLS_NOT_ADOPTED',
+                science_adopted=False,distance_measured=False,
+                draws_per_brick=2*half,templates=len(tm),seed=70501,
+                truth=truth.tolist(),input_sha256=['a'*64,'b'*64],
+                template_half_relative_difference=(np.linalg.norm(
+                    tm[:8].mean(0)-tm[8:].mean(0),axis=-1)/np.linalg.norm(e,axis=-1)).tolist(),rows=[])
+    for b in range(2):
+        pred=np.full_like(obs,.01)
+        mixed=obs+rng.normal(0,.0002,(2*half,*obs.shape))
+        ev.update({f'brick{b}_mixed':mixed,f'brick{b}_null':mixed-e*truth[None,:,None],
+                   f'brick{b}_noise_prediction':pred})
+        for i in range(2):
+            for shrink in (.1,.3):
+                for free in (False,True):
+                    detail={}
+                    fit,c=estimator(e[i],pred[i],mixed[:half,i].reshape(half,-1),shrink,free,evidence=detail)
+                    u,cu=fit(obs[i],False); p,cp=fit(obs[i])
+                    vu=np.array([fit(y,False)[0] for y in mixed[half:,i]])
+                    val=np.array([fit(y)[0] for y in mixed[half:,i]])
+                    detail.update(key=np.array([b,2*i,shrink,int(free)]),
+                                  observed_unconstrained=u,observed_physical=p,
+                                  validation_unconstrained=vu,validation_physical=val)
+                    ev.update({f"fit{len(report['rows']):02d}_{k}":v for k,v in detail.items()})
+                    report['rows'].append(dict(brick=b,dilation=2*i,pixels=pixels[i],
+                        shrink=shrink,free_noise=free,unconstrained=u,physical=p,
+                        chi2_unconstrained=cu,chi2_physical=cp,
+                        validation_mean=val.mean(0),validation_unconstrained_mean=vu.mean(0),
+                        validation_q16_q84=np.quantile(val,[.16,.84],axis=0),
+                        validation_sd=val.std(0,ddof=1),covariance_condition=np.linalg.cond(c)))
+    path=tmp_path/'receipt.npz'
+    np.savez_compressed(path,**ev)
+    with np.load(path,allow_pickle=False) as receipt:
+        result=audit_evidence(receipt,report)
+    assert len(result['rows'])==16 and not result['covariance_calibrated']
+    assert result['rows'][1]['conditional_linear_covariance'].shape==(4,4)
+    bad=ev.copy()
+    bad['fit00_covariance']=ev['fit00_covariance']*2
+    with pytest.raises(AssertionError):
+        audit_evidence(bad,report)
+    bad=ev.copy()
+    bad['input_sha256']=np.array(['c'*64,'b'*64])
+    with pytest.raises(ValueError,match='SHA256'):
+        audit_evidence(bad,report)

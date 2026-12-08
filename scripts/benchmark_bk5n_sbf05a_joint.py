@@ -109,6 +109,7 @@ def main():
     out=dict(status='JOINT_CONDITIONAL_PSD_GLS_NOT_ADOPTED',draws_per_brick=a.draws,templates=a.templates,seed=70501,truth=truth.tolist(),template_half_relative_difference=(np.linalg.norm(tm[:a.templates//2].mean(0)-tm[a.templates//2:].mean(0),axis=-1)/np.linalg.norm(E,axis=-1)).tolist(),rows=rows,science_adopted=False,distance_measured=False,limitations=['Fixed Gaussian signal and sky, fixed scene and catalogue masks; no adaptive selection correction.','Covariance estimated at one fiducial signal matrix; shrinkage sensitivity, not calibrated likelihood.','Symmetric clipped sky cross PSD; no photon noise or explicit differential contamination.','Common noise scale, if free (reported as scale minus one); no independent brick measurements.','Nonnegative PSD constraint and boundary estimates not calibrated detection significance.'])
     if evidence is not None:
         from lsbpipe.photometry.sbf_joint_statistics import audit_evidence
+        out['input_sha256']=[HASHES[0],HASHES[2]]
         audit_evidence(evidence, out)
         with a.evidence_output.open('xb') as f:np.savez_compressed(f,**evidence)
         out['evidence']={'schema':'DESIDERA_SBF05A_EVIDENCE_V1',

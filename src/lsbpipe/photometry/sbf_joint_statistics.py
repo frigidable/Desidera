@@ -68,12 +68,20 @@ def audit_evidence(evidence, report):
         raise ValueError("Unexpected sample/configuration census")
     def close(a, b):
         np.testing.assert_allclose(a, b, rtol=2e-8, atol=2e-11)
+    hashes=list(evidence['input_sha256'])
+    if len(hashes)!=2 or any(len(h)!=64 or any(ch not in '0123456789abcdef' for ch in h) for h in hashes):
+        raise ValueError('Invalid source SHA256')
+    if 'input_sha256' in report and hashes!=report['input_sha256']:
+        raise ValueError('Input SHA256 mismatch')
     close(evidence['truth'], report['truth'])
     close(evidence['seed'], report['seed'])
     tm = evidence['templates']
     obs = evidence['observed']
     if tm.ndim != 4 or tm.shape[0] != report['templates'] or tm.shape[1:3] != (2,3) or obs.shape != tm.shape[1:]:
         raise ValueError("Unexpected spectral shape")
+    bins=np.asarray(evidence['selected_bins'])
+    if bins.shape!=(obs.shape[-1],) or bins.dtype.kind not in 'iu' or np.any(bins<0) or np.any(np.diff(bins)<=0):
+        raise ValueError('Invalid selected bin indices')
     close(np.linalg.norm(tm[:len(tm)//2].mean(0)-tm[len(tm)//2:].mean(0),axis=-1)/
           np.linalg.norm(tm.mean(0),axis=-1),report['template_half_relative_difference'])
     expected_keys = [(b,d,s,int(f)) for b in range(2) for d in (0,2) for s in (.1,.3) for f in (False,True)]
