@@ -440,3 +440,11 @@ in fixed windows. Phase-independent bounds on saved point proxies
 are tiny except an unphysical point representation of central SER.
 Extended morphology, missing-source completeness and photon noise
 remain unconstrained; no correction or distance adoption.
+
+## 2026-12-09 — SBF13H extended hypothesis audit
+
+See [SBF13H audit](../validation/BK5N_SBF13H_EXTENDED_AUDIT.md).
+46/48 modeled, coherent noncentral full-flux auto power <0.018% of
+observed autos; 24 fixed-metric fits change rr by <0.08%. Two blocked
+sources, one missing g band; central SER separate, not a residual.
+No bound on all contamination or calibrated distance. Science HOLD.
