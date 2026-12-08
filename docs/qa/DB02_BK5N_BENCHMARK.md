@@ -316,3 +316,13 @@ half-quadratic gap 1.793e-9. Null bias and weak-g bias remain even with
 converged optimization. External grid SHA256
 f90d8be509f402a577598f94d88fab0c9cc99b76b6453277f40c00908947ca91.
 Historical solver unchanged; no real BK5N replay, no science adoption.
+
+## 2026-12-08 — SBF10D conditional detection
+
+See [SBF10D detection calibration](../validation/BK5N_SBF10D_DETECTION.md).
+368640 synthetic fits; no exceptions. Fixed-metric global PSD improvement
+with shared nuisance and conservative finite Monte Carlo ranks. At 20%
+true noise excess, nominal 5% false positive rate is 96.423% fixed noise
+versus 10.706% profiled; grid-envelope profiled 5.188% on the five tested
+noise scales only. No astronomical detection, confidence interval or
+science adoption. Real SBF10A evidence still missing.
