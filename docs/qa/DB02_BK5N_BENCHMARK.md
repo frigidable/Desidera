@@ -362,3 +362,14 @@ See [SBF12A frozen replay](../validation/BK5N_SBF12A_REPLAY.md).
 Historical JSON verified, two original archive hashes missing in accessible
 files. Replay wrapper and scanner tests added. No real covariance recovered;
 status BLOCKED_MISSING_FROZEN_INPUTS. No science adoption.
+
+## 2026-12-08 — SBF12B/C recovered real native-PSF covariance
+
+See [SBF12C recovered spectral audit](../validation/BK5N_SBF12C_OBSERVED_AUDIT.md).
+16 real conditional spectral covariances and 1040 observed/holdout fits
+independently audited; original SBF12A still blocked. SBF12B native scene
+PSF differs numerically from historical fingerprints. All 16 conditional
+null ranks saturate at 1/65; no calibrated detection. MIST hybrid has
+lower finite-library profiled objective than PARSEC in every row; no
+population rejection or distance adoption. Evidence and source hashes
+recorded in the stage document.
