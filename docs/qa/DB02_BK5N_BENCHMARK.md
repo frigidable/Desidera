@@ -305,3 +305,14 @@ is not a BK5N coadd noise model. Evidence export is implemented but the
 real archive replay has not been performed. No correction, detection
 significance or distance adopted. External synthetic grid SHA256
 aa464b4e3dd1678c05236fd4e17d768a7a33d28154677d48b428bf4630cbeda2.
+
+## 2026-12-08 — SBF10C convex PSD projection
+
+See [SBF10C numerical audit](../validation/BK5N_SBF10C_PSD.md).
+New opt-in projected convex solver: 61952/61952 test and 61952/61952
+calibration estimates certified numerically on the paired SBF10B synthetic
+grid; historical test failures exactly reproduced (1006). Max computed
+half-quadratic gap 1.793e-9. Null bias and weak-g bias remain even with
+converged optimization. External grid SHA256
+f90d8be509f402a577598f94d88fab0c9cc99b76b6453277f40c00908947ca91.
+Historical solver unchanged; no real BK5N replay, no science adoption.
