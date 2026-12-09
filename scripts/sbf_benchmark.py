@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import hashlib
+import http.client
+import urllib.error
 import json
 import math
 import os
@@ -241,9 +243,40 @@ def locked(cache):
         path.unlink()
 
 
+def transient_transfer_error(exc):
+    """Retry transport failures, never permanent HTTP or local integrity errors."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, BaseException) and transient_transfer_error(exc.reason)
+    return (isinstance(exc, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+            or (isinstance(exc, OSError)
+                and str(exc) == "Incomplete download: HTTP Content-Length mismatch"))
+
+
+def transfer_error(key, exc):
+    retry = transient_transfer_error(exc)
+    row = dict(relative_path=key, state="ERROR", error=str(exc),
+               error_type=type(exc).__name__, retryable=retry)
+    if isinstance(exc, urllib.error.HTTPError):
+        row["http_status"] = exc.code
+        # Honor integer Retry-After seconds; do not guess a delay for an
+        # HTTP-date or wait indefinitely on a throttled archive.
+        header = exc.headers.get("Retry-After") if exc.headers else None
+        if header is not None:
+            if header.strip().isdigit() and len(header.strip()) <= 5:
+                row["retry_after_seconds"] = int(header.strip())
+                if row["retry_after_seconds"] > 60:
+                    row["retryable"] = False
+            else:
+                row["retryable"] = False
+    return row
+
+
 def acquire(entry, cache, download, max_bytes):
     from lsbpipe.surveys.transfer import download_product
     key = entry["relative_path"]
+    transferring = False
     try:
         p = local_path(cache, entry)
         if p.exists():
@@ -256,9 +289,44 @@ def acquire(entry, cache, download, max_bytes):
                         size_bytes=p.stat().st_size, sha256=sha(p))
         if not download:
             return dict(relative_path=key, state="MISSING_LOCAL")
+        transferring = True
         return download_product(entry, cache, max_bytes=max_bytes)
-    except (OSError, ValueError, RuntimeError) as exc:
-        return dict(relative_path=key, state="ERROR", error=str(exc))
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+        row = transfer_error(key, exc)
+        if not transferring:
+            row["retryable"] = False
+        return row
+
+
+def retry_failed(entries, results, cache, max_bytes, retries):
+    """After parallel pass, retry only transient failures, serially.
+
+    A successful file is never fetched again. Each attempt uses the existing
+    atomic full-file transfer. The resource cap is stored bytes, not traffic.
+    """
+    if not 0 <= retries <= 3:
+        raise ValueError("Retry count must be in 0..3")
+    if len(entries) != len(results):
+        raise ValueError("Transfer inventory mismatch")
+    out = []
+    for entry, initial in zip(entries, results):
+        if entry["relative_path"] != initial["relative_path"]:
+            raise ValueError("Transfer inventory order differs")
+        row = dict(initial)
+        history = []
+        for attempt in range(retries):
+            if row["state"] != "ERROR" or not row.get("retryable", False):
+                break
+            history.append(dict(row))
+            delay = max(2 ** (attempt + 1), row.get("retry_after_seconds", 0))
+            print("Serial retry", attempt+1, "/", retries,
+                  entry["relative_path"], flush=True)
+            time.sleep(delay)
+            row = acquire(entry, cache, True, max_bytes)
+        if history:
+            row = dict(row, retry_history=history, retry_attempts=len(history))
+        out.append(row)
+    return out
 
 
 def acquisition_limits(entries, cache, args):
@@ -355,7 +423,8 @@ def run_plan(args):
     if not cache.is_dir() or not args.output.parent.is_dir() or args.output.exists():
         raise ValueError("Use an existing shared cache and unused output ZIP")
     if not (1 <= args.workers <= 4 and 1 <= args.max_file_mib <= 1900
-            and 0 <= args.max_new_files <= 300 and 0 < args.max_new_gib <= 100):
+            and 0 <= args.max_new_files <= 300 and 0 < args.max_new_gib <= 100
+            and 0 <= args.retries <= 3):
         raise ValueError("Invalid resource limits")
     start = time.perf_counter()
     with locked(cache):
@@ -364,6 +433,7 @@ def run_plan(args):
         if args.download:
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 results = list(pool.map(lambda e:acquire(e,cache,True,args.max_file_mib*MIB),entries))
+            results = retry_failed(entries,results,cache,args.max_file_mib*MIB,args.retries)
         else:
             results = [acquire(e,cache,False,args.max_file_mib*MIB) for e in entries]
         transfer_seconds = time.perf_counter()-start
@@ -377,7 +447,9 @@ def run_plan(args):
     report = dict(status="INPUT_PREFLIGHT_DIAGNOSTIC_NOT_ADOPTED" if complete else "INPUT_PREFLIGHT_INCOMPLETE",
         science_adopted=False, distance_measured=False, distance_Mpc=None,
         plan_sha256=plan["plan_sha256"], provenance=provenance(), download_authorized=args.download,
-        workers=args.workers, max_file_mib=args.max_file_mib,
+        workers=args.workers, retries=args.retries, retry_policy="SERIAL_TRANSIENT_ONLY",
+        retry_attempts=sum(r.get("retry_attempts",0) for r in results),
+        max_file_mib=args.max_file_mib,
         max_new_files=args.max_new_files, max_new_gib=args.max_new_gib,
         transfer_seconds=transfer_seconds, elapsed_seconds=time.perf_counter()-start,
         requested_products=sum(len(c["products"]) for c in cases), unique_products=len(entries),
@@ -409,6 +481,8 @@ def main(argv=None):
         a.add_argument("--"+k,type=Path,required=True)
     a.add_argument("--download",action="store_true")
     a.add_argument("--workers",type=int,default=2)
+    a.add_argument("--retries",type=int,default=2,
+                   help="Serial retries per transient failed product after initial pass (0..3)")
     a.add_argument("--max-file-mib",type=int,default=512)
     a.add_argument("--max-new-files",type=int,default=32)
     a.add_argument("--max-new-gib",type=float,default=16)

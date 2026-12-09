@@ -88,3 +88,27 @@ python scripts/sbf_benchmark.py plan --ids DEV-KDG64 --release dr9 --region nort
 Use --discover only if catalogues missing. Inspect candidate count
 and product manifest before explicit --download. No automatic
 science brick selection, no PSF or distance at this stage.
+
+## Bounded automatic transfer retry (2026-12-10)
+
+Initial KDG64 DR11 run reported 29 DOWNLOADED and three ERROR:
+1512p680 image-r timeout, 1515p677 nexp-r and 1518p680 image-g
+remote disconnects. Source: user-supplied console output; return
+ZIP SHA reported by local runner
+06c687c3914390143f15507a867cfa507dab0b7a1b021ad399682b3daf3b6e90.
+The archive itself was not independently inspected for this note.
+PSF was correctly blocked by missing r coverage on 1515p677.
+
+Batch runner now retries transient network errors after the initial
+parallel pass, one file at a time, default 2 retries with 2 and 4 s
+backoff (--retries 0..3). Retry selected HTTP 408/429/5xx,
+timeouts, connection failures, incomplete HTTP reads and exact
+Content-Length mismatch. Respect integer Retry-After up to 60 s;
+otherwise leave HTTP error for review. Permanent HTTP, local cache,
+FITS signature and resource errors are not retried. Record retry
+history and counts. Resource cap bounds stored new bytes, not total
+network traffic across retry attempts. No byte-range resume.
+Existing completed files remain untouched. No change to scientific
+coverage, PSF gates or original FITS transfer implementation.
+Prior scene/PSF commit both CI workflows passed; new tests prepared,
+new CI and actual recovery pending.

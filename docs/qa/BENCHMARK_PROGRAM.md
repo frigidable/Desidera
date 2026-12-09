@@ -238,3 +238,9 @@ in 1515p677. See [scene audit and DR11 PSF bridge](SBF17C_KDG64_SCENE_PSF.md).
 DR11 same-release acquisition proposed for strict PSF; DR9 retained as
 comparison, not independent data. Generic scene+PSF executor prepared;
 no PSF, photometry or SBF adoption. Original sample and holdouts unchanged.
+## 2026-12-10 — KDG64 DR11 transient transfer interruption
+
+Console reports 29/32 products obtained; three transient network errors.
+PSF not run due to missing main-brick r NEXP. Retry existing plan and
+cache, no new catalogue discovery. Generic bounded serial retry added
+(see SBF17 batch protocol); no scientific gates relaxed.

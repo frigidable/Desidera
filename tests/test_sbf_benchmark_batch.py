@@ -115,3 +115,47 @@ def test_supplemental_kdg64_preserves_frozen_sample():
     assert len(b.verify_plan(p))==8
     with pytest.raises(ValueError,match="Holdout"):
         b.select(["DB14"],expanded)
+
+
+def test_serial_transient_retries(tmp_path,monkeypatch):
+    import http.client
+    from lsbpipe.surveys import transfer
+    entries=b.verify_plan(plan())[:3]
+    errors=[TimeoutError("The read operation timed out"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ValueError("Invalid science FITS")]
+    initial=[b.transfer_error(e["relative_path"],err) for e,err in zip(entries,errors)]
+    calls=[];delays=[]
+    def download(e,cache,**kw):
+        calls.append(e["relative_path"])
+        if e==entries[0] and calls.count(e["relative_path"])==1:
+            raise TimeoutError("Repeated timeout")
+        return dict(relative_path=e["relative_path"],state="DOWNLOADED",size_bytes=80,sha256="test")
+    monkeypatch.setattr(transfer,"download_product",download)
+    monkeypatch.setattr(b.time,"sleep",delays.append)
+    out=b.retry_failed(entries,initial,tmp_path,b.MIB,2)
+    assert [r["state"] for r in out]==["DOWNLOADED","DOWNLOADED","ERROR"]
+    assert calls==[entries[0]["relative_path"]]*2+[entries[1]["relative_path"]]
+    assert delays==[2,4,2]
+    assert out[0]["retry_attempts"]==2 and len(out[0]["retry_history"])==2
+    assert out[1]["retry_attempts"]==1
+    assert "retry_attempts" not in out[2]
+
+
+def test_retry_http_and_local_policy():
+    import urllib.error
+    import http.client
+    from email.message import Message
+    def err(code,header=None):
+        headers=Message()
+        if header is not None:headers["Retry-After"]=header
+        return urllib.error.HTTPError("https://example.invalid",code,"test",headers,None)
+    assert b.transient_transfer_error(err(503))
+    assert not b.transient_transfer_error(err(404))
+    assert b.transient_transfer_error(urllib.error.URLError(TimeoutError()))
+    assert b.transient_transfer_error(http.client.IncompleteRead(b"bad",100))
+    assert not b.transient_transfer_error(PermissionError())
+    assert not b.transient_transfer_error(ValueError("bad FITS"))
+    assert b.transfer_error("test",err(429,"15"))["retry_after_seconds"]==15
+    assert not b.transfer_error("test",err(429,"120"))["retryable"]
+    assert not b.transfer_error("test",err(429,"Thu, 10 Dec 2026 12:00:00 GMT"))["retryable"]
