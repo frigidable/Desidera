@@ -492,3 +492,12 @@ See [SBF14G audit](../validation/BK5N_SBF14G_FULL_AUDIT.md).
 exploratory joint scores leave nominal Poisson r24–25 and MIST
 Gaussian hypotheses viable. No calibrated exclusions, empirical
 contamination fraction or distance. Science HOLD.
+
+## 2026-12-09 — SBF15A/B closure programme
+
+See [SBF closure gates and physical profile](../validation/BK5N_SBF15_CLOSURE.md).
+Executed discrete stellar library 357 measures, 129758 weighted nodes,
+prior moments reproduced at machine precision. Exact common-rate
+spectral transfer and mixed profile executor prepared and externally
+unit-tested; real pixel run pending. Explicit NO_DISTANCE option.
+Science HOLD.
