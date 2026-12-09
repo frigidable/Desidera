@@ -510,3 +510,12 @@ profiles yield infinity or 11.5–20 Mpc minima on extended grid,
 with delta chi2 to infinity <0.097. Spectral-only NO_DISTANCE;
 science HOLD pending joint discrete-population inference. Source
 caps sensitivity only, no adopted constraint or distance.
+
+## 2026-12-09 — SBF16A finite joint closure
+
+See [SBF16A experiment](../validation/BK5N_SBF16A_CLOSURE.md).
+Discrete bright marks with controlled faint Gaussian tail;
+20 exact population moment comparisons passed. Fixed joint
+screening protocol and six zero-stellar cases per PSD.
+Full local run pending; no calibrated distance inference.
+Science HOLD.
