@@ -501,3 +501,12 @@ prior moments reproduced at machine precision. Exact common-rate
 spectral transfer and mixed profile executor prepared and externally
 unit-tested; real pixel run pending. Explicit NO_DISTANCE option.
 Science HOLD.
+
+## 2026-12-09 — SBF15C physical profile gate
+
+See [SBF15C audit](../validation/BK5N_SBF15C_PROFILE_AUDIT.md).
+All 2176 original objectives independently reproduced. Free-source
+profiles yield infinity or 11.5–20 Mpc minima on extended grid,
+with delta chi2 to infinity <0.097. Spectral-only NO_DISTANCE;
+science HOLD pending joint discrete-population inference. Source
+caps sensitivity only, no adopted constraint or distance.
