@@ -220,7 +220,7 @@ def main(argv=None):
     complete=bool(rows) and all(r["status"]=="SCENE_INVENTORY_NOT_ADOPTED" for r in rows)
     report=dict(schema="desidera.sbf17.scene-inventory/1",object=obj,settings=cfg,
                 input_sha256=sha(a.input),plan_sha256=plan["plan_sha256"],
-                provenance=provenance(),tracked_checkout_clean=True,
+                provenance={**provenance(), "scene_runner_sha256":sha(Path(__file__))},tracked_checkout_clean=True,
                 input_receipt_git_dirty=prior["provenance"]["git_dirty"],originals_unchanged=True,
                 status="SCENE_INVENTORY_NOT_ADOPTED" if complete else "SCENE_INVENTORY_PARTIAL",
                 distance_Mpc=None,distance_measured=False,science_adopted=False,

@@ -230,3 +230,11 @@ Main candidate 1515p677, essentially full target coverage, sky partial.
 See [SBF17B scene inventory](SBF17B_SCENE_INVENTORY.md). Input receipt
 hashes checked, actual FITS replay pending. DR9 strict Gaia PSF blocked
 by DR11-only matcher; next read-only scene/cross-band inventory.
+
+## 2026-12-10 — KDG64 scene and strict PSF bridge
+
+DR9 scene inventory complete (19.4 s), 1028318 common target pixels
+in 1515p677. See [scene audit and DR11 PSF bridge](SBF17C_KDG64_SCENE_PSF.md).
+DR11 same-release acquisition proposed for strict PSF; DR9 retained as
+comparison, not independent data. Generic scene+PSF executor prepared;
+no PSF, photometry or SBF adoption. Original sample and holdouts unchanged.
