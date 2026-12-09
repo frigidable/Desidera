@@ -448,3 +448,12 @@ See [SBF13H audit](../validation/BK5N_SBF13H_EXTENDED_AUDIT.md).
 observed autos; 24 fixed-metric fits change rr by <0.08%. Two blocked
 sources, one missing g band; central SER separate, not a residual.
 No bound on all contamination or calibrated distance. Science HOLD.
+
+## 2026-12-09 — SBF13J blocked-source receipt audit
+
+See [SBF13J audit](../validation/BK5N_SBF13J_BLOCKED_AUDIT.md).
+Both formerly blocked hypotheses evaluated/enclosed; combined
+47 noncentral template bound <0.091% of source-only rr prediction.
+24 DEV-only fixed-metric fits change rr by <0.141%. Conditional
+known-source result, not completeness or true contamination bound.
+No adopted subtraction or distance. Science HOLD.
