@@ -244,3 +244,11 @@ Console reports 29/32 products obtained; three transient network errors.
 PSF not run due to missing main-brick r NEXP. Retry existing plan and
 cache, no new catalogue discovery. Generic bounded serial retry added
 (see SBF17 batch protocol); no scientific gates relaxed.
+
+## 2026-12-10 — KDG64 DR11 finite native PSF and geometry bridge
+
+All 32 products present; both finite PSF cores constructed, 19/19
+holdouts each. See [SBF17D](SBF17D_KDG64_SKY_GEOMETRY.md).
+Explicit central EXP candidate differs from DR9 SER; conditional
+source-masked pooled sky and joint geometry runner prepared.
+No adopted PSF, photometry or SBF distance. Original split unchanged.
