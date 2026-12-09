@@ -466,3 +466,12 @@ Area-weighted target m50 23.686–24.545 at threshold5, paired
 comparisons do not show systematic loss on target. Diagnostic
 recovery only, not Tractor completeness or unresolved LF.
 No adopted contamination bound or distance. Science HOLD.
+
+## 2026-12-09 — SBF14D frozen peak census audit
+
+See [SBF14D audit](../validation/BK5N_SBF14D_PEAKS_AUDIT.md).
+Five/two annulus peaks at thresholds4/5, all 72 conditional
+Gaussian null marginal tails <=.05 for each threshold. Counts,
+matched depth and exact light budget checked. Excess not a
+stellar-origin identification or unresolved population bound.
+No combined significance or distance adoption. Science HOLD.
