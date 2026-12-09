@@ -484,3 +484,11 @@ reproduce observed peak count pair, but larger r skew/excess
 in most nominal draws. No calibrated model exclusion. Full
 128-draw run next; pilot prefix reused, not independent.
 Science HOLD.
+
+## 2026-12-09 — SBF14G full population bank audit
+
+See [SBF14G audit](../validation/BK5N_SBF14G_FULL_AUDIT.md).
+11264 configurations checked; exact pilot prefix. Split-bank
+exploratory joint scores leave nominal Poisson r24–25 and MIST
+Gaussian hypotheses viable. No calibrated exclusions, empirical
+contamination fraction or distance. Science HOLD.
