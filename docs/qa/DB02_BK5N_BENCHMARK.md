@@ -475,3 +475,12 @@ Gaussian null marginal tails <=.05 for each threshold. Counts,
 matched depth and exact light budget checked. Excess not a
 stellar-origin identification or unresolved population bound.
 No combined significance or distance adoption. Science HOLD.
+
+## 2026-12-09 — SBF14F paired population pilot
+
+See [SBF14F audit](../validation/BK5N_SBF14F_PILOT_AUDIT.md).
+All 1408 pilot configurations verified. Mono-flux r24.5 can
+reproduce observed peak count pair, but larger r skew/excess
+in most nominal draws. No calibrated model exclusion. Full
+128-draw run next; pilot prefix reused, not independent.
+Science HOLD.
