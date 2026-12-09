@@ -519,3 +519,13 @@ Discrete bright marks with controlled faint Gaussian tail;
 screening protocol and six zero-stellar cases per PSD.
 Full local run pending; no calibrated distance inference.
 Science HOLD.
+
+## 2026-12-10 — SBF16B final BK5N decision
+
+See [final decision](../validation/BK5N_SBF16B_FINAL_DECISION.md).
+All 12288 configurations and 64 conditional tails independently
+checked. Six of 12 zero-stellar configurations pass at nominal
+noise, two at photon proxy .10. Predeclared abstention gate met:
+BK5N NO_DISTANCE, no adopted distance. Benchmark investigation
+closed; move to SBF17 independent validation. Not production
+validation or proof of absent SBF.
