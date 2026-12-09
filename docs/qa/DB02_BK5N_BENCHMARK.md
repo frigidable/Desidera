@@ -457,3 +457,12 @@ Both formerly blocked hypotheses evaluated/enclosed; combined
 24 DEV-only fixed-metric fits change rr by <0.141%. Conditional
 known-source result, not completeness or true contamination bound.
 No adopted subtraction or distance. Science HOLD.
+
+## 2026-12-09 — SBF14B native detector recovery audit
+
+See [SBF14B completeness audit](../validation/BK5N_SBF14B_COMPLETENESS_AUDIT.md).
+64152 injections, all 128304 threshold decisions reproduced.
+Area-weighted target m50 23.686–24.545 at threshold5, paired
+comparisons do not show systematic loss on target. Diagnostic
+recovery only, not Tractor completeness or unresolved LF.
+No adopted contamination bound or distance. Science HOLD.
