@@ -97,3 +97,21 @@ def test_lock(tmp_path):
             with b.locked(tmp_path):
                 pass
     assert not (tmp_path/".sbf17-cache.lock").exists()
+
+
+def test_supplemental_kdg64_preserves_frozen_sample():
+    fixed,h=b.registry()
+    expanded,h2=b.registry(include_supplemental=True)
+    assert len(fixed)==24 and h==h2
+    assert set(expanded)-set(fixed)=={"DEV-KDG64"}
+    assert all(expanded[k]==v for k,v in fixed.items())
+    obj=b.select(["DEV-KDG64"],expanded)[0]
+    assert obj["name"]=="KDG 64" and obj["field_group"]=="M81"
+    assert obj["ra_deg"]==151.758333 and obj["dec_deg"]==67.828722
+    assert obj["split"]=="development"
+    cfg=b.settings("dr9","north",12.,150.,270.,330.,8)
+    hit=BrickHit("dr9","north","1517p678",151.5,152.,67.7,67.95,{"g":3,"r":4})
+    p=b.make_plan([obj],cfg,lambda f:[hit],[],h)
+    assert len(b.verify_plan(p))==8
+    with pytest.raises(ValueError,match="Holdout"):
+        b.select(["DB14"],expanded)

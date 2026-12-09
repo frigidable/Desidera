@@ -77,3 +77,14 @@ controls with external references withheld; record failed/abstained cases.
 depends on calibrated bias, coverage, domain and abstention handling.
 No new GUI, public CLI change, production adoption or main merge.
 Offline tests added; actual CI and first observational run pending.
+
+## Supplemental development cases
+
+User selected KDG 64 next. Use DEV-KDG64 from BENCHMARK_PROGRAM.md,
+outside the frozen 24-case sample. Original holdouts stay locked.
+Existing DB04/DB06 plan may be retained unused. Reuse catalogue and
+LegacyCache. Suggested initial command:
+python scripts/sbf_benchmark.py plan --ids DEV-KDG64 --release dr9 --region north --width-arcmin 12 --target-radius 150 --sky-inner 270 --sky-outer 330 --output PATH/KDG64_SBF17_plan.json
+Use --discover only if catalogues missing. Inspect candidate count
+and product manifest before explicit --download. No automatic
+science brick selection, no PSF or distance at this stage.

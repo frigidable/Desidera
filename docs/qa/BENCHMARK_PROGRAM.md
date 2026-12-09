@@ -196,3 +196,29 @@ photometric statuses unchanged. Fixed 24-object registry preserved.
 New diagnostic plan/run runner reuses existing survey and coverage
 services, with explicit downloads and one compact ChatGPT handoff ZIP.
 DB03 deferred, holdouts locked. No distance estimator promoted.
+
+## 2026-12-10 — supplemental KDG 64 development case (user-directed)
+
+The original 24-object registry, split, and denominators remain unchanged.
+The supplemental case below is outside that frozen sample. It is not an
+independent M81 environment test, not a positive control established by
+distance recovery, and must not enter the original holdout statistics.
+
+| ID | Name | RA | Dec | Split | Field group | Test class | Programme status |
+|---|---|---:|---:|---|---|---|---|
+| DEV-KDG64 | KDG 64 | 151.758333 | 67.828722 | development | M81 | extended_dSph | INPUT PLAN READY / NOT RUN |
+
+Alias UGC 5442. Coordinate origin: 2019 ApJ structural study,
+doi:10.3847/1538-4357/ab44a7, Table 2 (10h07m02.0s, +67d49m43.4s).
+Published star-count structural radius 1.11 +/- .03 arcmin; axis
+ratio .65, Sersic n .70 +/- .07, PA 22.3 deg. These values are
+planning context, not imposed photometric or SBF fit parameters.
+Other useful literature: doi:10.1093/mnras/stad559 and
+Makarova et al. 2010 MNRAS 406, 1152. No reference distance
+in the acquisition plan or fit. Use DR9 North g/r, 12 arcmin
+field, circular target radius 150 arcsec, sky annulus 270–330
+arcsec for coverage screening only. Larger sky annulus motivated
+by published King tidal radius 4.1 arcmin, not a guarantee of
+uncontaminated sky. Do not reuse BK5N masks/PSFs, or choose the
+sky model using reference distance. DB04/DB06 plan generated
+locally (48 URLs), acquisition not required for this next case.

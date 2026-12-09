@@ -62,7 +62,7 @@ def provenance():
                 utc=utc(), runner_sha256=sha(Path(__file__)))
 
 
-def registry(path=REGISTRY):
+def registry(path=REGISTRY, *, include_supplemental=False):
     raw = Path(path).read_bytes()
     rows = {}
     for line in raw.decode("utf-8").splitlines():
@@ -77,6 +77,16 @@ def registry(path=REGISTRY):
             or any(v["split"] != ("development" if int(k[2:]) <= 13 else "holdout")
                    for k,v in rows.items())):
         raise ValueError("Benchmark registry census or split changed; review before running")
+    if include_supplemental:
+        # Supplemental development cases do not change the fixed 24-case split.
+        for line in raw.decode("utf-8").splitlines():
+            if not re.match(r"^\|\s*DEV-[A-Z0-9]+\s*\|", line):
+                continue
+            a = [v.strip() for v in line.strip().strip("|").split("|")]
+            if len(a) < 8 or a[0] in rows or a[4] != "development":
+                raise ValueError("Invalid supplemental development row")
+            rows[a[0]] = dict(id=a[0], name=a[1], ra_deg=float(a[2]), dec_deg=float(a[3]),
+                              split=a[4], field_group=a[5], test_class=a[6])
     return rows, digest(raw)
 
 
@@ -133,7 +143,7 @@ def discover_plan(args):
     from astropy.io import fits
     from lsbpipe.surveys.legacy import (cache_catalog, catalog_cache_dir,
                                         geometry_url, summary_url, find_bricks)
-    rows, regsha = registry()
+    rows, regsha = registry(include_supplemental=True)
     objects = select(args.ids, rows)
     cfg = settings(args.release, args.region, args.width_arcmin, args.target_radius,
                    args.sky_inner, args.sky_outer, args.max_bricks)
@@ -189,7 +199,7 @@ def verify_plan(plan):
                    c["sky_outer_arcsec"], c["max_bricks"])
     if c != cfg:
         raise ValueError("Plan settings differ")
-    rows,_ = registry()
+    rows,_ = registry(include_supplemental=True)
     objects = select([x["object"]["id"] for x in body["cases"]], rows)
     for obj, case in zip(objects, body["cases"]):
         if obj != case["object"]:
