@@ -222,3 +222,11 @@ by published King tidal radius 4.1 arcmin, not a guarantee of
 uncontaminated sky. Do not reuse BK5N masks/PSFs, or choose the
 sky model using reference distance. DB04/DB06 plan generated
 locally (48 URLs), acquisition not required for this next case.
+
+## 2026-12-10 — KDG64 input preflight
+
+32/32 FITS products recorded downloaded (204.3 MB), 78.0 s total.
+Main candidate 1515p677, essentially full target coverage, sky partial.
+See [SBF17B scene inventory](SBF17B_SCENE_INVENTORY.md). Input receipt
+hashes checked, actual FITS replay pending. DR9 strict Gaia PSF blocked
+by DR11-only matcher; next read-only scene/cross-band inventory.
