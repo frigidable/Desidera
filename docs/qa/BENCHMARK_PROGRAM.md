@@ -187,3 +187,12 @@ CCD-F9j ready: frozen F9f star pixel-integrated circular Moffat and held-out fin
 
 
 CCD-F9j executed: all 176 pixel fits converged, only 1/4 exposures passed frozen finite-growth prediction gate; both galaxy forward tests HOLD_STELLAR_CORE. Empirical nearest-eight growth predictions outperform circular pixel-fit Moffat; no validated 2D/physical PSF. Checkpoint section 76. Stop local core/sky/aperture tuning on these exposures; no gate relaxation, science adoption or next-object transfer. F11b and independent recovery/negative controls remain open.
+
+## 2026-12-10 — SBF17 batch benchmark collaboration
+
+See [batch acquisition and handoff protocol](SBF17_BATCH_BENCHMARK.md).
+SBF investigation of DB02 closed NO_DISTANCE (see SBF16B); other
+photometric statuses unchanged. Fixed 24-object registry preserved.
+New diagnostic plan/run runner reuses existing survey and coverage
+services, with explicit downloads and one compact ChatGPT handoff ZIP.
+DB03 deferred, holdouts locked. No distance estimator promoted.
