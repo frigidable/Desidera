@@ -117,3 +117,85 @@ def fractional_aperture_weights(
         patch = ap.to_mask(method="exact").to_image(shape)
         return np.zeros(shape, dtype=float) if patch is None else np.asarray(patch, dtype=float)
     raise ValueError(f"Unknown backend {backend!r}")
+
+
+
+def sky_fractional_aperture_weights(x, y, east, north, node, edges, pixel_to_offsets,
+                                    *, subpixels=(4, 8, 16)):
+    """Native fractional ellipse weights in a declared local angular plane.
+
+    x/y are native pixel centers; east/north and the callable use the same
+    angular coordinates in arcsec. Node = east, north, q, PA north through
+    east. No reprojection of intensities. Pixel fractions use subpixel
+    midpoint quadrature in native pixel coordinates; angular areas use
+    corner quadrilaterals in the specified plane, not exact spherical area.
+    Boundary search assumes a locally smooth WCS with bounded variation;
+    corners and all evaluated boundary subpixels are checked against the
+    conservative neighbor-step guard. Not a general distortion certificate.
+    Return only pixels in the outer aperture plus its boundary guard.
+    """
+    x,y,east,north = [np.asarray(a,float) for a in (x,y,east,north)]
+    node=np.asarray(node,float);edges=np.asarray(edges,float)
+    if (x.ndim!=2 or min(x.shape)<2 or any(a.shape!=x.shape for a in (y,east,north))
+        or not all(np.isfinite(a).all() for a in (x,y,east,north,node,edges))
+        or node.shape!=(4,) or not 0<node[2]<=1 or edges.ndim!=1
+        or len(edges)<2 or edges[0]!=0 or np.any(np.diff(edges)<=0)
+        or not subpixels or any(not isinstance(s,(int,np.integer)) or s<2 for s in subpixels)
+        or len(set(subpixels))!=len(subpixels)):
+        raise ValueError("Invalid native angular aperture design")
+    if (not np.all(np.diff(x,axis=1)==1) or not np.all(np.diff(x,axis=0)==0)
+        or not np.all(np.diff(y,axis=0)==1) or not np.all(np.diff(y,axis=1)==0)):
+        raise ValueError("Native pixel coordinates must be a regular index grid")
+    pa=np.deg2rad(node[3]);q=node[2]
+    def radial(e,n):
+        u=e-node[0];v=n-node[1]
+        return np.hypot(u*np.sin(pa)+v*np.cos(pa),(u*np.cos(pa)-v*np.sin(pa))/q)
+    r=radial(east,north)
+    # Twice the sum of maximum neighboring angular displacements is a
+    # conservative local boundary search, checked on sampled corners.
+    guard=2*sum(float(np.max(np.hypot(np.diff(east,axis=k),np.diff(north,axis=k)))) for k in (0,1))/q
+    if not np.isfinite(guard) or guard<=0:raise ValueError("Degenerate angular grid")
+    candidate=r<=edges[-1]+guard
+    if not candidate.any() or candidate[[0,-1]].any() or candidate[:,[0,-1]].any():
+        raise ValueError("Aperture boundary guard not contained in native frame")
+    ids=np.flatnonzero(candidate);rr=r.ravel()[ids]
+    xx=x.ravel()[ids];yy=y.ravel()[ids]
+    ec,nc=pixel_to_offsets(xx,yy)
+    np.testing.assert_allclose(ec,east.ravel()[ids],rtol=0,atol=1e-8)
+    np.testing.assert_allclose(nc,north.ravel()[ids],rtol=0,atol=1e-8)
+    max_change=0.
+    corners=[]
+    for dx,dy in ((-.5,-.5),(.5,-.5),(.5,.5),(-.5,.5)):
+        e,n=pixel_to_offsets(xx+dx,yy+dy)
+        corners.append(np.column_stack((e,n)))
+        max_change=max(max_change,float(np.max(abs(radial(e,n)-rr))))
+    a,b,c,d=corners
+    def cross(u,v):return u[:,0]*v[:,1]-u[:,1]*v[:,0]
+    pixel_area=.5*abs(cross(b-a,c-a)+cross(c-a,d-a))
+    if not np.isfinite(pixel_area).all() or np.any(pixel_area<=0):
+        raise ValueError("Invalid projected native pixel area")
+    center=(rr[None,:]<edges[1:,None]).astype(float)
+    boundary=np.any(abs(rr[None,:]-edges[1:,None])<=guard,axis=0)
+    xb=xx[boundary];yb=yy[boundary];rb=rr[boundary]
+    weights={"center":center}
+    for size in subpixels:
+        val=center.copy()
+        acc=np.zeros((len(edges)-1,len(xb)),dtype=np.int32)
+        off=(np.arange(size)+.5)/size-.5
+        for dy in off:
+            for dx in off:
+                e,n=pixel_to_offsets(xb+dx,yb+dy)
+                rs=radial(e,n)
+                if not np.isfinite(rs).all():raise ValueError("Nonfinite subpixel WCS")
+                max_change=max(max_change,float(np.max(abs(rs-rb),initial=0.)))
+                acc+=(rs[None,:]<edges[1:,None])
+        val[:,boundary]=acc/(size*size)
+        if np.any(np.diff(val,axis=0)<0) or np.any((val<0)|(val>1)):
+            raise ValueError("Invalid nested fractional aperture")
+        weights[str(size)]=val
+    if max_change>guard:
+        raise ValueError("Local WCS boundary guard failed")
+    return dict(flat_indices=ids,pixel_area_arcsec2=pixel_area,weights=weights,
+                geometric_area_arcsec2=np.pi*q*edges[1:]**2,
+                boundary_guard_arcsec=guard,max_sampled_radial_change_arcsec=max_change,
+                boundary_pixel_count=int(boundary.sum()))

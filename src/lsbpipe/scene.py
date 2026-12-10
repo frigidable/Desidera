@@ -29,6 +29,7 @@ class LayerKind(str, Enum):
     STAR_WINGS = 'star_wings'
     NEIGHBOR = 'neighbor'
     TARGET_PROTECT = 'target_protect'
+    BACKGROUND_EXCLUDE = 'background_exclude'
     MANUAL_EXCLUDE = 'manual_exclude'
     SKY_TRAIN = 'sky_train'
     SKY_HOLDOUT = 'sky_holdout'
@@ -213,7 +214,8 @@ def evaluate_mask(scene: SceneState, image: np.ndarray, inverse_variance: np.nda
 
     SKY_FIT and SKY_HOLDOUT require explicitly annotated, disjoint regions.
     All operations reject hard defects and foreground contamination. Target
-    protection only excludes sky samples; it never restores masked pixels.
+    protection and explicit background exclusions only exclude sky samples;
+    they never restore masked pixels or change photometric support.
     """
     if grid_id != scene.grid_id:
         raise ValueError('WCS/grid_id mismatch even when shape matches')
@@ -232,7 +234,7 @@ def evaluate_mask(scene: SceneState, image: np.ndarray, inverse_variance: np.nda
     for layer in scene.layers:
         if layer.kind in _HARD or layer.kind in _CONTAMINATION or (
             op in (Operation.SKY_FIT, Operation.SKY_HOLDOUT) and
-            layer.kind == LayerKind.TARGET_PROTECT
+            layer.kind in (LayerKind.TARGET_PROTECT, LayerKind.BACKGROUND_EXCLUDE)
         ):
             excluded[layer.name] = layer.data
     if op in (Operation.SKY_FIT, Operation.SKY_HOLDOUT):

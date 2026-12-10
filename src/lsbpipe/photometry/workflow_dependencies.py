@@ -255,3 +255,106 @@ def require_empirical_psf_coverage(
             if not row["ready"])
         raise ValueError("Scientific photometry blocked: " + failures)
     return report
+
+
+# CORE-01c: diagnostic freshness is separate from scientific adoption.
+_DIAGNOSTIC_RECEIPT_SCHEMA = "desidera.stage-diagnostic-receipt/1"
+
+
+def _require_digest(value):
+    if not isinstance(value, str) or not _HEX_SHA.fullmatch(value):
+        raise ValueError("Expected a SHA-256 digest")
+    return value
+
+
+def make_diagnostic_stage_receipt(*, stage, scope_id, recipe_sha256,
+                                  artifact_sha256, dependency_receipts):
+    """Describe a completed diagnostic artifact, without authenticating it.
+
+    Callers bind stage-relevant inputs, code, configuration and environment
+    in the recipe digest; verify actual artifact bytes before reuse. This
+    record never authorizes numerical execution or scientific adoption.
+    Scope identifies one explicitly chosen observation/workflow context.
+    """
+    if stage not in DEPENDENCIES:
+        raise ValueError("Unknown stage")
+    if not isinstance(scope_id, str) or not _SAFE_NAME.fullmatch(scope_id):
+        raise ValueError("Explicit safe scope ID required")
+    if (not isinstance(dependency_receipts, Mapping) or
+            set(dependency_receipts) != set(DEPENDENCIES[stage])):
+        raise ValueError("Exact immediate dependency map required")
+    payload = dict(schema=_DIAGNOSTIC_RECEIPT_SCHEMA, stage=stage,
+                   scope_id=scope_id, recipe_sha256=_require_digest(recipe_sha256),
+                   artifact_sha256=_require_digest(artifact_sha256),
+                   dependency_receipts={k:_require_digest(v) for k,v in dependency_receipts.items()},
+                   status="DIAGNOSTIC_NOT_ADOPTED", science_adopted=False)
+    key = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                            allow_nan=False).encode("utf-8")).hexdigest()
+    return dict(payload, receipt_sha256=key)
+
+
+def inspect_diagnostic_stage_receipts(*, scope_id, expected_recipe_keys, receipts):
+    """Check current diagnostic receipts against the existing workflow DAG.
+
+    Missing, malformed, changed and upstream-stale artifacts are distinguished.
+    A valid digest is NOT a signature, and CURRENT means metadata consistency
+    only. This function does not read files, verify artifact bytes, assess
+    scientific quality, create adoption receipts or bypass the PSF gate.
+    """
+    if not isinstance(scope_id, str) or not _SAFE_NAME.fullmatch(scope_id):
+        raise ValueError("Explicit safe scope ID required")
+    if (not isinstance(expected_recipe_keys, Mapping) or
+            set(expected_recipe_keys) != set(STAGE_ORDER)):
+        raise ValueError("Exact recipe map for all workflow stages required")
+    for value in expected_recipe_keys.values():
+        _require_digest(value)
+    if not isinstance(receipts, Mapping) or set(receipts).difference(STAGE_ORDER):
+        raise ValueError("Unknown receipt stages")
+    results = {}
+    for stage in STAGE_ORDER:
+        rec = receipts.get(stage)
+        upstream = [p for p in DEPENDENCIES[stage]
+                    if results[p]["status"] != "CURRENT_DIAGNOSTIC"]
+        reasons = []
+        current_key = None
+        if rec is None:
+            status = "MISSING"
+            reasons.append("RECEIPT_MISSING")
+        else:
+            status = "INVALID_RECEIPT"
+            try:
+                if not isinstance(rec, Mapping):
+                    raise ValueError("Receipt must be a mapping")
+                rebuilt = make_diagnostic_stage_receipt(
+                    stage=stage, scope_id=scope_id,
+                    recipe_sha256=rec["recipe_sha256"],
+                    artifact_sha256=rec["artifact_sha256"],
+                    dependency_receipts=rec["dependency_receipts"])
+                # Equality alone is insufficient for booleans (False == 0).
+                if rec.get("science_adopted") is not False or dict(rec) != rebuilt:
+                    raise ValueError("Receipt identity, schema or digest differs")
+            except (KeyError, TypeError, ValueError):
+                reasons.append("RECEIPT_IDENTITY_OR_DIGEST_INVALID")
+            else:
+                status = "CURRENT_DIAGNOSTIC"
+                if rec["recipe_sha256"] != expected_recipe_keys[stage]:
+                    reasons.append("RECIPE_CHANGED")
+                if upstream:
+                    reasons.append("UPSTREAM_NOT_CURRENT")
+                for p in DEPENDENCIES[stage]:
+                    if (results[p]["status"] == "CURRENT_DIAGNOSTIC" and
+                            rec["dependency_receipts"][p] != results[p]["receipt_sha256"]):
+                        reasons.append("DEPENDENCY_CHANGED:" + p)
+                if reasons:
+                    status = "STALE"
+                else:
+                    current_key = rec["receipt_sha256"]
+        results[stage] = dict(status=status, reasons=reasons,
+                              upstream_not_current=upstream,
+                              receipt_sha256=current_key)
+    return dict(schema="desidera.stage-diagnostic-freshness/1",
+                scope_id=scope_id, stages=results,
+                all_diagnostic_receipts_current=all(
+                    r["status"] == "CURRENT_DIAGNOSTIC" for r in results.values()),
+                artifact_bytes_verified=False, science_adopted=False,
+                scientific_photometry_authorized=False)

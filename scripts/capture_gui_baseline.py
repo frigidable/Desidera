@@ -703,6 +703,197 @@ def main():
         finally:
             window.close()
             app.processEvents()
+    # Existing joint diagnostic archive review: no real FITS or network.
+    # This is an explicitly synthetic UI-format fixture, not a science run.
+    from lsbpipe.gui.joint_archive_dialog import JointArchiveDialog
+    import hashlib
+    import io
+    import zipfile
+    import numpy as np
+    with tempfile.TemporaryDirectory(prefix="desidera-joint-review-ci-") as tmp:
+        root=Path(tmp)
+        context=dict(project_id="offline-joint-review",source_triplet=("dr11","north","0965p780"),
+                     target_icrs=(96.,78.),target_radius_arcsec=60.)
+        bands=["g","r"]
+        fit=dict(status="DIAGNOSTIC_NOT_ADOPTED",success=True,boundary=False,
+                 band_order=bands,record_sha256=["a"*64,"b"*64],covariance_sha256="c"*64,
+                 covariance_calibrated=False,train_rings=[True,False],test_rings=[False,True],
+                 chi2=2.3,dof=1,covariance_source="SYNTHETIC GUI FIXTURE ONLY")
+        csvtext="band,a_inner_arcsec,a_outer_arcsec,observed_nMgy,model_same_support_nMgy,conditional_sigma_nMgy,eligible,train,test\n"
+        for b in bands:
+            csvtext+=f"{b},0,5,2,2.1,0.2,True,True,False\n{b},5,10,-0.2,0.1,0.3,True,False,True\n"
+        buf=io.BytesIO()
+        np.savez_compressed(buf,fixture=np.arange(3))
+        members={"rings.csv":csvtext.encode(),"fit.json":json.dumps(fit).encode(),
+                 "arrays.npz":buf.getvalue()}
+        manifest=dict(status="DIAGNOSTIC_NOT_ADOPTED",schema="desidera.annular-diagnostic/1",
+                      band_order=bands,record_sha256=fit["record_sha256"],
+                      covariance_sha256=fit["covariance_sha256"],covariance_calibrated=False,
+                      full_geometry_containment_verified=False,
+                      inputs=[dict(dataset_id=f"dr11/north/0965p780/{b}",native_input_sha256="d"*64,
+                          grid_id="wcs-sha256:"+"e"*64,anchor_icrs=[96.,78.]) for b in bands],
+                      files_sha256={k:hashlib.sha256(v).hexdigest() for k,v in members.items()})
+        archive=root/"synthetic-review.zip"
+        with zipfile.ZipFile(archive,"w") as z:
+            for k,v in members.items():
+                z.writestr(k,v)
+            z.writestr("manifest.json",json.dumps(manifest))
+        dialog=JointArchiveDialog(project_name="Synthetic review fixture — no science",
+                                  project_root=root,context=context)
+        def capture_review(state,width,height):
+            dialog.resize(width,height)
+            dialog.show()
+            for _ in range(5):
+                app.processEvents()
+            shot=dialog.grab()
+            path=outdir/f"joint_review_{state}_{width}x{height}.png"
+            if ((shot.width(),shot.height())!=(width,height)
+                    or not shot.save(str(path),"PNG") or path.stat().st_size<1024):
+                raise AssertionError(f"Joint review screenshot failed: {state}")
+            actions={name:_bounds(widget,dialog) for name,widget in
+                     (("open",dialog.open_btn),("reopen",dialog.reopen_btn),
+                      ("save",dialog.save_btn),("status",dialog.status))}
+            if any(not a["visible"] or a["x"]<0 or a["y"]<0
+                   or a["x"]+a["width"]>width or a["y"]+a["height"]>height for a in actions.values()):
+                raise AssertionError(f"Joint review action clipped: {state}")
+            reports.append(dict(state="joint_review_"+state,screenshot=path.name,
+                screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                viewer_content="SYNTHETIC_ARCHIVE_FORMAT_FIXTURE_NOT_SURVEY_FITS",
+                network_used=False,scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        try:
+            capture_review("empty",900,650)
+            dialog.start_load(archive)
+            dialog._future.result(timeout=15)
+            dialog._poll()
+            if dialog.rings.rowCount()!=4:
+                raise AssertionError("Synthetic archive review did not load")
+            dialog.tabs.setCurrentIndex(1)
+            capture_review("populated",900,650)
+            capture_review("populated_narrow",640,480)
+            dialog.start_load(root/"missing.zip")
+            try:
+                dialog._future.result(timeout=15)
+            except FileNotFoundError:
+                pass
+            dialog._poll()
+            if "Review failed" not in dialog.status.text():
+                raise AssertionError("Missing review archive did not fail closed")
+            capture_review("error",640,480)
+        finally:
+            dialog.reject()
+            dialog.deleteLater()
+            app.processEvents()
+    # New launch empty state: no settings selected and no native I/O.
+    from lsbpipe.gui.joint_launch_dialog import JointLaunchDialog
+    with tempfile.TemporaryDirectory(prefix="desidera-joint-launch-ci-") as tmp:
+        launch=JointLaunchDialog(project_root=tmp,snapshot=("offline-empty",),
+            sga_prior=None,current_snapshot=lambda:None)
+        try:
+            launch.resize(900,720)
+            launch.show()
+            for _ in range(5):
+                app.processEvents()
+            shot=launch.grab()
+            path=outdir/"joint_launch_empty_900x720.png"
+            if ((shot.width(),shot.height())!=(900,720) or not shot.save(str(path),"PNG")
+                    or path.stat().st_size<1024):
+                raise AssertionError("Joint launch empty screenshot failed")
+            actions={k:_bounds(w,launch) for k,w in (
+                ("prepare",launch.open_btn),("run",launch.run_btn),("export",launch.export_btn))}
+            if any(not v["visible"] or v["x"]<0 or v["y"]<0
+                   or v["x"]+v["width"]>900 or v["y"]+v["height"]>720 for v in actions.values()):
+                raise AssertionError("Joint launch actions clipped")
+            if launch.run_btn.isEnabled() or launch.export_btn.isEnabled():
+                raise AssertionError("Empty launch must not allow science actions")
+            reports.append(dict(state="joint_launch_empty",screenshot=path.name,
+                screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                viewer_content="NO_NATIVE_INPUT",network_used=False,
+                scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        finally:
+            launch.reject()
+            launch.deleteLater()
+            app.processEvents()
+    # Explicit science settings editor, no native pixels or project I/O.
+    from lsbpipe.gui.joint_settings_dialog import JointSettingsDialog
+    with tempfile.TemporaryDirectory(prefix="desidera-joint-settings-ci-") as tmp:
+        editor=JointSettingsDialog(project_root=tmp,current_band="r",region="north")
+        try:
+            editor.bands.setText("g r")
+            for tab,name,width,height in (
+                (0,"star_sky",900,690),(1,"geometry",900,690),
+                (2,"covariance_narrow",640,600),(3,"fit_narrow",640,600)):
+                editor.tabs.setCurrentIndex(tab)
+                editor.resize(width,height)
+                editor.show()
+                for _ in range(5):
+                    app.processEvents()
+                shot=editor.grab()
+                path=outdir/f"joint_settings_{name}_{width}x{height}.png"
+                if ((shot.width(),shot.height())!=(width,height) or not shot.save(str(path),"PNG")
+                        or path.stat().st_size<1024):
+                    raise AssertionError("Joint settings screenshot failed")
+                actions={k:_bounds(w,editor) for k,w in (
+                    ("import",editor.import_btn),("save",editor.save_btn),
+                    ("validate",editor.validate_btn),("use",editor.prepare_btn))}
+                if any(not v["visible"] or v["x"]<0 or v["y"]<0
+                       or v["x"]+v["width"]>width or v["y"]+v["height"]>height for v in actions.values()):
+                    raise AssertionError("Joint settings actions clipped")
+                reports.append(dict(state="joint_settings_"+name,screenshot=path.name,
+                    screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                    viewer_content="EMPTY_RESEARCH_FIELDS_NO_NATIVE_INPUT",network_used=False,
+                    scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        finally:
+            editor.reject()
+            editor.deleteLater()
+            app.processEvents()
+    # Geometry comparison: explicitly synthetic presentation fixture.
+    # No model fitting or FITS I/O occurs in this capture.
+    from lsbpipe.gui.joint_launch_dialog import JointLaunchDialog
+    with tempfile.TemporaryDirectory(prefix="desidera-geometry-ui-") as tmp:
+        dialog=JointLaunchDialog(project_root=tmp,snapshot=("synthetic-ui-only",),
+            sga_prior=None,current_snapshot=lambda:None)
+        try:
+            dialog._session={}
+            dialog.masks.setChecked(True)
+            node=dict(east_arcsec=0.,north_arcsec=0.,q=.6,pa_deg=30.)
+            geo=dict(inner=node,outer=dict(node),transition_start=4.,transition_end=16.)
+            def candidate(rank,score,held,penalty,boundary=False):
+                return dict(success=True,boundary=boundary,jacobian_rank_with_penalty=rank,
+                            training_weighted_score=score,holdout_weighted_score=held,
+                            regularization_penalty=penalty,
+                            holdout_mae_by_band=np.array([.001,.002]),geometry=geo)
+            dialog._show_comparison(dict(band_order=("g","r"),train=np.array([True,False]),
+                holdout=np.array([False,True]),candidates={
+                    "fixed":candidate(6,12.,5.,0.),
+                    "constant":candidate(10,10.,4.,0.,True),
+                    "variable":candidate(14,8.,3.,.1)}))
+            dialog.tabs.setCurrentIndex(2)
+            for width,height in ((900,720),(640,600)):
+                dialog.resize(width,height)
+                dialog.show()
+                for _ in range(5):
+                    app.processEvents()
+                shot=dialog.grab()
+                path=outdir/f"joint_geometry_comparison_{width}x{height}.png"
+                if ((shot.width(),shot.height())!=(width,height) or not shot.save(str(path),"PNG")
+                        or path.stat().st_size<1024):
+                    raise AssertionError("Joint geometry screenshot failed")
+                actions={k:_bounds(w,dialog) for k,w in (
+                    ("compare",dialog.compare_btn),("choice",dialog.geometry_choice),
+                    ("run",dialog.run_btn))}
+                if any(not v["visible"] or v["x"]<0 or v["y"]<0
+                       or v["x"]+v["width"]>width or v["y"]+v["height"]>height for v in actions.values()):
+                    raise AssertionError("Joint geometry actions clipped")
+                if dialog.run_btn.isEnabled():
+                    raise AssertionError("Geometry confirmation must be explicit")
+                reports.append(dict(state="joint_geometry_comparison",screenshot=path.name,
+                    screenshot_px=[shot.width(),shot.height()],screenshot_bytes=path.stat().st_size,
+                    viewer_content="SYNTHETIC_PRESENTATION_FIXTURE_NOT_FITTED_DATA",network_used=False,
+                    scientific_status="NO_SCIENCE_RESULT",widgets=actions))
+        finally:
+            dialog.reject()
+            dialog.deleteLater()
+            app.processEvents()
     index = {
         "evidence_level": "E1_CAPTURED_NOT_VISUALLY_REVIEWED",
         "screens": reports,
