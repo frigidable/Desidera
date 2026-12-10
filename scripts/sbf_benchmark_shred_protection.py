@@ -1,7 +1,7 @@
-"""SBF17F: KDG64 two conditional shred protection hypotheses.
+"""SBF17F/G: KDG64 conditional target-preserving mask experiments.
 
 Reuse frozen SBF17D constant sky and native fitting kernel. Keep all
-point sources, referenced objects and instrumental masks excluded as before.
+instrumental exclusions; alternative catalogue masks are diagnostic only.
 No membership, photometry, or SBF adoption. No acquisition.
 """
 from __future__ import annotations
@@ -53,6 +53,65 @@ def split_hypotheses(rows, brick, target):
     return {"eight_explicit":fixed,"central_extended_30arcsec":broad}
 
 
+def target_preservation_hypotheses(rows, contributors):
+    """Keep ambiguous extended light; compare PSF+reference and reference-only masks.
+
+    Limit the changed source decisions to rows that actually overlap the
+    audited common target region. No membership inference from Tractor type.
+    The reference-only control also protects unreferenced PSF detections;
+    it is intentionally permissive, not a recommended science mask.
+    """
+    lookup={(s["brick"],s["objid"]):s for s in rows}
+    keys=[(s["brick"],s["objid"]) for s in contributors]
+    if len(set(keys))!=len(keys):
+        raise ValueError("Nonunique contributor identities")
+    local=[]
+    for c,key in zip(contributors,keys):
+        if key not in lookup or any(lookup[key][k]!=c[k] for k in
+                ("type","ref_cat","ref_id","primary","ra","dec","shape_r_arcsec")):
+            raise ValueError("Contributor identity changed")
+        local.append(lookup[key])
+    ambiguous=[s for s in local if not s["ref_cat"] and s["ref_id"]==0]
+    return {"psf_and_referenced_only":[s for s in ambiguous if s["type"] in EXTENDED],
+            "referenced_only":[s for s in ambiguous if s["type"] in EXTENDED or s["type"]=="PSF"]}
+
+
+def mask_figure(arrays):
+    """Optional PNG for direct inspection, never a science measurement."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    with np.load(io.BytesIO(arrays),allow_pickle=False) as d:
+        keys=("common","baseline","psf_and_referenced_only","referenced_only")
+        labels=("Native validity","Original catalogue","PSF + references","References only")
+        region=d["region"]; common=d["common"]&region
+        e,n=d["east_arcsec"],d["north_arcsec"]
+        extent=[float(e[e.shape[0]//2,0]),float(e[e.shape[0]//2,-1]),
+                float(n[0,n.shape[1]//2]),float(n[-1,n.shape[1]//2])]
+        fig,axes=plt.subplots(2,4,figsize=(14,7),layout="constrained")
+        try:
+            for i,b in enumerate(BANDS):
+                image=d[b+"_sky_subtracted_nMgy"]
+                lo,hi=np.percentile(image[common],[10,99])
+                for j,(k,label) in enumerate(zip(keys,labels)):
+                    mask=d[k]; ax=axes[i,j]
+                    ax.imshow(image,origin="lower",extent=extent,cmap="gray",vmin=lo,vmax=hi,
+                              interpolation="nearest")
+                    overlay=np.zeros((*mask.shape,4),dtype=np.float32)
+                    overlay[region&~mask]=[.79,.21,.23,.78]
+                    overlay[~region]=[.14,.14,.14,.85]
+                    ax.imshow(overlay,origin="lower",extent=extent,interpolation="nearest")
+                    ax.set_xlim(150,-150);ax.set_ylim(-150,150)
+                    if i==0:ax.set_title(f"{label}\\n{100*(region&mask).sum()/region.sum():.1f}% retained")
+                    if j==0:ax.set_ylabel(b+" / North offset (arcsec)")
+                    if i==1:ax.set_xlabel("East offset (arcsec)")
+            fig.suptitle("KDG 64 | Conditional target-preserving controls; red = excluded")
+            buf=io.BytesIO();fig.savefig(buf,format="png",dpi=150)
+            return buf.getvalue()
+        finally:
+            plt.close(fig)
+
+
 def load_audit(path, old, geometry_path):
     with zipfile.ZipFile(path) as z:
         names={"mask-audit-report.json","mask-audit.npz","manifest.json"}
@@ -84,7 +143,7 @@ def load_audit(path, old, geometry_path):
     return a
 
 
-def run(cache,case,hit,inv,psf,kernels,old,audit):
+def run(cache,case,hit,inv,psf,kernels,old,audit,mode="central"):
     cfg=old["settings"]; outer=cfg["target_radius_arcsec"]
     target=(case["object"]["ra_deg"],case["object"]["dec_deg"])
     if old["object"]["id"]!="DEV-KDG64" or hit["name"]!="1515p677":
@@ -108,7 +167,8 @@ def run(cache,case,hit,inv,psf,kernels,old,audit):
     if (support!=audit["reproduced_fit_support"] or list(box)!=old["native_window_xyxy"]
             or not np.isclose(scale,old["pixel_scale_arcsec"],atol=1e-12,rtol=0)):
         raise ValueError("Exact baseline mask replay failed")
-    hypotheses=split_hypotheses(other,hit["name"],target)
+    hypotheses=(split_hypotheses(other,hit["name"],target) if mode=="central"
+                else target_preservation_hypotheses(other,audit["contributors"]))
     sky={b:old["sky"][b]["constant"] for b in BANDS}
     if any(v["status"]!="SKY1_CONDITIONAL_NOT_ADOPTED" for v in sky.values()):
         raise ValueError("Frozen constant sky blocked")
@@ -174,6 +234,7 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     for key in ("input","psf","geometry","audit","cache","output"):
         p.add_argument("--"+key,type=Path,required=True)
+    p.add_argument("--mode",choices=("central","target-preserving"),default="central")
     a=p.parse_args(argv);start=time.perf_counter()
     if a.output.exists() or not a.output.parent.is_dir():
         p.error("Need unused output and existing parent")
@@ -192,12 +253,14 @@ def main(argv=None):
     if dirty():p.error("Tracked checkout changes")
     with locked(cache):
         verify_originals(cache,case["manifest"]["products"],inv)
-        result,arrays=run(cache,case,hit,inv,psf,kernels,old,audit)
+        result,arrays=run(cache,case,hit,inv,psf,kernels,old,audit,mode=a.mode)
         verify_originals(cache,case["manifest"]["products"],inv)
     after=provenance()
     if before["git_commit"]!=after["git_commit"] or dirty():
         raise RuntimeError("Checkout changed during fit")
-    report=dict(schema="desidera.sbf17.shred-protection/1",status="DIAGNOSTIC_NOT_ADOPTED",
+    report=dict(schema=("desidera.sbf17.shred-protection/1" if a.mode=="central"
+                        else "desidera.sbf17.target-preservation/1"),status="DIAGNOSTIC_NOT_ADOPTED",
+        mask_mode=a.mode,
         object=old["object"],brick=old["brick"],settings=old["settings"],provenance=after,
         input_sha256=sha(a.input),psf_sha256=sha(a.psf),geometry_sha256=sha(a.geometry),
         audit_sha256=sha(a.audit),originals_unchanged=True,tracked_checkout_clean=True,
@@ -207,7 +270,14 @@ def main(argv=None):
         "Same frozen sky and split but different support; scores cannot be ranked across masks.",
         "30 percent inner support guard is provisional, not validated; no covariance or contamination calibration.",
         "Float32 image cutouts are visual evidence, not precision residuals or SBF data."],**result)
-    members={"shred-protection-report.json":encode(clean(report)),"shred-scene.npz":arrays}
+    visual={}
+    if a.mode=="target-preserving":
+        try:
+            visual["target-preservation.png"]=mask_figure(arrays)
+            report["visual_status"]="PNG_WRITTEN"
+        except ImportError:
+            report["visual_status"]="MATPLOTLIB_UNAVAILABLE_NPZ_RETAINED"
+    members={"shred-protection-report.json":encode(clean(report)),"shred-scene.npz":arrays,**visual}
     manifest=dict(files=[dict(path=k,sha256=digest(v),size_bytes=len(v)) for k,v in members.items()])
     with zipfile.ZipFile(a.output,"x",compression=zipfile.ZIP_DEFLATED) as z:
         for k,v in members.items():z.writestr(k,v)

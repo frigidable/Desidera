@@ -27,3 +27,21 @@ def test_two_frozen_hypotheses():
     with pytest.raises(ValueError):
         split_hypotheses(rows[1:],"1515p677",t)
     assert separation_arcsec(row(1,ra=t[0]),t)==pytest.approx(0.,abs=1e-9)
+
+
+def test_target_preservation_retains_psf_and_references():
+    from sbf_benchmark_shred_protection import target_preservation_hypotheses
+    rows=[row(1,type="EXP"),row(2,type="PSF"),row(3,type="REX",primary=False),
+          row(4,type="EXP",ref_cat="G3"),row(5,type="SER",ref_id=123),
+          row(6,type="DEV"),row(7,type="DUP")]
+    # Use the same frozen audit columns as the runner.
+    for r in rows:r["shape_r_arcsec"]=1.
+    contributors=rows[:5]+[rows[-1]]
+    got=target_preservation_hypotheses(rows,contributors)
+    assert {s["objid"] for s in got["psf_and_referenced_only"]}=={1,3}
+    assert {s["objid"] for s in got["referenced_only"]}=={1,2,3}
+    bad=[dict(rows[0],type="PSF")]
+    with pytest.raises(ValueError):
+        target_preservation_hypotheses(rows,bad)
+    with pytest.raises(ValueError):
+        target_preservation_hypotheses(rows,[rows[0],rows[0]])
